@@ -8,7 +8,7 @@ import struct
 
 PAGE = 4096
 MAGIC = {"root": b"P9ROOT1\0", "dump": b"P9DUMP1\0"}
-MACHINES = {"x86_64": 62, "aarch64": 183, "riscv64": 243, "loongarch64": 258}
+MACHINES = {"x86_64": 62, "aarch64": 183, "riscv64": 243, "loongarch64": 258, "mips64el": 8}
 
 
 def create_image(path, kind, size):

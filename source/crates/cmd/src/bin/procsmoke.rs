@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+#![cfg_attr(target_arch = "mips64", feature(asm_experimental_arch))]
 
 use cmd::syscall::{self, EINTR, RFCFDG, RFFDG, RFNOWAIT, RFPROC};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -8,21 +9,27 @@ use core::sync::atomic::{AtomicU64, Ordering};
 const NOTE_PC: usize = 15;
 #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
 const NOTE_PC: usize = 31;
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "mips64"))]
 const NOTE_PC: usize = 32;
+#[cfg(target_arch = "mips64")]
+const REGISTER_SP: usize = 29;
 #[cfg(target_arch = "x86_64")]
 const REGISTER_SP: usize = 18;
 #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64", target_arch = "riscv64"))]
 const REGISTER_SP: usize = NOTE_PC + 2;
 #[cfg(target_arch = "x86_64")]
 const REGISTER_SIZE: usize = 20 * 8;
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "mips64")))]
 const REGISTER_SIZE: usize = (REGISTER_SP + 1) * 8;
+#[cfg(target_arch = "mips64")]
+const REGISTER_SIZE: usize = 36 * 8;
 const IO_ERROR: i64 = -3;
 const CRASH_MARKER: u64 = 0x37c1_1fc3_b5e2_a069;
 const CRASH_SNAPSHOT: &[u8] = b"/tmp/procsmoke.snap\0";
 
 static SAVED_PC: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_arch = "mips64")]
+static SAVED_T9: AtomicU64 = AtomicU64::new(0);
 static ASYNC_NOTES: AtomicU64 = AtomicU64::new(0);
 static DEADLINE_NOTES: AtomicU64 = AtomicU64::new(0);
 
@@ -87,6 +94,8 @@ extern "C" fn restore_note(registers: *mut u8, message: *const u8) {
     let saved_pc = SAVED_PC.swap(0, Ordering::Relaxed);
     check(saved_pc != 0, "saved note context");
     unsafe { registers.cast::<u64>().add(NOTE_PC).write(saved_pc) };
+    #[cfg(target_arch = "mips64")]
+    unsafe { registers.cast::<u64>().add(25).write(SAVED_T9.load(Ordering::Relaxed)) };
     syscall::noted(3);
     syscall::exits("NRSTR returned to its caller");
 }
@@ -94,6 +103,12 @@ extern "C" fn restore_note(registers: *mut u8, message: *const u8) {
 extern "C" fn save_note(registers: *mut u8, _message: *const u8) {
     let pc = unsafe { registers.cast::<u64>().add(NOTE_PC) };
     SAVED_PC.store(unsafe { pc.read() }, Ordering::Relaxed);
+    #[cfg(target_arch = "mips64")]
+    unsafe {
+        let t9 = registers.cast::<u64>().add(25);
+        SAVED_T9.store(t9.read(), Ordering::Relaxed);
+        t9.write(restore_note as *const () as u64);
+    }
     unsafe { pc.write(restore_note as *const () as u64) };
     syscall::noted(2);
     syscall::exits("NSAVE returned to its caller");
@@ -114,6 +129,8 @@ fn illegal_instruction() {
         core::arch::asm!("ud2", options(nomem, nostack));
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
         core::arch::asm!(".4byte 0", options(nomem, nostack));
+        #[cfg(target_arch = "mips64")]
+        core::arch::asm!(".4byte 0x00000037", options(nomem, nostack));
     }
 }
 
@@ -132,6 +149,9 @@ fn unmapped_load() {
         core::arch::asm!("ldrb wzr, [{address}]", address = in(reg) UNMAPPED_ADDRESS, options(readonly, nostack));
         #[cfg(target_arch = "riscv64")]
         core::arch::asm!("lbu zero, 0({address})", address = in(reg) UNMAPPED_ADDRESS, options(readonly, nostack));
+        #[cfg(target_arch = "mips64")]
+        core::arch::asm!("lbu {value}, 0({address})", address = in(reg) UNMAPPED_ADDRESS,
+            value = out(reg) _, options(readonly, nostack));
         #[cfg(target_arch = "loongarch64")]
         core::arch::asm!("ld.b {value}, {address}, 0", address = in(reg) UNMAPPED_ADDRESS,
             value = out(reg) _, options(readonly, nostack));
@@ -546,6 +566,8 @@ const FP_OFFSET: i64 = 31 * 16;
 const FP_OFFSET: i64 = 31 * 8;
 #[cfg(target_arch = "loongarch64")]
 const FP_OFFSET: i64 = 23 * 8;
+#[cfg(target_arch = "mips64")]
+const FP_OFFSET: i64 = 23 * 8;
 
 #[inline(always)]
 fn set_fp_marker(value: u64) {
@@ -560,6 +582,8 @@ fn set_fp_marker(value: u64) {
             in(reg) value, options(nostack));
         #[cfg(target_arch = "loongarch64")]
         asm!("movgr2fr.d $f23, {}", in(reg) value, out("$f23") _, options(nostack));
+        #[cfg(target_arch = "mips64")]
+        asm!("dmtc1 {}, $f23", in(reg) value, options(nostack));
     }
 }
 
@@ -577,6 +601,8 @@ fn fp_marker() -> u64 {
             out(reg) value, options(nostack));
         #[cfg(target_arch = "loongarch64")]
         asm!("movfr2gr.d {}, $f23", out(reg) value, options(nostack));
+        #[cfg(target_arch = "mips64")]
+        asm!("dmfc1 {}, $f23", out(reg) value, options(nostack));
     }
     value
 }
@@ -633,6 +659,13 @@ core::arch::global_asm!(
 core::arch::global_asm!(
     ".p2align 2", "procsmoke_text_one: addi.w $a0, $zero, 1; jr $ra",
     "procsmoke_text_two: addi.w $a0, $zero, 2; jr $ra",
+);
+#[cfg(target_arch = "mips64")]
+core::arch::global_asm!(
+    ".set push", ".set noreorder", ".p2align 2",
+    "procsmoke_text_one: addiu $2, $0, 1; jr $31; nop",
+    "procsmoke_text_two: addiu $2, $0, 2; jr $31; nop",
+    ".set pop",
 );
 
 fn check_text_execution() {
@@ -947,6 +980,7 @@ fn check_edf() {
 
     let mut pipe = [-1; 2];
     check(syscall::pipe(&mut pipe) == 0, "pipe for EDF dispatch order");
+    check(ctl(pid, b"wired 0"), "keep EDF dispatch competitors on the same CPU");
     check(ctl(pid, b"period 500ms") && ctl(pid, b"deadline 250ms") && ctl(pid, b"cost 180ms")
         && ctl(pid, b"admit"), "reserve earlier deadline for EDF test coordinator");
     let mut children = [0; 2];
@@ -1520,9 +1554,66 @@ fn check_orphan() {
     check(!ctl(orphan, b"waitstop"), "orphan no longer exists in proc");
 }
 
+#[cfg(target_arch = "mips64")]
+fn current_cpu() -> usize {
+    let id;
+    unsafe {
+        core::arch::asm!(
+            ".set push", ".set noat", "rdhwr {id}, $0", ".set pop",
+            id = out(reg) id,
+            options(nomem, nostack),
+        );
+    }
+    id
+}
+
+#[cfg(target_arch = "mips64")]
+fn check_smp(cpus: usize) -> ! {
+    check((1..=16).contains(&cpus), "invalid SMP test CPU count");
+    let mut pipe = [-1; 2];
+    check(syscall::pipe(&mut pipe) == 0, "create SMP results pipe");
+    let mut children = [0; 16];
+    for (cpu, slot) in children[..cpus].iter_mut().enumerate() {
+        let pid = syscall::fork();
+        check(pid >= 0, "fork SMP worker");
+        if pid == 0 {
+            let mut command = *b"wired 00";
+            command[6] += (cpu / 10) as u8;
+            command[7] += (cpu % 10) as u8;
+            let before = syscall::time(1);
+            check(ctl(syscall::getpid(), &command), "wire SMP worker");
+            check(current_cpu() == cpu, "execute user code on requested CPU");
+            check(syscall::sleep_ms(20) == 0 && syscall::time(1) >= before + 20,
+                "keep monotonic time after migration");
+            check(current_cpu() == cpu, "stay wired after blocking");
+            check(syscall::write(i64::from(pipe[1]), &[cpu as u8] as *const u8, 1) == 1,
+                "report SMP worker result");
+            syscall::exit(0);
+        }
+        *slot = pid;
+    }
+    syscall::close(i64::from(pipe[1]));
+    let mut seen = 0u32;
+    for _ in 0..cpus {
+        let mut cpu = 0;
+        check(syscall::read(i64::from(pipe[0]), &mut cpu, 1) == 1 && usize::from(cpu) < cpus,
+            "receive SMP worker result");
+        seen |= 1 << cpu;
+    }
+    check(seen == (1 << cpus) - 1, "all CPUs execute user code");
+    for pid in &children[..cpus] {
+        check(syscall::wait(*pid as i32) == 0, "reap SMP worker");
+    }
+    cmd::outln("smp-smoke-ok");
+    syscall::exit(0)
+}
+
 #[no_mangle]
 pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
     match cmd::arg(argc as usize, argv as *const *const u8, 1) {
+        #[cfg(target_arch = "mips64")]
+        Some("smp") => check_smp(cmd::arg(argc as usize, argv as *const *const u8, 2)
+            .and_then(|arg| arg.parse().ok()).unwrap_or(0)),
         Some("hang-again") => exec_self(b"hang-done\0"),
         Some("hang-done") => exec_self(b"exit\0"),
         Some("exit") => syscall::exit(0),

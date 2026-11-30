@@ -151,12 +151,15 @@ def check_boot(arch, shell, qmp, output_dir):
                 lambda pixels: pixels.startswith(bytes((6, 13, 43)))
                 and pixels.count(bytes((42, 74, 168))) > 1000
                 and pixels.endswith(bytes((5, 9, 30))), "GOP boot menu", 3)
-    qmp.key("down")
-    qmp.key("ret")
+    if arch == "mips64el":
+        shell.send(b"2")
+    else:
+        qmp.key("down")
+        qmp.key("ret")
 
     boot = shell.read_prompt(45)
     if INTERACTIVE_SELECTION not in boot:
-        raise RuntimeError("UEFI menu did not accept Down and Enter from the display keyboard")
+        raise RuntimeError("UEFI menu did not accept the verbose boot selection")
     if FRAMEBUFFER_MARKER not in boot or b"[console] cols=" not in boot:
         raise RuntimeError("kernel did not initialize the graphical console from the firmware framebuffer")
 
@@ -183,21 +186,31 @@ def check_boot(arch, shell, qmp, output_dir):
         raise RuntimeError("echo did not preserve spaces and repeated characters")
     check_system_files(shell, arch)
     check_rc_and_processes(shell)
+    if arch == "mips64el":
+        cpus = len(qmp.call("query-cpus-fast"))
+        expect_line(shell, f"/bin/aux/procsmoke smp {cpus}".encode(), b"smp-smoke-ok")
 
 
 def check_panic(shell, qmp, arch, cpu_service, dump=False):
     shell.read_until(re.compile(MENU_MARKER), 90, "UEFI GOP menu")
-    if cpu_service:
-        qmp.key("down")
-        qmp.key("down")
-    qmp.key("ret")
+    if arch == "mips64el":
+        shell.send(b"3" if cpu_service else b"1")
+    else:
+        if cpu_service:
+            qmp.key("down")
+            qmp.key("down")
+        qmp.key("ret")
     message = {
         "x86_64": rb"x86 kernel exception: vector=6 error=0x0 rip=0x[0-9a-f]+ cr2=0x[0-9a-f]+",
         "aarch64": rb"aarch64 kernel exception: ESR=0x(?:0|2000000) FAR=0x[0-9a-f]+ ELR=0x[0-9a-f]+",
         "riscv64": rb"RISC-V trap: scause=0x2 sepc=0x[0-9a-f]+ stval=0x[0-9a-f]+",
         "loongarch64": rb"LoongArch kernel fault: ecode=13 ESTAT=0x[0-9a-f]+ ERA=0x[0-9a-f]+ BADV=0x[0-9a-f]+",
+        "mips64el": rb"MIPS kernel trap: cause=0x[0-9a-f]+ pc=0x[0-9a-f]+ address=0x[0-9a-f]+",
     }[arch]
     shell.read_until(re.compile(rb"PANIC: [^\n]*\n\s*" + message), 45, "illegal kernel instruction panic")
+    if arch == "mips64el":
+        shell.read_until(re.compile(rb"CP0 EPC=0x[0-9a-f]+ Cause=0x[0-9a-f]+ BadVAddr=0x[0-9a-f]+"),
+                         5, "MIPS exception registers")
     shell.read_until(re.compile(rb"Kernel backtrace .*\n\s*#0 0x[0-9a-f]+"), 5, "kernel backtrace")
     if dump:
         shell.read_until(re.compile(rb"Saved kernel memory dump\.|Kernel memory dump failed\."), 180, "panic dump result")
