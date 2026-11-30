@@ -466,10 +466,7 @@ fn start_ap(apic_id: u8) -> bool {
         // +0x28 lgdt operand: limit16, base32 (linear == physical for the
         // low GDT in every page table).
         let gdt_addr = (&raw const AP_GDT) as *const u8 as u64;
-        // The GDT lives in the kernel image above 1 MiB, whose *linear*
-        // address equals its link address in the boot identity map, and the
-        // AP page tables inherit that mapping.  (The kernel image is linked
-        // identity at 2 MiB.)
+        // The GDT lives in the kernel image, which is identity-mapped.
         (mb.add(0x28) as *mut u16).write_volatile((core::mem::size_of::<ApGdt>() - 1) as u16);
         (mb.add(0x2A) as *mut u32).write_volatile(gdt_addr as u32);
         // +0x30 u32 ap_cpu_id

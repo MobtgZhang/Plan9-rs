@@ -28,17 +28,18 @@ ap_trampoline_start:
     mov $0x4f00, %sp
     mov $0x50800, %ebx
     mov %cr4, %eax
-    or  $(1<<5), %eax
+    or  $((1<<5)|(1<<9)|(1<<10)), %eax
     mov %eax, %cr4
     mov 0x18(%ebx), %eax
     mov %eax, %cr3
     mov $0xC0000080, %ecx
     rdmsr
-    or  $(1<<8), %eax
+    or  $((1<<8)|(1<<11)), %eax
     wrmsr
-    lgdt 0x28(%ebx)
+    lgdtl 0x28(%ebx)
     mov %cr0, %eax
-    or  $((1<<31)|(1<<0)), %eax
+    and $~((1<<30)|(1<<29)|(1<<3)|(1<<2)), %eax
+    or  $((1<<31)|(1<<1)|(1<<0)), %eax
     mov %eax, %cr0
     .byte 0x66
     .byte 0xEA

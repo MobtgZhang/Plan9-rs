@@ -65,7 +65,7 @@ impl AcpiSdtHeader {
 }
 
 /// RSDP (Root System Description Pointer)
-#[repr(C)]
+#[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct Rsdp {
     /// Signature "RSD PTR "
@@ -92,12 +92,13 @@ pub struct Rsdp {
 impl Rsdp {
     /// Verify checksum
     pub fn verify_checksum(&self) -> bool {
-        let sum: u8 = self.signature.iter()
-            .chain(self.oem_id.iter())
-            .chain([self.revision].iter())
-            .chain(self.rsdt_address.to_le_bytes().iter())
-            .fold(0u8, |acc, &b| acc.wrapping_add(b));
-        sum == 0
+        let bytes = unsafe {
+            core::slice::from_raw_parts(core::ptr::from_ref(self).cast::<u8>(), core::mem::size_of::<Self>())
+        };
+        let sum = |bytes: &[u8]| bytes.iter().fold(0u8, |acc, &byte| acc.wrapping_add(byte));
+        self.signature == *b"RSD PTR "
+            && sum(&bytes[..20]) == 0
+            && (!self.is_acpi20() || (self.length as usize == bytes.len() && sum(bytes) == 0))
     }
 
     /// Check if ACPI 2.0+
@@ -364,7 +365,7 @@ fn parse_sdt(sdt_address: u64, acpi: &mut Acpi) {
     }
 
     // Calculate number of entries
-    let entry_size = if acpi.info.version >= 2 { 8 } else { 4 };
+    let entry_size = if header.signature == *b"XSDT" { 8 } else { 4 };
     let num_entries = (header.length as usize - core::mem::size_of::<AcpiSdtHeader>()) / entry_size;
 
     // Parse each entry
@@ -372,7 +373,7 @@ fn parse_sdt(sdt_address: u64, acpi: &mut Acpi) {
 
     for i in 0..num_entries {
         let entry_addr = if entry_size == 8 {
-            unsafe { *(entries_base.add(i * 8) as *const u64) }
+            unsafe { entries_base.add(i * 8).cast::<u64>().read_unaligned() }
         } else {
             unsafe { *(entries_base.add(i * 4) as *const u32) as u64 }
         };
@@ -390,14 +391,14 @@ fn parse_sdt(sdt_address: u64, acpi: &mut Acpi) {
 fn find_table<T>(sdt_address: u64, signature: &[u8; 4]) -> Option<&'static T> {
     let header = unsafe { &*(sdt_address as *const AcpiSdtHeader) };
 
-    let entry_size = if header.length >= 8 { 8 } else { 4 };
+    let entry_size = if header.signature == *b"XSDT" { 8 } else { 4 };
     let num_entries = (header.length as usize - core::mem::size_of::<AcpiSdtHeader>()) / entry_size;
 
     let entries_base = unsafe { (sdt_address as *const AcpiSdtHeader as *const u8).add(core::mem::size_of::<AcpiSdtHeader>()) };
 
     for i in 0..num_entries {
         let entry_addr = if entry_size == 8 {
-            unsafe { *(entries_base.add(i * 8) as *const u64) }
+            unsafe { entries_base.add(i * 8).cast::<u64>().read_unaligned() }
         } else {
             unsafe { *(entries_base.add(i * 4) as *const u32) as u64 }
         };
