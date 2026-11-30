@@ -58,9 +58,12 @@ pub(crate) struct EnvDev {
 }
 
 impl EnvDev {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(boot_arch: Option<&str>) -> Self {
         let config = Arc::new(EnvGroup::default());
         config.set_boot_value("cputype", CPU_TYPE);
+        if let Some(boot_arch) = boot_arch {
+            config.set_boot_value("bootarch", boot_arch.as_bytes());
+        }
         Self { config }
     }
 

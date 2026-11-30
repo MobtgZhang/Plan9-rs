@@ -13,6 +13,19 @@ pub const KERNEL_ARCH: &str = "mips64el";
 #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64")))]
 pub const KERNEL_ARCH: &str = "x86_64";
 
+fn reported_arch() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut boot_arch = [0; 4];
+        if crate::env::read_path("#ec/bootarch", &mut boot_arch) == Some(3)
+            && &boot_arch[..3] == b"x86"
+        {
+            return "x86";
+        }
+    }
+    KERNEL_ARCH
+}
+
 pub fn main(argc: usize, argv: *const *const u8) -> i32 {
     let mut all = argc == 1;
     let mut s = false;
@@ -29,7 +42,7 @@ pub fn main(argc: usize, argv: *const *const u8) -> i32 {
     }
     if all || (!s && !r && !v) {
         crate::out(b"Plan9 plan9rs 1.0 ");
-        crate::out_str(KERNEL_ARCH);
+        crate::out_str(reported_arch());
         crate::out(b"\n");
         return 0;
     }

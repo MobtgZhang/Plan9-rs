@@ -1269,7 +1269,7 @@ impl DevTable {
     }
 
     /// Initialize with default devices
-    pub fn init_defaults(&mut self) {
+    pub fn init_defaults(&mut self, boot_arch: Option<&str>) {
         // Register null device (#n)
         self.register(Box::new(NullDev::new()));
         // Register zero device (#z)
@@ -1278,7 +1278,7 @@ impl DevTable {
         self.register(Box::new(crate::rootfs::RootFsDev::new()));
         // Register console device (#c)
         self.register(Box::new(ConsDev::new()));
-        self.register(Box::new(crate::devenv::EnvDev::new()));
+        self.register(Box::new(crate::devenv::EnvDev::new(boot_arch)));
         // Register RAM device for /sd
         self.register(Box::new(RamDev::new()));
         // Register kmesg device (#K) - kernel message buffer
@@ -1407,9 +1407,9 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 static DEV_TABLE: AtomicPtr<DevTable> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Initialize device table
-pub fn init_devs() {
+pub fn init_devs(boot_arch: Option<&str>) {
     let mut table = Box::new(DevTable::new());
-    table.init_defaults();
+    table.init_defaults(boot_arch);
     DEV_TABLE.store(Box::into_raw(table), Ordering::SeqCst);
 }
 

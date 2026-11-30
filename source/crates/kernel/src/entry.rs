@@ -786,7 +786,10 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
     // Step 4 — devices, root file system, and namespace mounts.
     // These allocate Boxes/Vectors, so they must run after heap_init().
     serial::put_bytes(b"[kstart] dev::init_devs\n");
-    crate::dev::init_devs();
+    let boot_arch = (cfg!(target_arch = "x86_64")
+        && boot_info.cmdline.as_str().split_ascii_whitespace().any(|word| word == "bootarch=x86"))
+        .then_some("x86");
+    crate::dev::init_devs(boot_arch);
     init_registered_devices();
     crate::vfs::init_vfs();
 
