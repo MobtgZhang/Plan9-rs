@@ -4,11 +4,11 @@ A reimplementation of the Plan 9 operating system in Rust.
 
 ## Supported Architectures
 
-Plan 9 Rust boots through UEFI into the graphical `rc` shell on five QEMU targets: x86_64, AArch64, RISC-V 64, LoongArch64, and little-endian MIPS64 (Loongson 3A4000 on QEMU `loongson3-virt`). i386 is not a supported boot target.
+Plan 9 Rust boots through UEFI into the graphical `rc` shell on x86_64, AArch64, RISC-V 64, LoongArch64, and little-endian MIPS64 (Loongson 3A4000 on QEMU `loongson3-virt`). The `x86` boot target starts the x86_64 system from 32-bit UEFI firmware. `i386`, `i486`, `i586`, and `i686` are aliases for that boot target.
 
 The boot menu uses UEFI Graphics Output Protocol (GOP). After exiting UEFI boot services, the kernel draws directly into the linear framebuffer handed over by the loader; it does not call GOP again. The x86_64, RISC-V, and LoongArch QEMU configurations use VGA devices. AArch64 uses `ramfb` and presents the same graphical console without relying on PC VGA text memory.
 
-## `uname` on All Four Architectures
+## Graphical Console Screenshots
 
 These screenshots show `uname` running in the graphical `rc` console after booting each UEFI ISO in QEMU. The images are cropped to the console output for readability.
 
@@ -28,7 +28,7 @@ These screenshots show `uname` running in the graphical `rc` console after booti
 ### Prerequisites
 
 - The Rust toolchain in `source/rust-toolchain.toml` and the bare-metal targets `x86_64-unknown-none`, `aarch64-unknown-none`, `riscv64imac-unknown-none-elf`, and `loongarch64-unknown-none`.
-- The additional loader targets `x86_64-unknown-uefi`, `aarch64-unknown-uefi`, and `riscv64gc-unknown-none-elf`. The RISC-V kernel and user programs use the soft-float `riscv64imac` target; the loader uses `riscv64gc`. LoongArch uses `loongarch64-unknown-none` for both.
+- The additional loader targets `i686-unknown-uefi`, `x86_64-unknown-uefi`, `aarch64-unknown-uefi`, and `riscv64gc-unknown-none-elf`. The RISC-V kernel and user programs use the soft-float `riscv64imac` target, and the loader uses `riscv64gc`. LoongArch uses `loongarch64-unknown-none` for both.
 - A host C toolchain and the cross compilers `aarch64-linux-gnu-gcc`, `riscv64-linux-gnu-gcc`, and `loongarch64-linux-gnu-gcc` for the corresponding kernel entry assembly.
 - MIPS64EL uses the in-tree `source/mips64el-plan9.json` target and the toolchain's `rust-src` component.
 - GNU Make and the ISO packaging tools `xorriso`, `mkfs.vfat` (dosfstools), `mcopy` and `mmd` (mtools), and `cpio`.
@@ -41,6 +41,7 @@ The Rust build tool in `source/build_tool` builds the kernel, init, command bina
 
 ```bash
 make ARCH=x86_64 iso
+make ARCH=x86 iso
 make ARCH=aarch64 iso
 make ARCH=riscv64 iso
 make ARCH=loongarch64 iso
@@ -48,18 +49,21 @@ make ARCH=mips64el iso
 make check-all
 ```
 
-Each ISO is written to `build/<arch>/plan9.iso`. The MIPS64EL build also leaves the bootable FAT32 ESP at `build/mips64el/esp.img`. `make check-all` checks the kernel, init, and user commands for all five targets.
+Each ISO is written to `build/<arch>/plan9.iso`. The MIPS64EL build also leaves the bootable FAT32 ESP at `build/mips64el/esp.img`. `make check-all` checks the kernel, init, and user commands for all five bare-metal targets and checks the IA32 UEFI loader.
 
 ### Boot in QEMU
 
 ```bash
 make ARCH=x86_64 run          # Graphical window
+make ARCH=x86 run             # 32-bit UEFI firmware with an x86_64 CPU
 make ARCH=aarch64 run-console # Interactive serial console
 make ARCH=riscv64 run-serial  # Serial output in build/riscv64/serial.log
 make ARCH=mips64el run-console SMP=4
 ```
 
 The run targets rebuild and boot the selected image. At the `root@plan9:/usr/root>` prompt, run `help` to list the shell built-ins and available commands.
+
+For `ARCH=x86`, install the loader target with `rustup target add i686-unknown-uefi --toolchain nightly`. Make uses `curl`, `bzip2`, and `sha256sum` to fetch and verify the pinned IA32 OVMF code and variables images distributed with QEMU. Use `UEFI_FW_x86` and `UEFI_VARS_x86` to point to a local split firmware pair. The older `UEFI_FW_i386` and `UEFI_VARS_i386` names also work. QEMU uses `qemu-system-x86_64` with four CPUs by default. `BOOTIA32.EFI` runs in 32-bit firmware and switches to long mode before starting the x86_64 kernel. All aliases use the same CPU requirements: long mode, NX, RDTSCP, and 1 GiB pages. `uname` reports `x86` for this firmware boot path and `x86_64` for `ARCH=x86_64`. `$cputype` describes the user-space ABI and is `amd64` on both paths.
 
 On MIPS64EL, QEMU attaches the ESP as a VirtIO block device and loads `EFI/BOOT/BOOTMIPS.EFI` through the [Loongson community UEFI firmware](https://github.com/loongson-community/firmware-nonfree/tree/main/uefi/loongson3-virt). Make downloads the pinned `bios_loongson3.bin` and verifies its SHA-256 digest. Set `UEFI_FW_mips64el=/path/to/bios_loongson3.bin` to use an existing image. The launcher defaults to four CPUs and multi-threaded TCG. Set `SMP=1` for single-CPU debugging. Use the serial menu keys `1` for Terminal, `2` for verbose Terminal, or `3` for CPU server. Both serial input and the VirtIO keyboard work at the kernel shell.
 
@@ -74,7 +78,7 @@ Plan 9 environment variables are files in `/env`. `rc` stores lists as NUL-termi
 ## QEMU Smoke Tests
 
 ```bash
-for arch in x86_64 aarch64 riscv64 loongarch64 mips64el; do
+for arch in x86 x86_64 aarch64 riscv64 loongarch64 mips64el; do
     make ARCH="$arch" boot-smoke mount-smoke || break
 done
 ```
@@ -203,7 +207,7 @@ build/                 Local build products and QEMU output
 
 ## Development Status
 
-All five UEFI builds reach user-space `init` and `rc` in QEMU. `init` starts `/rc/bin/rc` and respawns it when it exits. The shell supports command lists, pipelines, and input and output redirection. Commands are installed under `/bin`, with `rc` also available at `/rc/bin/rc`.
+All six UEFI boot targets reach user-space `init` and `rc` in QEMU. `init` starts `/rc/bin/rc` and respawns it when it exits. The shell supports command lists, pipelines, and input and output redirection. Commands are installed under `/bin`, with `rc` also available at `/rc/bin/rc`.
 
 The project includes synchronization primitives, a device filesystem, network and storage drivers, and host-side tests. The QEMU smoke test covers the boot-to-shell path; it does not imply that all drivers or commands are validated on physical hardware.
 
