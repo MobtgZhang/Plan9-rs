@@ -1,8 +1,8 @@
 # =============================================================================
 # Plan 9 from Outer Space — Rust Edition
 #
-# Build and QEMU smoke helpers for the five supported bare-metal targets:
-#   x86_64, aarch64, riscv64, loongarch64, mips64el
+# Build and QEMU smoke helpers for the supported boot targets:
+#   x86 (IA32 UEFI), x86_64, aarch64, riscv64, loongarch64, mips64el
 #
 # All build orchestration is handled by:
 #   cd source && cargo run -p build-tool -- [command]
@@ -15,7 +15,7 @@
 #   make esp                      # Build the EFI System Partition
 #   make rootfs                   # Build the root filesystem
 #   make iso                      # Build the bootable ISO
-#   make check-all                # cargo check for all five targets
+#   make check-all                # cargo check the bare-metal targets and IA32 loader
 #   make clean                    # Clean build artifacts
 #   make run                      # Launch the selected ARCH in QEMU
 #   make run-console              # Launch QEMU with an interactive serial console
@@ -24,7 +24,7 @@
 #   make help                     # Print this help message
 #
 # Override defaults:
-#   make ARCH=aarch64             # aarch64 | riscv64 | loongarch64 | mips64el | x86_64
+#   make ARCH=aarch64             # x86 | x86_64 | aarch64 | riscv64 | loongarch64 | mips64el
 #   make MEM=512                  # QEMU memory in MB
 # =============================================================================
 
@@ -32,6 +32,8 @@ CARGO      ?= cargo
 ARCH       ?= x86_64
 MEM        ?= 512
 
+X86_ALIASES := i386 i486 i586 i686
+BOOT_ARCH   := $(if $(filter $(X86_ALIASES),$(ARCH)),x86,$(ARCH))
 PROJECT_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 SOURCE_DIR   := $(PROJECT_ROOT)/source
 BUILD_DIR    := $(PROJECT_ROOT)/build/$(ARCH)
@@ -40,7 +42,7 @@ ISO_FILE     = $(BUILD_DIR)/plan9.iso
 # Cargo commands should run from source/ where the workspace is.
 CARGO_CMD = cd $(SOURCE_DIR) && $(CARGO)
 
-.PHONY: all build-tool kernel init esp rootfs iso check-all clean firmware-mips64el run run-console run-serial boot-smoke net-smoke mount-smoke native-9p-smoke panic-smoke rootdisk-smoke rc-diff acid-smoke help
+.PHONY: all build-tool kernel init esp rootfs iso check-all clean firmware-x86 firmware-i386 firmware-mips64el run run-console run-serial boot-smoke net-smoke mount-smoke native-9p-smoke panic-smoke rootdisk-smoke rc-diff acid-smoke help
 
 # =============================================================================
 # Build targets (delegate to build-tool)
@@ -81,14 +83,24 @@ UEFI_FW_x86_64 ?= $(firstword $(wildcard /usr/share/ovmf/OVMF.fd /usr/share/qemu
 UEFI_FW_aarch64 ?= $(firstword $(wildcard /usr/share/qemu-efi-aarch64/QEMU_EFI.fd /usr/share/edk2-aarch64/QEMU_EFI.fd))
 UEFI_FW_riscv64 ?= $(firstword $(wildcard /usr/share/qemu-efi-riscv64/RISCV_VIRT_CODE.fd /usr/share/edk2-riscv64/RISCV_VIRT_CODE.fd))
 UEFI_FW_loongarch64 ?= $(firstword $(wildcard /usr/share/qemu-efi-loongarch64/QEMU_EFI.fd /usr/share/edk2-loongarch64/QEMU_EFI.fd))
+IA32_FIRMWARE_DIR := $(PROJECT_ROOT)/build/firmware
+IA32_FIRMWARE_CODE := $(IA32_FIRMWARE_DIR)/edk2-i386-code.fd
+IA32_FIRMWARE_VARS := $(IA32_FIRMWARE_DIR)/edk2-i386-vars.fd
+IA32_FIRMWARE_REV := v9.2.0
+IA32_FIRMWARE_SHA256_code := c8161f6e8464778e13795297e87f5e83cf97c8987480eea1d80742f6c98c18a9
+IA32_FIRMWARE_SHA256_vars := 5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e
+UEFI_FW_i386 ?= $(IA32_FIRMWARE_CODE)
+UEFI_FW_x86 ?= $(UEFI_FW_i386)
+UEFI_VARS_i386 ?= $(if $(filter $(IA32_FIRMWARE_CODE),$(UEFI_FW_x86)),$(IA32_FIRMWARE_VARS))
+UEFI_VARS_x86 ?= $(UEFI_VARS_i386)
 MIPS_FIRMWARE := $(PROJECT_ROOT)/build/firmware/bios_loongson3.bin
 MIPS_FIRMWARE_REV := 10b1d147c08812843b2053fa214a7b73b44a8c3a
 MIPS_FIRMWARE_SHA256 := cda2abb0ea3a2467e27a31c95bbfc2fcbd684a49d843e69769b131b4d1bc4500
 UEFI_FW_mips64el ?= $(MIPS_FIRMWARE)
 UEFI_VARS_riscv64 ?= $(firstword $(wildcard /usr/share/qemu-efi-riscv64/RISCV_VIRT_VARS.fd /usr/share/edk2-riscv64/RISCV_VIRT_VARS.fd))
 UEFI_VARS_x86_64 ?= $(if $(filter %OVMF_CODE_4M.fd,$(UEFI_FW_x86_64)),$(dir $(UEFI_FW_x86_64))OVMF_VARS_4M.fd)
-UEFI_FW = $(UEFI_FW_$(ARCH))
-UEFI_VARS = $(UEFI_VARS_$(ARCH))
+UEFI_FW = $(UEFI_FW_$(BOOT_ARCH))
+UEFI_VARS = $(UEFI_VARS_$(BOOT_ARCH))
 UEFI_PFLASH = -drive if=pflash,format=raw,readonly=on,file="$(UEFI_FW)" \
 	-drive if=pflash,format=raw,snapshot=on,file="$(UEFI_VARS)"
 UEFI_ARGS = $(if $(UEFI_VARS),$(UEFI_PFLASH),-bios "$(UEFI_FW)")
@@ -98,16 +110,38 @@ QEMU_MACHINE_aarch64 = -M virt,highmem-mmio=off -cpu cortex-a72 -device ramfb $(
 QEMU_MACHINE_riscv64 = -M virt -device VGA $(QEMU_UEFI_KEYBOARD) -device virtio-keyboard-device
 QEMU_MACHINE_loongarch64 = -M virt -cpu la464 -device VGA $(QEMU_UEFI_KEYBOARD) -device virtio-keyboard-pci
 SMP ?= 4
+QEMU_MACHINE_x86 = -M q35 -cpu max -smp $(SMP)
 QEMU_MIPS_ACCEL ?= -accel tcg,thread=multi
 QEMU_MACHINE_mips64el = $(QEMU_MIPS_ACCEL) -M loongson3-virt -cpu Loongson-3A4000 -smp $(SMP) -device virtio-keyboard-pci
 QEMU_NIC_mips64el = virtio-net-pci,romfile=
-QEMU_NIC ?= $(or $(QEMU_NIC_$(ARCH)),e1000)
+QEMU_NIC ?= $(or $(QEMU_NIC_$(BOOT_ARCH)),e1000)
 QEMU_BOOT = $(if $(filter mips64el,$(ARCH)),$(QEMU_MIPS_BOOT),-cdrom "$(ISO_FILE)")
 QEMU_MIPS_BOOT = -drive if=none,id=esp,format=raw,snapshot=on,file="$(BUILD_DIR)/esp.img" \
 	-device virtio-blk-pci,drive=esp,bootindex=0
-QEMU_CMD = qemu-system-$(ARCH) $(QEMU_MACHINE_$(ARCH)) -m $(MEM) $(UEFI_ARGS) $(QEMU_STORAGE) \
+QEMU_SYSTEM = qemu-system-$(if $(filter x86,$(BOOT_ARCH)),x86_64,$(BOOT_ARCH))
+QEMU_CMD = $(QEMU_SYSTEM) $(QEMU_MACHINE_$(BOOT_ARCH)) -m $(MEM) $(UEFI_ARGS) $(QEMU_STORAGE) \
 	-netdev user,id=net0$(QEMU_NET_OPTIONS) -device $(QEMU_NIC),netdev=net0 $(QEMU_EXTRA_NETWORK) \
 	$(QEMU_BOOT) -monitor none
+
+firmware-i386: firmware-x86
+firmware-x86: $(IA32_FIRMWARE_CODE) $(IA32_FIRMWARE_VARS)
+
+$(IA32_FIRMWARE_CODE) $(IA32_FIRMWARE_VARS): $(IA32_FIRMWARE_DIR)/edk2-i386-%.fd:
+	@mkdir -p "$(@D)"
+	@set -eu; \
+		temporary=$$(mktemp "$@.XXXXXX"); \
+		trap 'rm -f "$$temporary" "$$temporary.bz2"' EXIT; \
+		curl -fsSL --connect-timeout 10 --max-time 45 -o "$$temporary.bz2" \
+			"https://raw.githubusercontent.com/qemu/qemu/$(IA32_FIRMWARE_REV)/pc-bios/$(@F).bz2" || \
+		curl -fsSL --connect-timeout 10 --max-time 90 --retry 2 -o "$$temporary.bz2" \
+			"https://cdn.jsdelivr.net/gh/qemu/qemu@$(IA32_FIRMWARE_REV)/pc-bios/$(@F).bz2"; \
+		bzip2 -dc "$$temporary.bz2" > "$$temporary"; \
+		printf '%s  %s\n' '$(IA32_FIRMWARE_SHA256_$*)' "$$temporary" | sha256sum -c -; \
+		mv "$$temporary" "$@"
+
+ifeq ($(BOOT_ARCH),x86)
+run run-console run-serial boot-smoke net-smoke mount-smoke native-9p-smoke panic-smoke rootdisk-smoke rc-diff acid-smoke: $(filter $(IA32_FIRMWARE_CODE) $(IA32_FIRMWARE_VARS),$(UEFI_FW) $(UEFI_VARS))
+endif
 
 firmware-mips64el: $(MIPS_FIRMWARE)
 
@@ -144,9 +178,9 @@ panic-smoke: build-tool
 	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --dump "$(ARCH)" "$(BUILD_DIR)/dump-serial.log" -- $(QEMU_CMD) $(QEMU_OUTPUT)
 
 run run-console run-serial boot-smoke net-smoke mount-smoke native-9p-smoke rootdisk-smoke rc-diff acid-smoke: iso
-	@test -f "$(UEFI_FW)" || { echo "No UEFI firmware for $(ARCH); set UEFI_FW_$(ARCH)." >&2; exit 1; }
+	@test -f "$(UEFI_FW)" || { echo "No UEFI firmware for $(ARCH); set UEFI_FW_$(BOOT_ARCH)." >&2; exit 1; }
 	@if [ "$(ARCH)" = "riscv64" ] || [ -n "$(UEFI_VARS)" ]; then \
-		test -f "$(UEFI_VARS)" || { echo "No UEFI variables image for $(ARCH); set UEFI_VARS_$(ARCH)." >&2; exit 1; }; \
+		test -f "$(UEFI_VARS)" || { echo "No UEFI variables image for $(ARCH); set UEFI_VARS_$(BOOT_ARCH)." >&2; exit 1; }; \
 	fi
 	$(QEMU_RUNNER) $(QEMU_CMD) $(QEMU_OUTPUT)
 
@@ -165,7 +199,7 @@ help:
 	@echo "  esp          - Build the EFI System Partition"
 	@echo "  rootfs       - Build the root filesystem"
 	@echo "  iso          - Build the bootable ISO image"
-	@echo "  check-all    - cargo check all five bare-metal targets"
+	@echo "  check-all    - cargo check all five bare-metal targets and the IA32 boot loader"
 	@echo "  clean        - Clean build artifacts"
 	@echo ""
 	@echo "Runtime targets:"
@@ -184,7 +218,8 @@ help:
 	@echo "                 Add NATIVE_ACID_ISO=/path/to/9front.iso for native acid"
 	@echo ""
 	@echo "Variables:"
-	@echo "  ARCH=x86_64|aarch64|riscv64|loongarch64|mips64el"
+	@echo "  ARCH=x86|x86_64|aarch64|riscv64|loongarch64|mips64el"
+	@echo "  x86 aliases: $(X86_ALIASES)"
 	@echo "  MEM=512                    # QEMU memory in MB"
 	@echo ""
 	@echo "Examples:"

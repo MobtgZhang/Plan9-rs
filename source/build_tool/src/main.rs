@@ -2,9 +2,9 @@
 //!
 //! A Rust-based build orchestration tool that handles:
 //! - Kernel and init binary compilation
-//! - UEFI boot-loader construction (replaces GRUB on all four archs)
-//!   - x86_64/aarch64: `*-unknown-uefi` target -> PE32+ EFI directly
-//!   - riscv64/loongarch64: bare-metal ELF -> ELF→PE32+ wrap.rs packager
+//! - UEFI boot-loader construction
+//!   - x86/x86_64/aarch64: `*-unknown-uefi` targets emit EFI applications
+//!   - riscv64/loongarch64/mips64el: `wrap.rs` packages bare-metal ELF as PE32+
 //! - Root filesystem generation
 //! - EFI System Partition (ESP) creation
 //! - ISO image building
@@ -21,8 +21,11 @@ mod wrap;
 /// Build command options (applied globally)
 #[derive(Parser, Debug)]
 struct BuildOpts {
-    /// Architecture to build for
-    #[arg(short, long, default_value = "x86_64")]
+    /// Boot target (i386, i486, i586, and i686 are aliases for x86)
+    #[arg(
+        short, long, default_value = "x86_64",
+        value_parser = ["x86", "x86_64", "aarch64", "riscv64", "loongarch64", "mips64el", "i386", "i486", "i586", "i686"]
+    )]
     arch: String,
 
     /// Build directory (default: <project_root>/build)
@@ -120,6 +123,10 @@ impl Builder {
         build_dir: &Path,
         arch: &str,
     ) -> Self {
+        let arch = match arch {
+            "i386" | "i486" | "i586" | "i686" => "x86",
+            arch => arch,
+        };
         Self {
             project_root: project_root.to_path_buf(),
             source_dir: source_dir.to_path_buf(),
@@ -130,12 +137,13 @@ impl Builder {
 
     fn target_triple(&self) -> &str {
         match self.arch.as_str() {
+            "x86" => "i686-unknown-uefi",
             "x86_64" => "x86_64-unknown-uefi",
             "aarch64" => "aarch64-unknown-uefi",
             "riscv64" => "riscv64gc-unknown-none-elf",
             "loongarch64" => "loongarch64-unknown-none",
             "mips64el" => "mips64el-plan9",
-            _ => "x86_64-unknown-uefi",
+            _ => unreachable!(),
         }
     }
 
@@ -143,31 +151,32 @@ impl Builder {
     /// (they are plain ELF images loaded by uefiboot, not EFI applications).
     fn kernel_triple(&self) -> &str {
         match self.arch.as_str() {
-            "x86_64" => "x86_64-unknown-none",
+            "x86" | "x86_64" => "x86_64-unknown-none",
             "aarch64" => "aarch64-unknown-none",
             "riscv64" => "riscv64imac-unknown-none-elf",
             "loongarch64" => "loongarch64-unknown-none",
             "mips64el" => "mips64el-plan9",
-            _ => "x86_64-unknown-none",
+            _ => unreachable!(),
         }
     }
 
     /// Is the arch's uefiboot built via an official `*-unknown-uefi` target
-    /// (producing a PE32+ EFI directly)?  riscv64/loongarch64 use bare-metal
+    /// (producing a PE EFI application directly)? Other targets use bare-metal
     /// ELF + the ELF→PE packager instead.
     fn is_uefi_target(&self) -> bool {
-        self.arch == "x86_64" || self.arch == "aarch64"
+        matches!(self.arch.as_str(), "x86" | "x86_64" | "aarch64")
     }
 
     /// Name of the firmware-loadable EFI application for this arch.
     fn efi_app_name(&self) -> &str {
         match self.arch.as_str() {
+            "x86" => "BOOTIA32.EFI",
             "x86_64" => "BOOTX64.EFI",
             "aarch64" => "BOOTAA64.EFI",
             "riscv64" => "BOOTRISCV64.EFI",
             "loongarch64" => "BOOTLOONGARCH64.EFI",
             "mips64el" => "BOOTMIPS.EFI",
-            _ => "BOOTX64.EFI",
+            _ => unreachable!(),
         }
     }
 
@@ -184,18 +193,16 @@ impl Builder {
     }
 
 
-    /// User-space init, bash and ssh are x86_64 programs that use the
-    /// `int 0x80` syscall gate.  Other architectures currently only bring
-    /// up the kernel.
+    /// Whether this boot target uses the x86_64 kernel and user ABI.
     fn is_x86_64(&self) -> bool {
-        self.arch == "x86_64"
+        matches!(self.arch.as_str(), "x86" | "x86_64")
     }
 
     /// Architectures with a ported ring-3 user space (init + plan9-cmd
     /// built for the bare-metal kernel triple with a `svc`/`int 0x80`
     /// syscall gate).  Bash and SSH ports remain x86_64-only.
     fn has_user_space(&self) -> bool {
-        self.arch == "x86_64"
+        self.is_x86_64()
             || self.arch == "aarch64"
             || self.arch == "riscv64"
             || self.arch == "loongarch64"
@@ -291,7 +298,7 @@ impl Builder {
     // =============================================================================
 
     /// Build the UEFI boot loader for this architecture:
-    ///   - x86_64/aarch64: `*-unknown-uefi` target -> PE32+ EFI directly
+    ///   - x86/x86_64/aarch64: `*-unknown-uefi` targets emit EFI directly
     ///   - riscv64/loongarch64: bare-metal ELF -> ELF→PE32+ wrap.rs packager
     fn build_bootloader(&self) -> Result<()> {
         println!("[BUILD] Building UEFI boot loader for {} ...", self.arch);
@@ -315,9 +322,9 @@ impl Builder {
         std::fs::create_dir_all(out_efi.parent().unwrap())?;
 
         if self.is_uefi_target() {
-            // Official UEFI target emits PE32+ directly: just copy it.
+            // Official UEFI target emits PE directly: just copy it.
             std::fs::copy(&uefi_elf, &out_efi)?;
-            println!("[BUILD] Bootloader (PE32+): {}", out_efi.display());
+            println!("[BUILD] Bootloader (PE): {}", out_efi.display());
         } else {
             // Bare-metal ELF -> wrap into a PE32+ EFI application.
             wrap::wrap_elf_to_pe(&uefi_elf, &out_efi, self.arch.as_str())?;
@@ -367,6 +374,17 @@ impl Builder {
                 failures.push(triple.to_string());
             }
         }
+        let triple = "i686-unknown-uefi";
+        println!("[CHECK] {} (IA32 boot loader)", triple);
+        let status = self.cargo(triple, "check")
+            .args(["-p", "plan9-uefiboot", "--manifest-path"])
+            .arg(self.source_dir.join("Cargo.toml"))
+            .arg("--release")
+            .status()
+            .with_context(|| format!("cargo check for {}", triple))?;
+        if !status.success() {
+            failures.push(triple.to_string());
+        }
         if !failures.is_empty() {
             anyhow::bail!("cargo check failed for: {}", failures.join(", "));
         }
@@ -387,9 +405,9 @@ impl Builder {
     }
 
     fn kernel_elf_source(&self) -> PathBuf {
-        // Kernel is built with --target x86_64-unknown-none
         self.source_dir
             .join("target")
+            .join(if self.arch == "x86" { "ia32-uefi" } else { "" })
             .join(self.kernel_triple())
             .join("release")
             .join("plan9_kernel")
@@ -555,7 +573,8 @@ impl Builder {
         }
         
         // Build kernel with the bare-metal target and release profile.
-        let mut cmd = self.cargo(self.kernel_triple(), "build");
+        let ia32 = self.arch == "x86";
+        let mut cmd = self.cargo(self.kernel_triple(), if ia32 { "rustc" } else { "build" });
         cmd.current_dir(self.source_dir.join("crates/kernel"))
            .arg("-p")
            .arg("plan9-kernel")
@@ -564,6 +583,11 @@ impl Builder {
            .arg("--release");
         if std::env::var_os("PLAN9_PANIC_SMOKE").is_some_and(|value| value == "1") {
             cmd.args(["--features", "panic-smoke"]);
+        }
+        if ia32 {
+            cmd.args(["--bin", "plan9_kernel", "--target-dir"])
+                .arg(self.source_dir.join("target/ia32-uefi"))
+                .args(["--", "-C", "link-arg=--defsym=KERNEL_PHYS_BASE=0x04000000"]);
         }
         let status = cmd.status().context("Failed to build kernel")?;
         if !status.success() {
@@ -585,7 +609,7 @@ impl Builder {
         Ok(())
     }
 
-    /// Build the EFI System Partition for all four architectures:
+    /// Build the EFI System Partition:
     ///
     ///   EFI/BOOT/BOOT<ARCH>.EFI    (the uefiboot boot loader)
     ///   \boot\9kernel.elf          (kernel image, loaded by uefiboot)

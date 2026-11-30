@@ -27,7 +27,7 @@ ENTRY(_start)
 /* Physical load address. The kernel has historically been linked at
  * 2 MiB; we keep that to preserve compatibility with the well-tested
  * boot path used by GRUB and the existing multiboot2 stack. */
-KERNEL_PHYS_BASE = 0x200000;
+PROVIDE(KERNEL_PHYS_BASE = 0x200000);
 
 /* Stack size — 64 KiB is plenty for early boot before per-process stacks
  * are set up. */
