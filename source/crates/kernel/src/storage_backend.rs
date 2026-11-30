@@ -504,7 +504,8 @@ impl NvmeController {
             (self.acq, &mut self.cq_head, &mut self.admin_phase, 1)
         };
         let entry = Self::dma(queue + u64::from(*head) * 16);
-        for _ in 0..1_000_000 {
+        let deadline = plan9_arch::hal::timer::ms_since_boot().saturating_add(2_000);
+        for attempt in 0u32.. {
             let result = u32::from_le(unsafe { entry.add(12).cast::<u32>().read_volatile() });
             let status = (result >> 16) as u16;
             if (status & 1 != 0) == *phase {
@@ -516,10 +517,25 @@ impl NvmeController {
                 let next_head = *head;
                 self.write32(0x1000 + doorbell * self.stride, next_head);
                 self.online &= result as u16 == cid;
+                if !self.online || status & 0x0ffe != 0 {
+                    crate::serial::put_bytes(b"[nvme] completion error, command and result: ");
+                    crate::serial::put_hex_u32(u32::from(cid));
+                    crate::serial::put_bytes(b" ");
+                    crate::serial::put_hex_u32(result);
+                    crate::serial::put_bytes(b"\n");
+                }
                 return self.online && status & 0x0ffe == 0;
+            }
+            if attempt % 256 == 0 && (attempt >= 100_000_000
+                || plan9_arch::hal::timer::ms_since_boot() >= deadline)
+            {
+                break;
             }
             core::hint::spin_loop();
         }
+        crate::serial::put_bytes(b"[nvme] completion timeout, command: ");
+        crate::serial::put_hex_u32(u32::from(cid));
+        crate::serial::put_bytes(b"\n");
         self.online = false;
         false
     }

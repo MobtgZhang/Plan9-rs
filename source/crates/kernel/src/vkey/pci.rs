@@ -1,7 +1,7 @@
 use plan9_drivers::pci::{pci_config_read, pci_config_write, PciConfigAddr};
 
 use super::{
-    vring_base, AVAIL_OFF, DESC_OFF, QUEUE_SIZE, S_ACKNOWLEDGE, S_DRIVER, S_DRIVER_OK,
+    vring_phys, AVAIL_OFF, DESC_OFF, QUEUE_SIZE, S_ACKNOWLEDGE, S_DRIVER, S_DRIVER_OK,
     S_FAILED, S_FEATURES_OK, USED_OFF,
 };
 
@@ -62,7 +62,10 @@ fn region(device: u8, cap: u8) -> Option<Region> {
         return None;
     }
     Some(Region {
+        #[cfg(target_arch = "loongarch64")]
         address: crate::plan9_arch::loongarch64::mmu::mmio_phys_to_virt(start),
+        #[cfg(target_arch = "mips64")]
+        address: crate::plan9_arch::mips64::mmu::mmio_phys_to_virt(start),
         length,
     })
 }
@@ -148,7 +151,7 @@ pub(super) fn init_transport() -> Option<u64> {
             return None;
         }
 
-        let ring = vring_base() as u64;
+        let ring = vring_phys();
         (&raw mut (*regs).queue_size).write_volatile(QUEUE_SIZE as u16);
         (&raw mut (*regs).queue_msix_vector).write_volatile(u16::MAX);
         (&raw mut (*regs).queue_desc).write_volatile(ring + DESC_OFF as u64);

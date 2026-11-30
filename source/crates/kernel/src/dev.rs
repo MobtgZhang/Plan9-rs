@@ -693,7 +693,7 @@ impl ConsDev {
         // virtio keyboard (e.g. aarch64's graphical-window input): the
         // polling driver translates Linux keycodes into the same byte
         // stream the PS/2 and serial transports deliver.
-        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64"))]
         if let Some(b) = crate::vkey::get_byte() {
             return Some(b);
         }

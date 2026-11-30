@@ -3,7 +3,7 @@
 use core::{ptr, sync::atomic::{fence, Ordering}};
 use plan9_common::{error::{Error, Result}, types::PhysAddr};
 
-use crate::pci::{pci_config_read, pci_config_write, PciConfigAddr};
+use crate::pci::{dma_address, pci_config_read, pci_config_write, PciConfigAddr};
 
 const SLOTS: usize = 8;
 const AVAIL: u64 = 128;
@@ -106,14 +106,14 @@ impl Queue {
         }
         let ring = pages[0].as_u64();
         let buffers = core::array::from_fn(|slot| pages[1 + slot / 2].as_u64() + (slot % 2 * BUFFER) as u64);
-        write16(ring + AVAIL, 1);
+        write16(dma_address(ring) + AVAIL, 1);
         write16(common + 24, SLOTS as u16);
         write16(common + 26, u16::MAX);
         write64(common + 32, ring);
         write64(common + 40, ring + AVAIL);
         write64(common + 48, ring + USED);
         write16(common + 28, 1);
-        Some(Self { ring, buffers, notify: notify_address, index, avail: 0, used: 0 })
+        Some(Self { ring: dma_address(ring), buffers, notify: notify_address, index, avail: 0, used: 0 })
     }
 
     fn enqueue(&mut self, slot: usize, length: usize, writable: bool) {
@@ -215,7 +215,7 @@ impl VirtioNet {
         if !self.tx_ready() { return Err(Error::Eagain); }
         let slot = self.tx_free.trailing_zeros() as usize;
         self.tx_free &= !(1 << slot);
-        let target = self.tx.buffers[slot] as *mut u8;
+        let target = dma_address(self.tx.buffers[slot]) as *mut u8;
         unsafe {
             ptr::write_bytes(target, 0, HEADER);
             ptr::copy_nonoverlapping(frame.as_ptr(), target.add(HEADER), frame.len());
@@ -232,7 +232,7 @@ impl VirtioNet {
             let length = bytes.saturating_sub(HEADER);
             let valid = (14..=1514).contains(&length) && length <= frame.len();
             if valid {
-                let source = self.rx.buffers[slot] as *const u8;
+                let source = dma_address(self.rx.buffers[slot]) as *const u8;
                 unsafe { ptr::copy_nonoverlapping(source.add(HEADER), frame.as_mut_ptr(), length) };
             }
             self.rx.enqueue(slot, BUFFER, true);

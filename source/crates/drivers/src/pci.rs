@@ -118,9 +118,16 @@ pub struct PciBarIo {
 pub fn mmio_address(physical: u64) -> u64 {
     #[cfg(target_arch = "riscv64")]
     return crate::plan9_arch::hal::mmu::paging_phys_to_virt(physical);
-    #[cfg(target_arch = "loongarch64")]
+    #[cfg(any(target_arch = "loongarch64", target_arch = "mips64"))]
     return crate::plan9_arch::hal::mmu::mmio_phys_to_virt(physical);
-    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64")))]
+    physical
+}
+
+pub(crate) fn dma_address(physical: u64) -> u64 {
+    #[cfg(target_arch = "mips64")]
+    return mmio_address(physical);
+    #[cfg(not(target_arch = "mips64"))]
     physical
 }
 
@@ -128,7 +135,8 @@ pub fn mmio_address(physical: u64) -> u64 {
 #[cfg(any(
     target_arch = "aarch64",
     target_arch = "riscv64",
-    target_arch = "loongarch64"
+    target_arch = "loongarch64",
+    target_arch = "mips64"
 ))]
 pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
     // aarch64/riscv64/loongarch64 have no port I/O: read through the MMIO
@@ -142,6 +150,8 @@ pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
     const ECAM: u64 = 0x3000_0000;
     #[cfg(target_arch = "loongarch64")]
     const ECAM: u64 = 0x2000_0000;
+    #[cfg(target_arch = "mips64")]
+    const ECAM: u64 = 0x1a00_0000;
     let a = addr.0;
     let bus  = ((a >> 16) & 0xFF) as u64;
     let dev  = ((a >> 11) & 0x1F) as u64;
@@ -155,7 +165,8 @@ pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
 #[cfg(not(any(
     target_arch = "aarch64",
     target_arch = "riscv64",
-    target_arch = "loongarch64"
+    target_arch = "loongarch64",
+    target_arch = "mips64"
 )))]
 pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
     // Write address to config address port
@@ -169,7 +180,8 @@ pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
 #[cfg(any(
     target_arch = "aarch64",
     target_arch = "riscv64",
-    target_arch = "loongarch64"
+    target_arch = "loongarch64",
+    target_arch = "mips64"
 ))]
 pub fn pci_config_write(addr: PciConfigAddr, val: u32) {
     #[cfg(target_arch = "aarch64")]
@@ -178,6 +190,8 @@ pub fn pci_config_write(addr: PciConfigAddr, val: u32) {
     const ECAM: u64 = 0x3000_0000;
     #[cfg(target_arch = "loongarch64")]
     const ECAM: u64 = 0x2000_0000;
+    #[cfg(target_arch = "mips64")]
+    const ECAM: u64 = 0x1a00_0000;
     let a = addr.0;
     let bus  = ((a >> 16) & 0xFF) as u64;
     let dev  = ((a >> 11) & 0x1F) as u64;
@@ -191,7 +205,8 @@ pub fn pci_config_write(addr: PciConfigAddr, val: u32) {
 #[cfg(not(any(
     target_arch = "aarch64",
     target_arch = "riscv64",
-    target_arch = "loongarch64"
+    target_arch = "loongarch64",
+    target_arch = "mips64"
 )))]
 pub fn pci_config_write(addr: PciConfigAddr, val: u32) {
     crate::plan9_arch::hal::outl(PCI_CONFIG_ADDR, addr.0);

@@ -119,7 +119,18 @@ unsafe fn wr_addr(base: u64, off: u64, val: u64) {
 
 #[inline]
 fn vring_base() -> *mut u8 {
-    (&raw mut VRING) as *mut VringMem as *mut u8
+    #[cfg(target_arch = "mips64")]
+    return plan9_arch::mips64::mmu::mmio_phys_to_virt(vring_phys()) as *mut u8;
+    #[cfg(not(target_arch = "mips64"))]
+    (&raw mut VRING).cast()
+}
+
+fn vring_phys() -> u64 {
+    let address = &raw mut VRING as u64;
+    #[cfg(target_arch = "mips64")]
+    return address & 0x1fff_ffff;
+    #[cfg(not(target_arch = "mips64"))]
+    address
 }
 
 /// Scan the virt board's virtio-mmio transports for an input device.
@@ -188,17 +199,17 @@ fn init_transport() -> Option<u64> {
     Some(base + reg::QUEUE_NOTIFY)
 }
 
-#[cfg(target_arch = "loongarch64")]
+#[cfg(any(target_arch = "loongarch64", target_arch = "mips64"))]
 #[path = "vkey/pci.rs"]
 mod pci;
-#[cfg(target_arch = "loongarch64")]
+#[cfg(any(target_arch = "loongarch64", target_arch = "mips64"))]
 use pci::init_transport;
 
 fn notify_queue(address: u64) {
     core::sync::atomic::fence(Ordering::SeqCst);
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     unsafe { (address as *mut u32).write_volatile(0); }
-    #[cfg(target_arch = "loongarch64")]
+    #[cfg(any(target_arch = "loongarch64", target_arch = "mips64"))]
     unsafe { (address as *mut u16).write_volatile(0); }
 }
 
@@ -229,7 +240,7 @@ pub fn init() -> bool {
 
 #[inline]
 fn event_buf_addr(i: usize) -> u64 {
-    vring_base() as u64 + (EVENTS_OFF + i * 8) as u64
+    vring_phys() + (EVENTS_OFF + i * 8) as u64
 }
 
 /// Push a descriptor id onto the avail ring.

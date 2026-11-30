@@ -136,7 +136,19 @@ fn days_from_civil(y: u32, m: u32, d: u32) -> i64 {
 ///
 /// On targets without a CMOS RTC, use the boot epoch and elapsed seconds.
 pub fn now_unix() -> Option<i64> {
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "mips64")]
+    {
+        static RTC_LOCK: crate::Spinlock<()> = crate::Spinlock::new(());
+        let _guard = RTC_LOCK.lock();
+        let registers = plan9_arch::mips64::mmu::mmio_phys_to_virt(0x1008_1000) as *const u32;
+        let nanoseconds = unsafe {
+            let low = registers.read_volatile();
+            let high = registers.add(1).read_volatile();
+            (u64::from(high) << 32) | u64::from(low)
+        };
+        Some((nanoseconds / 1_000_000_000) as i64)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "mips64")))]
     {
         // No CMOS RTC on MMIO-only boards: derive a wall clock from the
         // generic timer (boot epoch, 2026-01-01) so `date` and file
