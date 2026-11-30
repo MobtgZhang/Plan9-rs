@@ -1,0 +1,20 @@
+{
+  "abi": "abi64",
+  "arch": "mips64",
+  "cpu": "mips64r2",
+  "data-layout": "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",
+  "disable-redzone": true,
+  "executables": true,
+  "features": "+mips64r2,+xgot",
+  "linker": "rust-lld",
+  "linker-flavor": "gnu-lld",
+  "llvm-abiname": "n64",
+  "llvm-args": ["-mno-check-zero-division"],
+  "llvm-target": "mips64el-unknown-none",
+  "max-atomic-width": 64,
+  "os": "none",
+  "panic-strategy": "abort",
+  "relocation-model": "pic",
+  "target-endian": "little",
+  "target-pointer-width": 64
+}

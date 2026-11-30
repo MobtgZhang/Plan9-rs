@@ -6,6 +6,7 @@
 //! all low-level assembly lives inside this crate.
 
 #![no_std]
+#![cfg_attr(target_arch = "mips64", feature(asm_experimental_arch))]
 
 extern crate plan9_common;
 
@@ -23,6 +24,8 @@ pub mod aarch64;
 pub mod riscv64;
 #[cfg(target_arch = "loongarch64")]
 pub mod loongarch64;
+#[cfg(target_arch = "mips64")]
+pub mod mips64;
 
 /// Architecture-level early init and paging bring-up, selected by target.
 pub use hal::boot::{early_init, paging_init};

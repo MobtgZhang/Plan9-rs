@@ -10,6 +10,8 @@
 // ============================================================================
 
 pub mod boot {
+    #[cfg(target_arch = "mips64")]
+    pub use crate::mips64::{early_init, paging_init};
     /// Early architecture bring-up (console, timer, trait registry).
     #[cfg(target_arch = "x86_64")]
     pub use crate::x86_64::early_init;
@@ -40,6 +42,8 @@ pub mod boot {
 // ============================================================================
 
 pub mod paging {
+    #[cfg(target_arch = "mips64")]
+    pub use crate::mips64::paging::*;
     #[cfg(target_arch = "x86_64")]
     pub use crate::x86_64::paging::*;
     #[cfg(target_arch = "aarch64")]
@@ -57,6 +61,8 @@ pub mod paging {
 // ============================================================================
 
 pub mod mmu {
+    #[cfg(target_arch = "mips64")]
+    pub use crate::mips64::mmu::*;
     #[cfg(target_arch = "x86_64")]
     pub use crate::x86_64::mmu::*;
     #[cfg(target_arch = "aarch64")]
@@ -74,6 +80,8 @@ pub mod mmu {
 // ============================================================================
 
 pub mod cpu {
+    #[cfg(target_arch = "mips64")]
+    pub use crate::mips64::cpu::{cli, disable_interrupts, enable_interrupts, hlt, interrupts_enabled, sti};
     #[cfg(target_arch = "x86_64")]
     pub use crate::x86_64::{cli, hlt, interrupts_enabled, sti};
     #[cfg(target_arch = "aarch64")]
@@ -165,6 +173,8 @@ pub mod io {
 // ============================================================================
 
 pub mod console {
+    #[cfg(target_arch = "mips64")]
+    pub use crate::mips64::uart::*;
     #[cfg(target_arch = "x86_64")]
     pub mod x86_console_impl {
         use crate::x86_64::{inb, outb};
@@ -227,6 +237,8 @@ pub mod console {
 // ============================================================================
 
 pub mod context {
+    #[cfg(target_arch = "mips64")]
+    pub use crate::mips64::context::*;
     #[cfg(target_arch = "x86_64")]
     pub use crate::x86_64::context::*;
     #[cfg(target_arch = "aarch64")]
@@ -244,6 +256,8 @@ pub mod context {
 // ============================================================================
 
 pub mod switch_to_user {
+    #[cfg(target_arch = "mips64")]
+    pub use crate::mips64::switch_to_user::*;
     #[cfg(target_arch = "x86_64")]
     pub use crate::x86_64::switch_to_user::*;
     #[cfg(target_arch = "aarch64")]
@@ -261,6 +275,8 @@ pub mod switch_to_user {
 // ============================================================================
 
 pub mod timer {
+    #[cfg(target_arch = "mips64")]
+    pub use crate::mips64::timer::*;
     #[cfg(target_arch = "x86_64")]
     pub use crate::x86_64::timer::*;
     #[cfg(target_arch = "aarch64")]
@@ -332,6 +348,8 @@ pub fn copy_kernel_half(dst_root: u64, src_root: u64) {
     crate::loongarch64::copy_kernel_half(dst_root, src_root);
     #[cfg(target_arch = "x86")]
     let _ = (dst_root, src_root);
+    #[cfg(target_arch = "mips64")]
+    let _ = (dst_root, src_root);
 }
 
 // ============================================================================
@@ -349,6 +367,8 @@ pub fn register_frame_allocator(hook: fn() -> Option<u64>) {
     unsafe { crate::loongarch64::register_frame_allocator(hook) };
     #[cfg(target_arch = "x86")]
     let _ = hook;
+    #[cfg(target_arch = "mips64")]
+    let _ = hook;
 }
 
 /// Set the trap-frame page consumed by the next user-mode switch.
@@ -361,5 +381,7 @@ pub fn set_switch_frame(frame_phys: u64) {
     #[cfg(target_arch = "loongarch64")]
     crate::loongarch64::set_switch_frame(frame_phys);
     #[cfg(target_arch = "x86")]
+    let _ = frame_phys;
+    #[cfg(target_arch = "mips64")]
     let _ = frame_phys;
 }

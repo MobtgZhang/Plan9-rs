@@ -46,16 +46,28 @@ pub const PD_INDEX_SHIFT: u32 = 21;
 pub const PT_INDEX_SHIFT: u32 = 12;
 
 /// Memory region boundaries
+#[cfg(not(target_arch = "mips64"))]
 pub const KERNEL_VIRT_BASE: u64 = 0xFFFF_8000_0000_0000;
+#[cfg(target_arch = "mips64")]
+pub const KERNEL_VIRT_BASE: u64 = PHYS_MEMORY_VIRT;
 pub const KERNEL_VIRT_END: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 pub const USER_VIRT_BASE: u64 = 0x0000_0000_0000_0000;
+#[cfg(not(target_arch = "mips64"))]
 pub const USER_VIRT_END: u64 = 0x0000_7FFF_FFFF_FFFF;
+#[cfg(target_arch = "mips64")]
+pub const USER_VIRT_END: u64 = 0x0000_00FF_FFFF_FFFF;
 
 /// Kernel image virtual base
+#[cfg(not(target_arch = "mips64"))]
 pub const KERNEL_IMAGE_VIRT: u64 = 0xFFFF_8000_0010_0000;
+#[cfg(target_arch = "mips64")]
+pub const KERNEL_IMAGE_VIRT: u64 = KERNEL_VIRT_BASE | 0x0020_0000;
 
 /// Physical memory virtual base (direct mapping)
+#[cfg(not(target_arch = "mips64"))]
 pub const PHYS_MEMORY_VIRT: u64 = 0xFFFF_8800_0000_0000;
+#[cfg(target_arch = "mips64")]
+pub const PHYS_MEMORY_VIRT: u64 = 0x9800_0000_0000_0000;
 
 // ============================================================================
 // Page Table Entry Flags
@@ -591,6 +603,9 @@ unsafe fn write_page_table_entry(table_virt: VirtAddr, index: usize, value: u64)
 /// Flush a single TLB entry for the given virtual address.
 #[inline(always)]
 pub fn invlpg(virt: VirtAddr) {
+    #[cfg(target_arch = "mips64")]
+    super::mmu::invlpg(virt);
+    #[cfg(not(target_arch = "mips64"))]
     unsafe {
         core::arch::asm!("invlpg [{}]", in(reg) virt.as_u64(), options(nostack, preserves_flags));
     }
@@ -600,6 +615,9 @@ pub fn invlpg(virt: VirtAddr) {
 /// subsequent TLB invalidation or page-table walk.
 #[inline(always)]
 pub fn paging_sfence() {
+    #[cfg(target_arch = "mips64")]
+    super::cpu::sync();
+    #[cfg(not(target_arch = "mips64"))]
     unsafe {
         core::arch::asm!("sfence", options(nostack, preserves_flags));
     }
