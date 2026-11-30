@@ -12,6 +12,7 @@
 //! `plan9/sys/src/cmd/*` as closely as the kernel allows.
 
 #![no_std]
+#![cfg_attr(target_arch = "mips64", feature(asm_experimental_arch))]
 use core::arch::global_asm;
 
 pub mod syscall;
@@ -168,6 +169,32 @@ _start:
 .halt_la:
     b       .halt_la
     .size _start, . - _start
+"#
+);
+
+#[cfg(target_arch = "mips64")]
+global_asm!(
+    r#"
+    .set push
+    .set noreorder
+    .option pic0
+    .section .text.start,"ax",@progbits
+    .globl _start
+    .type _start, @function
+_start:
+    ld $4, 0($sp)
+    daddiu $5, $sp, 8
+    dla $25, cmd_main
+    jalr $25
+     nop
+    move $4, $2
+    li $2, 2
+    syscall
+1:
+    b 1b
+     nop
+    .size _start, . - _start
+    .set pop
 "#
 );
 

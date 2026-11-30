@@ -8,7 +8,9 @@ pub const KERNEL_ARCH: &str = "aarch64";
 pub const KERNEL_ARCH: &str = "riscv64";
 #[cfg(target_arch = "loongarch64")]
 pub const KERNEL_ARCH: &str = "loongarch64";
-#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")))]
+#[cfg(target_arch = "mips64")]
+pub const KERNEL_ARCH: &str = "mips64el";
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64")))]
 pub const KERNEL_ARCH: &str = "x86_64";
 
 pub fn main(argc: usize, argv: *const *const u8) -> i32 {

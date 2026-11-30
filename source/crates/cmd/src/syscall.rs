@@ -9,6 +9,7 @@
 //! Prototype extensions (LIST/PUTS/GETPID/WAIT/TIME/GETCWD) occupy
 //! numbers 48-53.
 
+#[cfg(not(target_arch = "mips64"))]
 use core::arch::asm;
 
 pub const SYS_RFORK: usize = 0;
@@ -79,6 +80,8 @@ pub const NO_CHANGE: u32 = u32::MAX;
 
 #[inline(always)]
 pub unsafe fn syscall0(n: usize) -> i64 {
+    #[cfg(target_arch = "mips64")]
+    return mips_syscall(n, [0; 5]);
     #[cfg(target_arch = "x86_64")]
     {
         let n64 = n as u64;
@@ -132,6 +135,8 @@ pub unsafe fn syscall0(n: usize) -> i64 {
 
 #[inline(always)]
 pub unsafe fn syscall1(n: usize, a0: u64) -> i64 {
+    #[cfg(target_arch = "mips64")]
+    return mips_syscall(n, [a0, 0, 0, 0, 0]);
     #[cfg(target_arch = "x86_64")]
     {
         let n64 = n as u64;
@@ -186,6 +191,8 @@ pub unsafe fn syscall1(n: usize, a0: u64) -> i64 {
 
 #[inline(always)]
 pub unsafe fn syscall2(n: usize, a0: u64, a1: u64) -> i64 {
+    #[cfg(target_arch = "mips64")]
+    return mips_syscall(n, [a0, a1, 0, 0, 0]);
     #[cfg(target_arch = "x86_64")]
     {
         let n64 = n as u64;
@@ -244,6 +251,8 @@ pub unsafe fn syscall2(n: usize, a0: u64, a1: u64) -> i64 {
 
 #[inline(always)]
 pub unsafe fn syscall3(n: usize, a0: u64, a1: u64, a2: u64) -> i64 {
+    #[cfg(target_arch = "mips64")]
+    return mips_syscall(n, [a0, a1, a2, 0, 0]);
     #[cfg(target_arch = "x86_64")]
     {
         let n64 = n as u64;
@@ -311,6 +320,8 @@ pub unsafe fn syscall4(n: usize, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
 
 #[inline(always)]
 unsafe fn syscall5(n: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
+    #[cfg(target_arch = "mips64")]
+    return mips_syscall(n, [a0, a1, a2, a3, a4]);
     #[cfg(target_arch = "x86_64")]
     {
         let n64 = n as u64;
@@ -376,6 +387,9 @@ unsafe fn syscall5(n: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64
         r as i64
     }
 }
+
+#[cfg(target_arch = "mips64")]
+include!("../../mips64-syscall.rs");
 
 /// Terminate the process with `code`.
 pub fn exit(code: i32) -> ! {
