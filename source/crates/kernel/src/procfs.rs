@@ -1115,7 +1115,10 @@ impl ProcFsDev {
                 crate::useredf::configure(proc, cmd, argument)?;
             }
             "kill" => {
-                if crate::proc::curproc().is_some_and(|current| current.pid == proc.pid) {
+                let current = crate::proc::curproc().is_some_and(|current| current.pid == proc.pid);
+                #[cfg(target_arch = "mips64")]
+                let current = current || proc.state == State::Running;
+                if current {
                     proc.notify = None;
                     proc.notified = false;
                     proc.nnote = 0;
@@ -1125,6 +1128,15 @@ impl ProcFsDev {
                 }
             }
             "stop" => {
+                #[cfg(target_arch = "mips64")]
+                if proc.state == State::Running
+                    && crate::proc::curproc().is_none_or(|current| current.pid != proc.pid)
+                {
+                    let caller = crate::proc::curproc_mut().ok_or(DevError::Eperm)?;
+                    caller.waiting_stop = Some((proc.pid, buf.len()));
+                    proc.stop_on_return = true;
+                    return Ok(buf.len());
+                }
                 if !matches!(proc.state, State::Stopped | State::Broken) {
                     proc.stopped_from = Some(if proc.state == State::Running { State::Ready } else { proc.state });
                     proc.state = State::Stopped;
@@ -1166,8 +1178,22 @@ impl ProcFsDev {
                 proc.fixedpri = cmd == "fixedpri";
             }
             "wired" => {
-                argument.unwrap().parse::<i32>().map_err(|_| DevError::Einval)?;
-                proc.wired.wire_to(0);
+                let cpu = argument.unwrap().parse::<i32>().map_err(|_| DevError::Einval)?;
+                #[cfg(target_arch = "mips64")]
+                {
+                    if cpu < 0 {
+                        proc.wired.unwire();
+                    } else if crate::smp::mips::is_online(cpu as usize) {
+                        proc.wired.wire_to(cpu as usize);
+                    } else {
+                        return Err(DevError::Einval);
+                    }
+                }
+                #[cfg(not(target_arch = "mips64"))]
+                {
+                    let _ = cpu;
+                    proc.wired.wire_to(0);
+                }
             }
             "private" => proc.private_memory = true,
             "trace" => {

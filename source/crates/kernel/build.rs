@@ -72,6 +72,7 @@ fn main() {
             );
             println!("cargo:rerun-if-changed=src/arch/loongarch64/boot.S");
         }
+        "mips64el-plan9" => {}
         other => {
             panic!("Plan 9 kernel: unsupported target '{other}'");
         }

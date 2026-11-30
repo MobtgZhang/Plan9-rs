@@ -47,6 +47,8 @@ pub(crate) const CPU_TYPE: &[u8] = if cfg!(target_arch = "x86_64") {
     b"arm64"
 } else if cfg!(target_arch = "riscv64") {
     b"riscv64"
+} else if cfg!(target_arch = "mips64") {
+    b"mips64el"
 } else {
     b"loongarch64"
 };

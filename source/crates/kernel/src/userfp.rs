@@ -3,7 +3,7 @@ use crate::proc::Proc;
 #[cfg(target_arch = "riscv64")]
 use core::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "riscv64", target_arch = "mips64"))]
 pub(crate) use plan9_arch::hal::context::FpuState as State;
 
 #[cfg(target_arch = "loongarch64")]
@@ -16,7 +16,7 @@ pub(crate) struct State {
 pub(crate) const SIZE: usize = 528;
 #[cfg(target_arch = "loongarch64")]
 pub(crate) const SIZE: usize = 272;
-#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "riscv64", target_arch = "mips64"))]
 pub(crate) const SIZE: usize = plan9_arch::hal::context::FPU_STATE_SIZE;
 
 #[cfg(target_arch = "loongarch64")]
@@ -45,7 +45,7 @@ pub(crate) unsafe fn capture() {
         return;
     }
     if let Some(proc) = crate::proc::curproc_mut() {
-        #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+        #[cfg(any(target_arch = "x86_64", target_arch = "riscv64", target_arch = "mips64"))]
         plan9_arch::hal::context::fpsave(&mut proc.user_fp);
         #[cfg(target_arch = "loongarch64")]
         (&raw const _user_fpregs).copy_to_nonoverlapping(&mut proc.user_fp.data, 1);
@@ -53,11 +53,22 @@ pub(crate) unsafe fn capture() {
 }
 
 pub(crate) unsafe fn resume(proc: &Proc) -> ! {
+    #[cfg(target_arch = "mips64")]
+    let local_frame = *proc.user_frame.as_ref().expect("missing user frame");
+    #[cfg(target_arch = "mips64")]
+    let frame = &raw const local_frame as u64;
+    #[cfg(not(target_arch = "mips64"))]
     let frame = proc.user_frame.as_ref().expect("missing user frame") as *const _ as u64;
     let root = proc.mmupdb.as_u64();
     #[cfg(not(target_arch = "aarch64"))]
     if available() {
         restore(&proc.user_fp);
+    }
+    #[cfg(target_arch = "mips64")]
+    {
+        plan9_arch::mips64::mmu::cr3_write(plan9_common::types::PhysAddr::new(root));
+        plan9_arch::mips64::cache::sync_local_text();
+        crate::smp::mips::leave_kernel();
     }
     plan9_arch::hal::switch_to_user::kernel_resume_user(frame, root)
 }
@@ -66,7 +77,7 @@ pub(crate) unsafe fn resume(proc: &Proc) -> ! {
 unsafe fn restore(state: &State) {
     #[cfg(target_arch = "x86_64")]
     plan9_arch::hal::context::fprestore(state);
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "mips64"))]
     plan9_arch::hal::context::fprestore(state);
     #[cfg(target_arch = "loongarch64")]
     (&raw mut _user_fpregs).copy_from_nonoverlapping(&state.data, 1);

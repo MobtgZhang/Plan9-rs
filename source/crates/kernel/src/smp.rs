@@ -35,6 +35,106 @@ pub fn online_cpus() -> usize {
     CPUS_ONLINE.load(Ordering::SeqCst)
 }
 
+#[cfg(target_arch = "mips64")]
+pub(crate) mod mips {
+    use super::{CPUS_ONLINE, CPU_COUNT, AtomicUsize, Ordering};
+    use plan9_arch::mips64::{cpu, mmu, timer, MAX_CPUS};
+
+    const FW_CFG: u64 = 0x1008_0100;
+    const MAILBOX_BASE: u64 = 0x3ff0_1000;
+    pub const STACK_SIZE: usize = 128 * 1024;
+
+    static NEXT_TICKET: AtomicUsize = AtomicUsize::new(0);
+    static SERVING: AtomicUsize = AtomicUsize::new(0);
+    static ONLINE_MASK: AtomicUsize = AtomicUsize::new(0);
+    static QUANTUM: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+
+    pub fn enter_kernel() {
+        let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
+        while SERVING.load(Ordering::Acquire) != ticket {
+            core::hint::spin_loop();
+        }
+    }
+
+    pub fn leave_kernel() {
+        SERVING.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn is_online(id: usize) -> bool {
+        id < MAX_CPUS && ONLINE_MASK.load(Ordering::Acquire) & (1 << id) != 0
+    }
+
+    pub fn advance_quantum() -> bool {
+        QUANTUM[cpu::cpu_id()].fetch_add(1, Ordering::Relaxed) % crate::sched::SCHED_QUANTUM as usize == 0
+    }
+
+    fn mailbox(id: usize) -> *mut u32 {
+        let address = MAILBOX_BASE + (((id / 4) as u64) << 44) + (id % 4) as u64 * 0x100;
+        mmu::mmio_phys_to_virt(address + 0x20) as *mut u32
+    }
+
+    unsafe fn fw_config_cpus() -> usize {
+        let selector = mmu::mmio_phys_to_virt(FW_CFG) as *mut u16;
+        let data = mmu::mmio_phys_to_virt(FW_CFG + 8) as *const u8;
+        selector.write_volatile(0);
+        if [data.read_volatile(), data.read_volatile(), data.read_volatile(), data.read_volatile()] != *b"QEMU" {
+            return 1;
+        }
+        selector.write_volatile(5u16.to_be());
+        usize::from(u16::from_le_bytes([data.read_volatile(), data.read_volatile()])).clamp(1, MAX_CPUS)
+    }
+
+    pub fn start_aps() {
+        unsafe extern "C" {
+            fn mips_ap_start();
+            static _mips_trap_stacks: u8;
+        }
+        let boot_cpu = cpu::cpu_id();
+        ONLINE_MASK.store(1 << boot_cpu, Ordering::Release);
+        let count = unsafe { fw_config_cpus() };
+        CPU_COUNT.store(count, Ordering::Release);
+        let secondary = (0..count).filter(|&id| id != boot_cpu);
+        for id in secondary.clone() {
+            let stack_top = (&raw const _mips_trap_stacks as usize) + (id + 1) * STACK_SIZE;
+            unsafe {
+                let mail = mailbox(id);
+                for word in 1..8 {
+                    mail.add(word).write_volatile(0);
+                }
+                mail.add(2).write_volatile(stack_top as u32 & 0x1fff_ffff);
+                cpu::sync();
+                mail.write_volatile(mips_ap_start as *const () as u32);
+                cpu::sync();
+            }
+        }
+        let start = timer::ms_since_boot();
+        while secondary.clone().any(|id| !is_online(id)) && timer::ms_since_boot().wrapping_sub(start) < 2_000 {
+            core::hint::spin_loop();
+        }
+        for id in secondary {
+            crate::serial::put_bytes(b"[smp] mips cpu ");
+            crate::serial::put_hex_u32(id as u32);
+            if is_online(id) {
+                crate::serial::put_bytes(b" online\n");
+            } else {
+                crate::serial::put_bytes(b" startup timed out\n");
+            }
+        }
+    }
+
+    #[no_mangle]
+    extern "C" fn mips_ap_main() -> ! {
+        let id = cpu::cpu_id();
+        mmu::init_local();
+        timer::init_timer();
+        unsafe { mailbox(id).write_volatile(0) };
+        CPUS_ONLINE.fetch_add(1, Ordering::Relaxed);
+        ONLINE_MASK.fetch_or(1 << id, Ordering::Release);
+        enter_kernel();
+        crate::syscall::resume_next(None);
+    }
+}
+
 // ============================================================================
 // RSDP / MADT discovery
 // ============================================================================

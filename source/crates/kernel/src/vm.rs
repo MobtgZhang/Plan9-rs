@@ -59,11 +59,12 @@ impl FrameAllocator {
         // We need static mut for the allocator - this is safe because we're
         // initializing it once at boot
         unsafe {
-            let alloc_ptr = allocator_base.as_u64() as *mut Self;
+            let allocator_virt = boot_memory_virt(allocator_base.as_u64()).as_u64();
+            let alloc_ptr = allocator_virt as *mut Self;
             serial::put_bytes(b"[FrameAllocator::new] STEP3: got ptr\n");
 
             // Create the bitmap as a separate slice of AtomicU64
-            let bitmap_ptr = (allocator_base.as_u64() + core::mem::size_of::<Self>() as u64) as *mut AtomicU64;
+            let bitmap_ptr = (allocator_virt + core::mem::size_of::<Self>() as u64) as *mut AtomicU64;
             let bitmap_slice = core::slice::from_raw_parts_mut(bitmap_ptr, bitmap_words);
 
             // Use write instead of write_bytes to properly initialize the entire struct
@@ -1647,9 +1648,9 @@ pub unsafe fn map_phys_range(phys: u64, size: u64) -> *mut u8 {
             serial::put_bytes(b"[map_phys_range] FAILED: phys outside direct map\n");
             return core::ptr::null_mut();
         }
-        #[cfg(target_arch = "loongarch64")]
-        let base_virt = crate::plan9_arch::loongarch64::mmu::mmio_phys_to_virt(phys_aligned);
-        #[cfg(not(target_arch = "loongarch64"))]
+        #[cfg(any(target_arch = "loongarch64", target_arch = "mips64"))]
+        let base_virt = crate::plan9_arch::hal::mmu::mmio_phys_to_virt(phys_aligned);
+        #[cfg(not(any(target_arch = "loongarch64", target_arch = "mips64")))]
         let base_virt = phys_to_virt(PhysAddr::new(phys_aligned)).as_u64();
         let result_virt = base_virt + (phys - phys_aligned);
         serial::put_bytes(b"[map_phys_range] DONE, virt=");
@@ -1704,6 +1705,12 @@ pub fn frame_alloc_one() -> Option<PhysAddr> {
     alloc_frame()
 }
 
+pub fn boot_memory_virt(address: u64) -> VirtAddr {
+    #[cfg(target_arch = "mips64")]
+    let address = plan9_arch::mips64::mmu::firmware_pointer(address);
+    VirtAddr::new(address)
+}
+
 /// Allocate a physical frame and zero it.
 pub fn alloc_frame_zeroed() -> Option<PhysAddr> {
     let paddr = alloc_frame()?;
@@ -1711,7 +1718,7 @@ pub fn alloc_frame_zeroed() -> Option<PhysAddr> {
     unsafe {
         // The boot kernel runs in the low identity mapping, so physical
         // frames inside the mapped window can be addressed directly.
-        core::ptr::write_bytes(paddr.as_u64() as *mut u8, 0, PAGESIZE);
+        core::ptr::write_bytes(boot_memory_virt(paddr.as_u64()).as_u64() as *mut u8, 0, PAGESIZE);
     }
 
     Some(paddr)

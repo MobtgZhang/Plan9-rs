@@ -6,7 +6,9 @@
 //! - System call handling
 //! - Page fault handling
 
-use crate::proc::{curproc, Proc, SavedUserFrame};
+#[cfg(not(target_arch = "mips64"))]
+use crate::proc::{curproc, Proc};
+use crate::proc::SavedUserFrame;
 use crate::sched::scheduler;
 use crate::fault::page_fault_handler as do_page_fault;
 
@@ -1438,4 +1440,82 @@ pub unsafe extern "C" fn loongarch64_user_trap_handler(fp: *mut u64) -> u64 {
     crate::syscall::user_return(result);
     *fp.add(3) = result as u64;
     fp as u64
+}
+
+#[cfg(target_arch = "mips64")]
+#[no_mangle]
+pub unsafe extern "C" fn mips_trap(saved: &mut SavedUserFrame) {
+    use plan9_arch::mips64::{cpu::read_cp0, mmu, timer};
+
+    let cause = read_cp0::<13, 0>() as u32;
+    let address = read_cp0::<8, 0>();
+    let code = (cause >> 2) & 31;
+    let user = saved.status & 0x18 == 0x10;
+    if user {
+        crate::smp::mips::enter_kernel();
+    }
+    if (code == 2 || code == 3) && mmu::refill(address, code == 3) {
+        if user {
+            crate::smp::mips::leave_kernel();
+        }
+        return;
+    }
+    if !user {
+        panic!("MIPS kernel trap: cause={cause:#x} pc={:#x} address={address:#x}", saved.pc);
+    }
+    if code == 0 && cause & (1 << 15) != 0 {
+        timer::set_oneshot(1);
+        crate::userfp::capture();
+        if plan9_arch::mips64::cpu::cpu_id() == 0 {
+            scheduler().timer_tick();
+        }
+        crate::syscall::user_tick(*saved);
+        crate::smp::mips::leave_kernel();
+        return;
+    }
+    crate::userfp::capture();
+    if code != 8 || cause >> 31 != 0 {
+        let reason = match code {
+            1 | 3 | 5 => "fault write",
+            2 | 4 | 19 => "fault read",
+            20 => "fault execute",
+            9 => "breakpoint",
+            _ => "illegal instruction",
+        };
+        let address = matches!(code, 1..=5 | 19 | 20).then_some(address);
+        crate::syscall::user_fault(*saved, reason, address);
+    }
+
+    saved.pc += 4;
+    let number = saved.gpr[2] as usize;
+    let frame = SyscallFrame {
+        exc: ExceptionFrame {
+            error_code: 0, rip: saved.pc, cs: 0, rflags: saved.status, rsp: saved.stack(), ss: 0,
+        },
+        syscall_num: number as u64,
+        arg0: saved.gpr[4], arg1: saved.gpr[5], arg2: saved.gpr[6],
+        arg3: saved.gpr[7], arg4: saved.gpr[8], arg5: saved.gpr[9], ret: 0,
+    };
+    let proc = crate::proc::curproc_mut().expect("syscall without a process");
+    proc.insyscall = true;
+    proc.nsyscall += 1;
+    proc.user_frame = Some(*saved);
+    crate::syscall::user_syscall_entry(4);
+
+    let result = crate::syscall::dispatch(number, &frame);
+    let proc = crate::proc::curproc_mut().expect("syscall returned without a process");
+    proc.insyscall = false;
+    if number == crate::syscall::nr::EXEC && result >= 0 && proc.has_exec_context() {
+        let mut frame = SavedUserFrame::default();
+        frame.set_entry(proc.get_exec_entry());
+        frame.set_stack(proc.get_exec_stack());
+        frame.status = plan9_arch::mips64::switch_to_user::user_status();
+        proc.user_frame = Some(frame);
+        proc.clear_exec_context();
+        crate::syscall::user_exec_return();
+        crate::userfp::resume(proc);
+    }
+    crate::syscall::user_return(result);
+    saved.set_ret(result as u64);
+    crate::smp::mips::leave_kernel();
 }

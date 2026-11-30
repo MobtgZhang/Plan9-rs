@@ -177,12 +177,17 @@ extern "C" {
 }
 
 unsafe fn reserve_kernel_image() {
-    let start = align_down(&_kernel_start as *const _ as u64, PAGESIZE as u64);
-    let end   = align_up  (&_kernel_end   as *const _ as u64, PAGESIZE as u64);
+    let boot_phys = |address: u64| {
+        #[cfg(target_arch = "mips64")]
+        let address = address & 0x1fff_ffff;
+        address
+    };
+    let start = align_down(boot_phys(&_kernel_start as *const _ as u64), PAGESIZE as u64);
+    let end   = align_up  (boot_phys(&_kernel_end   as *const _ as u64), PAGESIZE as u64);
     reserve_range(start, end);
 
-    let stk_start = align_down(&_bootstack_bottom as *const _ as u64, PAGESIZE as u64);
-    let stk_end   = align_up  (&_bootstack_top    as *const _ as u64, PAGESIZE as u64);
+    let stk_start = align_down(boot_phys(&_bootstack_bottom as *const _ as u64), PAGESIZE as u64);
+    let stk_end   = align_up  (boot_phys(&_bootstack_top    as *const _ as u64), PAGESIZE as u64);
     reserve_range(stk_start, stk_end);
 
     // The boot heap is live kernel memory; frames inside it must never

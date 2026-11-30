@@ -547,6 +547,8 @@ extern "C" {
 /// information pointer. Never returns.
 #[no_mangle]
 pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
+    #[cfg(target_arch = "mips64")]
+    let info = crate::plan9_arch::mips64::mmu::firmware_pointer(info);
     serial::put_bytes(b"[kernel] kstart entered\n");
     serial::put_bytes(b"[kernel] magic=");
     serial::put_hex_u64(magic);
@@ -767,8 +769,8 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
     serial::put_bytes(b"[kstart] boot heap_init\n");
     unsafe {
         heap::heap_init(
-            plan9_common::types::VirtAddr::new(crate::heap::BOOT_HEAP_START),
-            plan9_common::types::VirtAddr::new(crate::heap::BOOT_HEAP_END),
+            crate::vm::boot_memory_virt(crate::heap::BOOT_HEAP_START),
+            crate::vm::boot_memory_virt(crate::heap::BOOT_HEAP_END),
         );
     }
 
@@ -797,7 +799,7 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
     crate::crashdump::arm(&boot_info);
     mount_standard_devices();
 
-    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64"))]
     if fb_cfg.is_some() && !crate::vkey::init() {
         serial::put_bytes(b"[vkey] no virtio-keyboard found\n");
     }
@@ -880,6 +882,8 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
         plan9_arch::loongarch64::timer::clear_interrupt();
         plan9_arch::loongarch64::timer::set_oneshot(1);
     }
+    #[cfg(target_arch = "mips64")]
+    plan9_arch::mips64::timer::init_timer();
 
     // Step 5 — load init and switch to user mode.
     // Bring the other CPUs online first: they park until the scheduler is
@@ -958,7 +962,7 @@ fn install_rootfs(boot: &BootInfo) {
                 if name.ends_with("rootfs.cpio") {
                     let size = (m.end - m.start) as usize;
                     let bytes = unsafe {
-                        core::slice::from_raw_parts(m.start as *const u8, size)
+                        core::slice::from_raw_parts(crate::vm::boot_memory_virt(m.start).as_ptr(), size)
                     };
                     let _font_loaded = crate::font::load_font_from_cpio(bytes);
                     let count = if recovered { 0 } else { rf.import_cpio(bytes) };
@@ -1116,11 +1120,20 @@ fn switch_to_user(image: crate::init_loader::InitImage) -> ! {
     { frame.pstate = switch_to_user::USER_PSTATE_INIT; }
     #[cfg(target_arch = "loongarch64")]
     { frame.prmd = switch_to_user::USER_PRMD_INIT; }
+    #[cfg(target_arch = "mips64")]
+    { frame.status = switch_to_user::user_status(); }
     unsafe {
         crate::userfp::init_boot();
         #[cfg(target_arch = "riscv64")]
         { frame.sstatus = crate::userfp::user_sstatus(); }
         proc.user_frame = Some(frame);
+        #[cfg(target_arch = "mips64")]
+        {
+            crate::smp::mips::enter_kernel();
+            crate::smp::mips::start_aps();
+            crate::syscall::resume_user(proc)
+        }
+        #[cfg(not(target_arch = "mips64"))]
         crate::userfp::resume(proc)
     }
 }
@@ -1158,6 +1171,10 @@ fn panic_smoke() {
     #[cfg(target_arch = "loongarch64")]
     unsafe {
         core::arch::asm!(".word 0", options(noreturn));
+    }
+    #[cfg(target_arch = "mips64")]
+    unsafe {
+        core::arch::asm!(".word 0x00000037", options(noreturn));
     }
 }
 
@@ -1216,6 +1233,60 @@ fn panic(info: &PanicInfo) -> ! {
 }
 
 #[inline(never)]
+#[cfg(target_arch = "mips64")]
+fn panic_backtrace(console: &mut PanicConsole) {
+    use core::fmt::Write;
+    use plan9_arch::mips64::cpu::read_cp0;
+
+    unsafe extern "C" {
+        static _bootstack_bottom: u8;
+        static _bootstack_top: u8;
+        static _mips_trap_stacks: u8;
+        static _text_start: u8;
+        static _text_end: u8;
+    }
+    let epc = read_cp0::<14, 0>();
+    let _ = writeln!(console, "CP0 EPC={:#x} Cause={:#x} BadVAddr={:#x}",
+        epc, read_cp0::<13, 0>(), read_cp0::<8, 0>());
+
+    let stack: usize;
+    unsafe {
+        core::arch::asm!("move {stack}, $sp", stack = out(reg) stack, options(nomem, nostack));
+    }
+    let boot_stack = (&raw const _bootstack_bottom as usize)..(&raw const _bootstack_top as usize);
+    let stack_size = crate::smp::mips::STACK_SIZE;
+    let trap_base = &raw const _mips_trap_stacks as usize;
+    let trap_start = trap_base + plan9_arch::mips64::cpu::cpu_id() * stack_size;
+    let trap_stack = trap_start..trap_start + stack_size;
+    let text = (&raw const _text_start as usize)..(&raw const _text_end as usize);
+
+    let _ = writeln!(console, "Kernel backtrace (return PCs, sp={stack:#x}):");
+    let bounds = [boot_stack, trap_stack];
+    let Some(bounds) = bounds.iter().find(|range| range.contains(&stack)) else { return };
+    if stack & 7 != 0 {
+        return;
+    }
+    let mut depth = 0;
+    for address in (stack..bounds.end).step_by(8) {
+        let return_pc = unsafe { (address as *const usize).read_volatile() };
+        if return_pc & 3 != 0 || !text.contains(&return_pc) || return_pc < text.start + 8 {
+            continue;
+        }
+        let call = unsafe { ((return_pc - 8) as *const u32).read_volatile() };
+        let jal = call >> 26 == 3;
+        let jalr_ra = call & 0xfc1f_ffff == 0x0000_f809;
+        let bal = call & 0xffff_0000 == 0x0411_0000;
+        if jal || jalr_ra || bal {
+            let _ = writeln!(console, "  #{depth} {return_pc:#018x}");
+            depth += 1;
+            if depth == 32 {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "mips64"))]
 fn panic_backtrace(console: &mut PanicConsole) {
     use core::fmt::Write;
 
@@ -1291,5 +1362,10 @@ fn reboot_after_panic() {
     unsafe {
         let register = plan9_arch::loongarch64::mmu::mmio_phys_to_virt(0x100e_001e);
         (register as *mut u8).write_volatile(0x42);
+    }
+    #[cfg(target_arch = "mips64")]
+    unsafe {
+        let register = plan9_arch::mips64::mmu::mmio_phys_to_virt(0x1008_0010);
+        (register as *mut u8).write_volatile(0);
     }
 }

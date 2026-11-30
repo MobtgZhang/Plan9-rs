@@ -15,7 +15,7 @@ use alloc::format;
 use alloc::vec;
 
 use crate::proc::{ Proc, Pid, State, curproc, curproc_mut, Label, ProcSegment, SegType, AlarmReq };
-use crate::USER_BASE;
+use crate::{USER_BASE, USER_ELF_BIAS};
 use crate::sched::scheduler;
 use crate::procfs::{record_trace, TraceEvent};
 use crate::plan9_common::sync::Spinlock;
@@ -785,7 +785,12 @@ static RETIRED_ROOTS: Spinlock<Vec<crate::plan9_common::types::PhysAddr>> = Spin
 static BROKEN_PROCS: Spinlock<VecDeque<Pid>> = Spinlock::new(VecDeque::new());
 const MAX_BROKEN_PROCS: usize = 4;
 
-fn resume_user(proc: &'static mut Proc) -> ! {
+pub(crate) fn resume_user(proc: &'static mut Proc) -> ! {
+    #[cfg(target_arch = "mips64")]
+    if !proc.wired.can_run_on(plan9_arch::mips64::cpu::cpu_id()) {
+        set_user_ready(proc);
+        resume_next(ready_user(proc.pid));
+    }
     if proc.insyscall && core::mem::take(&mut proc.stop_on_return) {
         proc.stopped_from = Some(State::Ready);
         proc.state = State::Stopped;
@@ -820,11 +825,18 @@ fn resume_user(proc: &'static mut Proc) -> ! {
     unsafe { crate::userfp::resume(curproc().unwrap()) }
 }
 
-fn resume_next(next: Option<crate::proc::Pid>) -> ! {
+pub(crate) fn resume_next(next: Option<crate::proc::Pid>) -> ! {
+    #[cfg(target_arch = "mips64")]
+    {
+        crate::proc::clear_curproc();
+        plan9_arch::mips64::mmu::cr3_write(crate::plan9_common::types::PhysAddr::new(0));
+    }
     let mut next = next;
     let mut last_poll = None;
     loop {
-        if let Some(proc) = next.and_then(crate::proc::find_proc) {
+        if let Some(proc) = next.take().and_then(crate::proc::find_proc)
+            .filter(|proc| proc.state == State::Ready)
+        {
             resume_user(proc);
         }
         let now = plan9_arch::hal::timer::ms_since_boot();
@@ -834,14 +846,26 @@ fn resume_next(next: Option<crate::proc::Pid>) -> ! {
             next = ready_user(0);
             last_poll = Some(now);
         }
+        #[cfg(target_arch = "mips64")]
+        if next.is_none() {
+            crate::smp::mips::leave_kernel();
+            while plan9_arch::hal::timer::ms_since_boot() == now {
+                core::hint::spin_loop();
+            }
+            crate::smp::mips::enter_kernel();
+        }
         core::hint::spin_loop();
     }
 }
 
 fn ready_user(excluding: crate::proc::Pid) -> Option<crate::proc::Pid> {
     let now = plan9_arch::hal::timer::ms_since_boot();
+    #[cfg(target_arch = "mips64")]
+    let cpu = plan9_arch::mips64::cpu::cpu_id();
+    #[cfg(not(target_arch = "mips64"))]
+    let cpu = 0;
     scheduler().procs.iter_mut().filter(|proc| proc.pid != excluding && proc.state == State::Ready
-        && proc.user_frame.is_some() && proc.wired.can_run_on(0))
+        && proc.user_frame.is_some() && proc.wired.can_run_on(cpu))
         .filter_map(|proc| {
             crate::useredf::update(proc, now);
             crate::useredf::rank(proc).map(|rank| (rank, proc.pid <= excluding, proc.pid))
@@ -1062,7 +1086,7 @@ unsafe fn translate_user_paddr(pml4_phys: u64, vaddr: u64) -> u64 {
 }
 
 fn user_leaf(entry: u64, writable: bool) -> bool {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "mips64"))]
     let allowed = entry & 4 != 0 && (!writable || entry & 2 != 0);
     #[cfg(target_arch = "aarch64")]
     let allowed = entry & (1 << 6) != 0 && (!writable || entry & (1 << 7) == 0);
@@ -1237,7 +1261,9 @@ fn sys_internalexec(frame: &SyscallFrame) -> Result<usize> {
     let want_machine: u16 = 243; // EM_RISCV
     #[cfg(target_arch = "loongarch64")]
     let want_machine: u16 = 258; // EM_LOONGARCH
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")))]
+    #[cfg(target_arch = "mips64")]
+    let want_machine: u16 = 8;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64")))]
     let want_machine: u16 = 62;
     if machine != want_machine {
         return Err(Error::Ebadexec);
@@ -1247,7 +1273,7 @@ fn sys_internalexec(frame: &SyscallFrame) -> Result<usize> {
         data[24], data[25], data[26], data[27],
         data[28], data[29], data[30], data[31],
     ]);
-    let entry = entry_file + USER_BASE;
+    let entry = entry_file + USER_ELF_BIAS;
 
     let phoff = u64::from_le_bytes([
         data[32], data[33], data[34], data[35],
@@ -1273,7 +1299,9 @@ fn sys_internalexec(frame: &SyscallFrame) -> Result<usize> {
     let _ = cr3;
 
     // Relocate absolute .got pointers into the user image.
-    patch_got(&mut data);
+    if USER_ELF_BIAS != 0 {
+        patch_got(&mut data);
+    }
 
     cleanup_process_segments(proc);
     crate::init_loader::clear_user_mappings(pml4);
@@ -1319,7 +1347,7 @@ fn sys_internalexec(frame: &SyscallFrame) -> Result<usize> {
             ph[44], ph[45], ph[46], ph[47],
         ]);
 
-        let seg_start = p_vaddr + USER_BASE;
+        let seg_start = p_vaddr + USER_ELF_BIAS;
         let seg_end = seg_start + p_memsz;
         let data_end = seg_start + p_filesz as u64;
 
@@ -1342,7 +1370,7 @@ fn sys_internalexec(frame: &SyscallFrame) -> Result<usize> {
             // The kernel boot identity map covers low physical memory; write
             // through the physical address rather than the high-half mirror,
             // which is not guaranteed to exist in the process PML4.
-            let frame_ptr = frame.as_u64() as *mut u8;
+            let frame_ptr = crate::vm::boot_memory_virt(frame.as_u64()).as_u64() as *mut u8;
             unsafe {
                 core::ptr::write_bytes(frame_ptr, 0, PAGE_SIZE);
             }
@@ -1374,6 +1402,10 @@ fn sys_internalexec(frame: &SyscallFrame) -> Result<usize> {
             }
             if p_flags & 1 == 0 {
                 flags |= 1u64 << 63; // non-executable
+            }
+            #[cfg(target_arch = "mips64")]
+            if p_flags & 1 != 0 {
+                plan9_arch::mips64::cache::publish_text(frame_ptr as u64, PAGE_SIZE);
             }
             unsafe {
                 if crate::init_loader::map_user_page(
@@ -1411,13 +1443,15 @@ fn sys_internalexec(frame: &SyscallFrame) -> Result<usize> {
     // freed memory instead of its argv.  Flush before returning to user
     // mode (x86_64 gets the same effect from the CR3 reload in the
     // scheduler).
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "mips64"))]
     crate::plan9_arch::hal::mmu::flush_tlb();
 
     // Publish the new image's segment table for /proc/N/mem and status:
     // the PT_LOAD segments plus the freshly mapped user stack.
-    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64")))]
     const STACK_TOP: u64 = 0x0000_7FFF_FFFF_F000;
+    #[cfg(target_arch = "mips64")]
+    const STACK_TOP: u64 = crate::init_loader::USER_STACK_TOP;
     #[cfg(target_arch = "loongarch64")]
     const STACK_TOP: u64 = 0xFFFF_8000_7FFF_F000;
     #[cfg(target_arch = "riscv64")]
@@ -1590,7 +1624,7 @@ fn patch_got(data: &mut [u8]) {
                 // above).  .data.rel.ro also contains small integers,
                 // lengths, and packed table fields that must not be touched.
                 if val >= lo && val < hi {
-                    let relocated = val + USER_BASE;
+                    let relocated = val + USER_ELF_BIAS;
                     data[p..p + 8].copy_from_slice(&relocated.to_le_bytes());
                 }
             }
@@ -1690,7 +1724,9 @@ fn build_exec_stack(
     const TOP: u64 = 0xFFFF_8000_7FFF_F000;
     #[cfg(target_arch = "riscv64")]
     const TOP: u64 = 0x0000_003F_FFFF_F000;
-    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    #[cfg(target_arch = "mips64")]
+    const TOP: u64 = crate::init_loader::USER_STACK_TOP;
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64")))]
     const TOP: u64 = 0x0000_7FFF_FFFF_F000;
     // 32 pages = 128 KiB of user stack: comfortable for command programs
     // that keep line arenas on the stack (rc can have deep recursion).
@@ -1708,7 +1744,7 @@ fn build_exec_stack(
     for page in 0..PAGES {
         let vaddr = base + page as u64 * PAGE_SIZE as u64;
         let frame = crate::vm::alloc_frame().ok_or(Error::Enomem)?;
-        let frame_ptr = frame.as_u64() as *mut u8;
+        let frame_ptr = crate::vm::boot_memory_virt(frame.as_u64()).as_u64() as *mut u8;
         unsafe {
             core::ptr::write_bytes(frame_ptr, 0, PAGE_SIZE);
         }
@@ -1739,10 +1775,10 @@ fn build_exec_stack(
         frames[page] + within as u64
     };
     let write_u64 = |addr: usize, val: u64| {
-        unsafe { core::ptr::write(phys_addr(addr) as *mut u64, val); }
+        unsafe { core::ptr::write(crate::vm::boot_memory_virt(phys_addr(addr)).as_u64() as *mut u64, val); }
     };
     let write_byte = |addr: usize, val: u8| {
-        unsafe { core::ptr::write(phys_addr(addr) as *mut u8, val); }
+        unsafe { core::ptr::write(crate::vm::boot_memory_virt(phys_addr(addr)).as_u64() as *mut u8, val); }
     };
     let write_bytes = |addr: usize, bytes: &[u8]| {
         for (i, b) in bytes.iter().enumerate() {
@@ -1915,15 +1951,19 @@ const USER_DATA_BASE: u64 = 0x600000;
 const USER_STACK_BASE: u64 = 0xFFFF_8000_7FFF_F000;
 #[cfg(target_arch = "aarch64")]
 const USER_STACK_BASE: u64 = 0x0000_7FFF_FFFF_F000;
-#[cfg(not(any(target_arch = "aarch64", target_arch = "loongarch64")))]
+#[cfg(target_arch = "mips64")]
+const USER_STACK_BASE: u64 = crate::init_loader::USER_STACK_TOP;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "loongarch64", target_arch = "mips64")))]
 const USER_STACK_BASE: u64 = 0x7fff_f000;
 const USER_STACK_SIZE: u64 = 0x10000;
 
 /// Maximum virtual address for user space
 #[cfg(target_arch = "loongarch64")]
 const MAX_VADDR: u64 = 0xFFFF_8000_7FFF_FFFF;
-#[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+#[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64")))]
 const MAX_VADDR: u64 = 0x0000_7FFF_FFFF_FFFF;
+#[cfg(target_arch = "mips64")]
+const MAX_VADDR: u64 = plan9_arch::hal::paging::USER_VIRT_END;
 // Sv39 lower canonical half, below the kernel's high-half root entries.
 #[cfg(target_arch = "riscv64")]
 const MAX_VADDR: u64 = 0x0000_00FF_FFFF_FFFF;
@@ -3331,7 +3371,9 @@ pub(crate) fn patch_user_text(proc: &Proc, address: u64, bytes: &[u8]) -> Result
         return Err(Error::Efault);
     }
     let destination = crate::vm::phys_to_virt(crate::plan9_common::types::PhysAddr::new(pa)).as_u64();
-    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), destination as *mut u8, bytes.len()) };
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), crate::vm::boot_memory_virt(destination).as_u64() as *mut u8, bytes.len()) };
+    #[cfg(target_arch = "mips64")]
+    plan9_arch::mips64::cache::publish_text(destination, bytes.len());
     #[cfg(target_arch = "aarch64")]
     unsafe {
         let ctr: u64;
@@ -3424,6 +3466,8 @@ fn capture_kernel_context() -> [u64; 2] {
         core::arch::asm!("auipc {pc}, 0", "mv {sp}, sp", pc = out(reg) pc, sp = out(reg) sp, options(nomem, nostack));
         #[cfg(target_arch = "loongarch64")]
         core::arch::asm!("pcaddi {pc}, 0", "move {sp}, $sp", pc = out(reg) pc, sp = out(reg) sp, options(nomem, nostack));
+        #[cfg(target_arch = "mips64")]
+        core::arch::asm!("move {pc}, $ra", "move {sp}, $sp", pc = out(reg) pc, sp = out(reg) sp, options(nomem, nostack));
     }
     [pc, sp]
 }
@@ -3463,6 +3507,11 @@ pub(crate) fn user_return(result: i64) {
     if proc.state == State::Stopped {
         resume_next(ready_user(proc.pid));
     }
+    #[cfg(target_arch = "mips64")]
+    if !proc.wired.can_run_on(plan9_arch::mips64::cpu::cpu_id()) {
+        set_user_ready(proc);
+        resume_next(ready_user(proc.pid));
+    }
     if proc.user_edf.as_ref().is_some_and(|edf| edf.admitted()) {
         reschedule_user(proc, None, false);
         crate::useredf::dispatch(proc, now);
@@ -3478,6 +3527,14 @@ pub(crate) fn user_tick(frame: crate::proc::SavedUserFrame) {
     if proc.state != State::Running || proc.insyscall {
         return;
     }
+    #[cfg(target_arch = "mips64")]
+    if core::mem::take(&mut proc.stop_on_return) {
+        proc.user_frame = Some(frame);
+        proc.stopped_from = Some(State::Ready);
+        proc.state = State::Stopped;
+        wake_stop_waiters(proc.pid, true);
+        resume_next(ready_user(proc.pid));
+    }
     proc.kernel_context = Some(capture_kernel_context());
     let now = plan9_arch::hal::timer::ms_since_boot();
     crate::useredf::account(proc, now);
@@ -3489,6 +3546,9 @@ pub(crate) fn user_tick(frame: crate::proc::SavedUserFrame) {
         proc.user_frame = Some(frame);
         resume_user(proc);
     }
+    #[cfg(target_arch = "mips64")]
+    let quantum_expired = crate::smp::mips::advance_quantum();
+    #[cfg(not(target_arch = "mips64"))]
     let quantum_expired = scheduler().should_preempt();
     if quantum_expired {
         let current_pid = proc.pid;
@@ -3515,11 +3575,15 @@ pub(crate) fn user_tick(frame: crate::proc::SavedUserFrame) {
 
 fn reschedule_user(proc: &mut Proc, frame: Option<crate::proc::SavedUserFrame>, quantum_expired: bool) {
     let rank = crate::useredf::rank(proc);
+    #[cfg(target_arch = "mips64")]
+    let migrate = !proc.wired.can_run_on(plan9_arch::mips64::cpu::cpu_id());
+    #[cfg(not(target_arch = "mips64"))]
+    let migrate = false;
     let next = ready_user(proc.pid);
     let preempt = next.and_then(crate::proc::find_proc).as_deref().and_then(crate::useredf::rank).is_some_and(|other| {
         rank.is_some_and(|current| other < current || (current.0 != 0 && quantum_expired && !proc.fixedpri))
     });
-    if rank.is_none() || preempt {
+    if migrate || rank.is_none() || preempt {
         if let Some(frame) = frame {
             proc.user_frame = Some(frame);
         }
@@ -3536,6 +3600,9 @@ pub(crate) fn user_syscall_entry(instruction_size: u64) {
         return;
     }
     let Some(frame) = proc.user_frame.as_mut() else { return };
+    #[cfg(target_arch = "mips64")]
+    { frame.pc = frame.pc.wrapping_sub(instruction_size); }
+    #[cfg(not(target_arch = "mips64"))]
     frame.set_entry(frame.entry().wrapping_sub(instruction_size));
     crate::useredf::account(proc, plan9_arch::hal::timer::ms_since_boot());
     proc.insyscall = false;
@@ -4433,7 +4500,11 @@ fn is_user_addr(addr: u64) -> bool {
     {
         addr < 1 << 38
     }
-    #[cfg(not(any(target_arch = "loongarch64", target_arch = "riscv64")))]
+    #[cfg(target_arch = "mips64")]
+    {
+        addr <= plan9_arch::hal::paging::USER_VIRT_END
+    }
+    #[cfg(not(any(target_arch = "loongarch64", target_arch = "riscv64", target_arch = "mips64")))]
     {
         addr < 0x8000_0000_0000
     }

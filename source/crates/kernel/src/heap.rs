@@ -126,7 +126,9 @@ pub static mut STATIC_HEAP: StaticHeap = StaticHeap {
 pub const BOOT_HEAP_START: u64 = 0x4200_0000; // RAM base + 32 MiB
 #[cfg(target_arch = "riscv64")]
 pub const BOOT_HEAP_START: u64 = 0x8200_0000; // RAM base + 32 MiB
-#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+#[cfg(target_arch = "mips64")]
+pub const BOOT_HEAP_START: u64 = 0x0400_0000;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "mips64")))]
 pub const BOOT_HEAP_START: u64 = 0x0100_0000; // 16 MiB
 pub const BOOT_HEAP_SIZE:  u64 = 0x0200_0000; // 32 MiB
 pub const BOOT_HEAP_END:   u64 = BOOT_HEAP_START + BOOT_HEAP_SIZE;

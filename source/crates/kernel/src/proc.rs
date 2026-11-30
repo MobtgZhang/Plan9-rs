@@ -637,7 +637,8 @@ pub type Pid = u32;
 #[cfg(not(any(
     target_arch = "aarch64",
     target_arch = "riscv64",
-    target_arch = "loongarch64"
+    target_arch = "loongarch64",
+    target_arch = "mips64"
 )))]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -715,6 +716,39 @@ pub struct SavedUserFrame {
     pub sp: u64,
 }
 
+#[cfg(target_arch = "mips64")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SavedUserFrame {
+    pub gpr: [u64; 32],
+    pub pc: u64,
+    pub status: u64,
+    pub hi: u64,
+    pub lo: u64,
+}
+
+#[cfg(target_arch = "mips64")]
+const _: () = assert!(core::mem::size_of::<SavedUserFrame>() == 288);
+
+#[cfg(target_arch = "mips64")]
+impl SavedUserFrame {
+    pub fn entry(&self) -> u64 { self.pc }
+    pub fn stack(&self) -> u64 { self.gpr[29] }
+    pub fn set_entry(&mut self, value: u64) {
+        self.pc = value;
+        self.gpr[25] = value;
+    }
+    pub fn set_stack(&mut self, value: u64) { self.gpr[29] = value; }
+    pub fn set_ret(&mut self, value: u64) { self.gpr[2] = value; }
+    pub fn set_note_args(&mut self, registers: u64, message: u64) {
+        self.gpr[4] = registers;
+        self.gpr[5] = message;
+        self.gpr[31] = 0;
+    }
+    pub fn restore_mode_from(&mut self, original: &Self) { self.status = original.status; }
+}
+
+#[cfg(not(target_arch = "mips64"))]
 impl SavedUserFrame {
     /// User resume address (RIP / PC).
     #[inline]
@@ -2648,12 +2682,24 @@ impl<'a> Iterator for ProcTableIter<'a> {
 /// This is set via per-CPU data (GS base on x86_64). Using an atomic
 /// `Ptr` avoids the `static mut` shared-reference lints while still
 /// letting us store a raw pointer.
+#[cfg(not(target_arch = "mips64"))]
 static CURPROC: core::sync::atomic::AtomicPtr<Proc> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
+#[cfg(target_arch = "mips64")]
+static CURPROCS: [core::sync::atomic::AtomicPtr<Proc>; plan9_arch::mips64::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; plan9_arch::mips64::MAX_CPUS];
+
+fn curproc_slot() -> &'static core::sync::atomic::AtomicPtr<Proc> {
+    #[cfg(target_arch = "mips64")]
+    return &CURPROCS[plan9_arch::mips64::cpu::cpu_id()];
+    #[cfg(not(target_arch = "mips64"))]
+    &CURPROC
+}
+
 /// Get pointer to current process
 pub fn curproc() -> Option<&'static Proc> {
-    let ptr = CURPROC.load(core::sync::atomic::Ordering::Acquire);
+    let ptr = curproc_slot().load(core::sync::atomic::Ordering::Acquire);
     if ptr.is_null() {
         None
     } else {
@@ -2664,7 +2710,7 @@ pub fn curproc() -> Option<&'static Proc> {
 /// Get mutable pointer to current process
 #[allow(clippy::mut_from_ref)]
 pub fn curproc_mut() -> Option<&'static mut Proc> {
-    let ptr = CURPROC.load(core::sync::atomic::Ordering::Acquire);
+    let ptr = curproc_slot().load(core::sync::atomic::Ordering::Acquire);
     if ptr.is_null() {
         None
     } else {
@@ -2674,12 +2720,12 @@ pub fn curproc_mut() -> Option<&'static mut Proc> {
 
 /// Set current process pointer
 pub fn set_curproc(proc: &'static mut Proc) {
-    CURPROC.store(proc as *mut Proc, core::sync::atomic::Ordering::Release);
+    curproc_slot().store(proc as *mut Proc, core::sync::atomic::Ordering::Release);
 }
 
 /// Clear current process pointer
 pub fn clear_curproc() {
-    CURPROC.store(core::ptr::null_mut(), core::sync::atomic::Ordering::Release);
+    curproc_slot().store(core::ptr::null_mut(), core::sync::atomic::Ordering::Release);
 }
 
 pub(crate) fn with_syscall_proc<T>(proc: &mut Proc, run: impl FnOnce(&mut Proc) -> T) -> T {
@@ -2688,11 +2734,11 @@ pub(crate) fn with_syscall_proc<T>(proc: &mut Proc, run: impl FnOnce(&mut Proc) 
     struct Restore(*mut Proc);
     impl Drop for Restore {
         fn drop(&mut self) {
-            CURPROC.store(self.0, Ordering::Release);
+            curproc_slot().store(self.0, Ordering::Release);
         }
     }
 
-    let previous = Restore(CURPROC.swap(proc as *mut Proc, Ordering::AcqRel));
+    let previous = Restore(curproc_slot().swap(proc as *mut Proc, Ordering::AcqRel));
     let result = run(proc);
     drop(previous);
     result

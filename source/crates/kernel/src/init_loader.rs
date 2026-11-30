@@ -43,6 +43,7 @@ fn record_user_seg(tag: u8, base: u64, top: u64) {
 }
 
 use crate::USER_BASE as USER_LOAD_BASE;
+use crate::USER_ELF_BIAS;
 
 /// Where the user stack lives.
 // loongarch64: top of the VSEG 0xF user region (canonical: bit 47 is
@@ -54,7 +55,9 @@ const USER_STACK_TOP:  u64 = 0xFFFF_8000_7FFF_F000;
 // so the stack tops out just under 256 GiB.
 #[cfg(target_arch = "riscv64")]
 const USER_STACK_TOP:  u64 = 0x0000_003F_FFFF_F000;
-#[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+#[cfg(target_arch = "mips64")]
+pub(crate) const USER_STACK_TOP: u64 = plan9_arch::hal::paging::USER_VIRT_END & !0xfff;
+#[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64")))]
 const USER_STACK_TOP:  u64 = 0x0000_7FFF_FFFF_F000;
 const USER_STACK_PAGES: u64 = 32;
 const USER_STACK_SIZE:  u64 = USER_STACK_PAGES * PAGESIZE as u64;
@@ -266,7 +269,7 @@ pub fn load_init(boot: &BootInfo) -> Option<InitImage> {
 
     // Validate that the module starts with an ELF magic.
     unsafe {
-        let base = module.start as *const u8;
+        let base = crate::vm::boot_memory_virt(module.start).as_ptr::<u8>();
         if core::slice::from_raw_parts(base, 4) != b"\x7FELF" {
             crate::serial::put_bytes(b"[init_loader] module is not ELF\n");
             return None;
@@ -504,12 +507,12 @@ pub unsafe fn map_user_page(
 }
 
 pub unsafe fn read_pte(table: u64, index: usize) -> u64 {
-    let ptr = table as *const u64;
+    let ptr = crate::vm::boot_memory_virt(table).as_ptr::<u64>();
     core::ptr::read_volatile(ptr.add(index))
 }
 
 pub unsafe fn write_pte(table: u64, index: usize, val: u64) {
-    let ptr = table as *mut u64;
+    let ptr = crate::vm::boot_memory_virt(table).as_u64() as *mut u64;
     core::ptr::write_volatile(ptr.add(index), val);
 }
 
@@ -522,7 +525,7 @@ pub unsafe fn write_pte(table: u64, index: usize, val: u64) {
 /// (USER_BASE = 1 GiB).  This avoids reusing GRUB's huge 2 MiB PDEs, which
 /// would otherwise make `map_user_page` treat a huge mapping as a PT pointer.
 /// The high canonical kernel mirror (PML4[256..511]) is copied verbatim.
-#[cfg(not(target_arch = "loongarch64"))]
+#[cfg(not(any(target_arch = "loongarch64", target_arch = "mips64")))]
 pub unsafe fn copy_kernel_pml4_into(new_pml4: PhysAddr) -> Option<()> {
     // Read the boot PML4 from the current root table.
     let boot_pml4: u64 = crate::plan9_arch::hal::mmu::cr3_read().as_u64();
@@ -630,7 +633,7 @@ pub unsafe fn copy_kernel_pml4_into(new_pml4: PhysAddr) -> Option<()> {
 
 /// On LoongArch the kernel runs in global DMW windows; per-process page
 /// tables contain only user mappings, installed on demand by `map_user_page`.
-#[cfg(target_arch = "loongarch64")]
+#[cfg(any(target_arch = "loongarch64", target_arch = "mips64"))]
 pub unsafe fn copy_kernel_pml4_into(_new_pml4: PhysAddr) -> Option<()> {
     Some(())
 }
@@ -722,7 +725,7 @@ pub unsafe fn copy_user_mappings(parent_pml4: u64, child_pml4: PhysAddr) -> Opti
                         f
                     };
                     #[cfg(not(target_arch = "aarch64"))]
-                    let flags = pte & 0xFFF;
+                    let flags = pte & (0xFFF | PTE_NX);
                     let parent_frame = pte & 0x000F_FFFF_FFFF_F000;
 
                     let new_frame = match frame_alloc::frame_alloc_zeroed() {
@@ -730,9 +733,13 @@ pub unsafe fn copy_user_mappings(parent_pml4: u64, child_pml4: PhysAddr) -> Opti
                         None => return None,
                     };
 
-                    let src = parent_frame as *const u8;
-                    let dst = new_frame.as_u64() as *mut u8;
+                    let src = crate::vm::boot_memory_virt(parent_frame).as_ptr::<u8>();
+                    let dst = crate::vm::boot_memory_virt(new_frame.as_u64()).as_u64() as *mut u8;
                     core::ptr::copy_nonoverlapping(src, dst, page_size);
+                    #[cfg(target_arch = "mips64")]
+                    if flags & PTE_NX == 0 {
+                        plan9_arch::mips64::cache::publish_text(dst as u64, page_size);
+                    }
 
                     if map_user_page(child_pml4, vaddr, new_frame.as_u64(), flags).is_none() {
                         return None;
@@ -820,7 +827,7 @@ pub unsafe fn copy_user_mappings(parent_pml4: u64, child_pml4: PhysAddr) -> Opti
 /// Walk the ELF program headers and map every PT_LOAD segment into the
 /// user half of the new address space.
 unsafe fn map_elf_segments(pml4: PhysAddr, module: &crate::entry::RawModuleInfo) -> Option<u64> {
-    let base = module.start as *const u8;
+    let base = crate::vm::boot_memory_virt(module.start).as_ptr::<u8>();
 
     // ELF64 header layout
     #[derive(Copy, Clone)]
@@ -846,7 +853,7 @@ unsafe fn map_elf_segments(pml4: PhysAddr, module: &crate::entry::RawModuleInfo)
     let phoff = ehdr.e_phoff as usize;
     let phnum = ehdr.e_phnum as usize;
     let phsize = ehdr.e_phentsize as usize;
-    let entry = ehdr.e_entry + USER_LOAD_BASE;
+    let entry = ehdr.e_entry + USER_ELF_BIAS;
 
     // Derive the link-time image range from the PT_LOAD segments.  The
     // default link base differs per target (aarch64 links at 0x20_0000,
@@ -935,7 +942,7 @@ unsafe fn map_elf_segments(pml4: PhysAddr, module: &crate::entry::RawModuleInfo)
                         // .data.rel.ro section also contains small integers
                         // and packed table fields that must stay unchanged.
                         if val >= img_lo && val < img_hi {
-                            *p = val + USER_LOAD_BASE;
+                            *p = val + USER_ELF_BIAS;
                         }
                     }
                 }
@@ -956,14 +963,14 @@ unsafe fn map_elf_segments(pml4: PhysAddr, module: &crate::entry::RawModuleInfo)
         if ph.p_type != PT_LOAD { continue; }
         loaded = true;
         crate::serial::put_bytes(b"[map_elf] segment vaddr=");
-        crate::serial::put_hex_u64(ph.p_vaddr + USER_LOAD_BASE);
+        crate::serial::put_hex_u64(ph.p_vaddr + USER_ELF_BIAS);
         crate::serial::put_bytes(b" memsz=");
         crate::serial::put_hex_u64(ph.p_memsz);
         crate::serial::put_bytes(b"\n");
 
         // Relocate the whole segment uniformly into the user half.
-        let seg_start_vaddr = ph.p_vaddr + USER_LOAD_BASE;
-        let seg_end_vaddr   = ph.p_vaddr + USER_LOAD_BASE + ph.p_memsz;
+        let seg_start_vaddr = ph.p_vaddr + USER_ELF_BIAS;
+        let seg_end_vaddr   = ph.p_vaddr + USER_ELF_BIAS + ph.p_memsz;
         let data_end_vaddr  = seg_start_vaddr + ph.p_filesz;
 
         // Record the segment layout for /proc (writable -> data, else text).
@@ -989,7 +996,7 @@ unsafe fn map_elf_segments(pml4: PhysAddr, module: &crate::entry::RawModuleInfo)
                 let file_off = ph.p_offset + (copy_start - seg_start_vaddr);
                 let copy_len = (copy_end - copy_start) as usize;
                 let src = (base as usize + file_off as usize) as *const u8;
-                let dst = (phys.as_u64() as *mut u8).add(dst_off);
+                let dst = (crate::vm::boot_memory_virt(phys.as_u64()).as_u64() as *mut u8).add(dst_off);
                 core::ptr::copy_nonoverlapping(src, dst, copy_len);
             }
 
@@ -1001,6 +1008,11 @@ unsafe fn map_elf_segments(pml4: PhysAddr, module: &crate::entry::RawModuleInfo)
                 flags |= PTE_RDONLY;
             }
             if ph.p_flags & 0x1 == 0 { flags |= PTE_NX; }
+            #[cfg(target_arch = "mips64")]
+            if flags & PTE_NX == 0 {
+                let address = crate::vm::boot_memory_virt(phys.as_u64()).as_u64();
+                plan9_arch::mips64::cache::publish_text(address, PAGESIZE as usize);
+            }
             map_user_page(pml4, cur_vaddr, phys.as_u64(), flags)?;
             cur_vaddr += PAGESIZE as u64;
         }

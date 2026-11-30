@@ -4,8 +4,12 @@
 
 #![no_std]
 #![allow(dead_code)]
+#![cfg_attr(target_arch = "mips64", feature(asm_experimental_arch))]
 
 extern crate alloc;
+
+#[cfg(target_arch = "mips64")]
+core::arch::global_asm!(include_str!("arch/mips64/boot.S"));
 extern crate plan9_common;
 extern crate plan9_arch;
 extern crate plan9_drivers;
@@ -57,7 +61,7 @@ mod crashdump;
 pub mod cpio;
 pub mod upasswd;
 pub mod keymap;
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64"))]
 pub mod vkey;
 
 // Devices
@@ -139,5 +143,9 @@ pub const USER_BASE: u64 = 0xFFFF_8000_4000_0000;
 pub const USER_BASE: u64 = 0x0000_0080_0000_0000;
 #[cfg(not(any(target_arch = "aarch64", target_arch = "loongarch64")))]
 pub const USER_BASE: u64 = 0x0000_0000_4000_0000;
+#[cfg(target_arch = "mips64")]
+pub const USER_ELF_BIAS: u64 = 0;
+#[cfg(not(target_arch = "mips64"))]
+pub const USER_ELF_BIAS: u64 = USER_BASE;
 pub const KERNEL_BASE: u64 = 0xFFFF_8000_0000_0000;
 
