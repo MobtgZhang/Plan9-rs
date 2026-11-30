@@ -30,6 +30,7 @@
 //!   arch: riscv64 | loongarch64
 
 use anyhow::{Context, Result};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -39,6 +40,7 @@ const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 // COFF machine types.
 const IMAGE_FILE_MACHINE_RISCV64: u16 = 0x5064;
 const IMAGE_FILE_MACHINE_LOONGARCH64: u16 = 0x6264;
+const IMAGE_FILE_MACHINE_MIPS: u16 = 0x0166;
 
 // Section characteristics.
 const IMAGE_SCN_CNT_CODE: u32 = 0x00000020;
@@ -105,6 +107,66 @@ struct Elf64Phdr {
     p_align: u64,
 }
 
+fn mips_relocations(elf: &[u8], image_base: u64) -> Result<Vec<u8>> {
+    fn read(bytes: &[u8], offset: usize) -> u64 {
+        u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+    }
+    let section_offset = read(elf, 40) as usize;
+    let section_count = u16::from_le_bytes([elf[60], elf[61]]) as usize;
+    let names_index = u16::from_le_bytes([elf[62], elf[63]]) as usize;
+    anyhow::ensure!(section_count != 0 && names_index < section_count, "missing ELF sections");
+    let sections = elf.get(section_offset..).and_then(|tail| tail.get(..section_count * 64))
+        .context("invalid ELF section table")?;
+    let section_data = |header: &[u8]| -> Result<&[u8]> {
+        let offset = read(header, 24) as usize;
+        elf.get(offset..).and_then(|tail| tail.get(..read(header, 32) as usize))
+            .context("invalid ELF section data")
+    };
+    let names = section_data(&sections[names_index * 64..][..64])?;
+    let mut pages = BTreeMap::<u32, Vec<u16>>::new();
+    let mut add = |address: u64| -> Result<()> {
+        let rva = u32::try_from(address.checked_sub(image_base).context("invalid relocation address")?)?;
+        pages.entry(rva & !0xfff).or_default().push(0xa000 | (rva & 0xfff) as u16);
+        Ok(())
+    };
+    for header in sections.chunks_exact(64) {
+        let name = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        let section_type = u32::from_le_bytes(header[4..8].try_into().unwrap());
+        if names.get(name..).is_some_and(|name| name.starts_with(b".got\0")) {
+            for offset in (16..section_data(header)?.len()).step_by(8) {
+                add(read(header, 16) + offset as u64)?;
+            }
+        } else if section_type == 4 {
+            let target = u32::from_le_bytes(header[44..48].try_into().unwrap()) as usize;
+            let target = sections.get(target * 64..).and_then(|tail| tail.get(..64))
+                .context("invalid ELF relocation target")?;
+            if read(target, 8) & 2 == 0 {
+                continue;
+            }
+            for entry in section_data(header)?.chunks_exact(24) {
+                if entry[12..16] == [0, 0, 0, 18] {
+                    add(read(entry, 0))?;
+                }
+            }
+        }
+    }
+    let mut result = Vec::new();
+    for (page, mut entries) in pages {
+        entries.sort_unstable();
+        entries.dedup();
+        if entries.len() % 2 != 0 {
+            entries.push(0);
+        }
+        result.extend_from_slice(&page.to_le_bytes());
+        result.extend_from_slice(&(8 + 2 * entries.len() as u32).to_le_bytes());
+        for entry in entries {
+            result.extend_from_slice(&entry.to_le_bytes());
+        }
+    }
+    anyhow::ensure!(!result.is_empty(), "missing MIPS image relocations");
+    Ok(result)
+}
+
 // ---------- Little-endian writers ----------
 
 fn write_u16(buf: &mut [u8], off: usize, v: u16) {
@@ -127,6 +189,7 @@ fn machine_for(arch: &str) -> Result<u16> {
     match arch {
         "riscv64" => Ok(IMAGE_FILE_MACHINE_RISCV64),
         "loongarch64" => Ok(IMAGE_FILE_MACHINE_LOONGARCH64),
+        "mips64el" => Ok(IMAGE_FILE_MACHINE_MIPS),
         _ => anyhow::bail!("unsupported arch for wrap: {}", arch),
     }
 }
@@ -169,6 +232,8 @@ pub fn wrap_elf_to_pe(elf_path: &Path, out_path: &Path, arch: &str) -> Result<()
     // address, so the code runs at the address it was linked for.
     let image_base = align_down(segs[0].p_paddr - SECTION_ALIGN, SECTION_ALIGN);
     let entry_rva = eh.e_entry - image_base;
+    let relocations = if arch == "mips64el" { Some(mips_relocations(&elf, image_base)?) } else { None };
+    let section_count = segs.len() + usize::from(relocations.is_some());
 
     // ----- Compute the section layout -----
     // Headers: DOS header + PE sig + COFF header + Optional header + section table.
@@ -176,7 +241,7 @@ pub fn wrap_elf_to_pe(elf_path: &Path, out_path: &Path, arch: &str) -> Result<()
     let pe_sig_size: u64 = 4;
     let coff_size: u64 = 20;
     let opt_size: u64 = OPT_SIZE;
-    let sec_table_size: u64 = (segs.len() as u64) * 40;
+    let sec_table_size: u64 = (section_count as u64) * 40;
 
     let mut raw_offset = align_up(
         dos_size + pe_sig_size + coff_size + opt_size + sec_table_size,
@@ -235,6 +300,23 @@ pub fn wrap_elf_to_pe(elf_path: &Path, out_path: &Path, arch: &str) -> Result<()
         });
     }
 
+    let relocation_directory = relocations.map(|mut data| {
+        let rva = align_up(image_end, SECTION_ALIGN);
+        let length = data.len() as u64;
+        let raw_size = align_up(length, FILE_ALIGN);
+        data.resize(raw_size as usize, 0);
+        section_infos.push(SectionInfo {
+            va_aligned: rva,
+            sec_vsize: length,
+            raw_size,
+            raw_ptr: raw_offset,
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | 0x0200_0000,
+            raw_data: data,
+        });
+        image_end = rva + length;
+        raw_offset += raw_size;
+        (rva as u32, length as u32)
+    });
     let size_of_image = align_up(image_end, SECTION_ALIGN) as u32;
     let size_of_headers = align_up(
         dos_size + pe_sig_size + coff_size + opt_size + sec_table_size,
@@ -257,7 +339,7 @@ pub fn wrap_elf_to_pe(elf_path: &Path, out_path: &Path, arch: &str) -> Result<()
     // COFF header (20 bytes) at pe_sig_off + 4
     let coff_off = pe_sig_off + 4;
     write_u16(&mut buf, coff_off, machine);
-    write_u16(&mut buf, coff_off + 2, segs.len() as u16);
+    write_u16(&mut buf, coff_off + 2, section_count as u16);
     write_u32(&mut buf, coff_off + 4, 0); // time date stamp
     write_u32(&mut buf, coff_off + 8, 0); // pointer to symbol table
     write_u32(&mut buf, coff_off + 12, 0); // number of symbols
@@ -269,7 +351,7 @@ pub fn wrap_elf_to_pe(elf_path: &Path, out_path: &Path, arch: &str) -> Result<()
     write_u16(
         &mut buf,
         coff_off + 18,
-        IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_RELOCS_STRIPPED,
+        IMAGE_FILE_EXECUTABLE_IMAGE | if relocation_directory.is_none() { IMAGE_FILE_RELOCS_STRIPPED } else { 0 },
     ); // characteristics
 
     // Optional header (PE32+)
@@ -339,6 +421,10 @@ pub fn wrap_elf_to_pe(elf_path: &Path, out_path: &Path, arch: &str) -> Result<()
     // 0x68 LoaderFlags (0)
     // 0x6c NumberOfRvaAndSizes
     write_u32(&mut buf, opt_off + 0x6c, NUMBER_OF_RVA_AND_SIZES);
+    if let Some((rva, length)) = relocation_directory {
+        write_u32(&mut buf, opt_off + 0x98, rva);
+        write_u32(&mut buf, opt_off + 0x9c, length);
+    }
     // 0x70 DataDirectory[16] — all zero: this image needs no imports,
     // no relocations and no debug directory (it is position-dependent
     // and loaded at its link address).
@@ -349,6 +435,7 @@ pub fn wrap_elf_to_pe(elf_path: &Path, out_path: &Path, arch: &str) -> Result<()
         let s = sec_off + i * 40;
         // 8-byte name
         let name = match i {
+            _ if i == segs.len() => b".reloc\0\0",
             0 => b".text\0\0\0",
             1 => b".data\0\0\0",
             _ => b".rsrc\0\0\0",

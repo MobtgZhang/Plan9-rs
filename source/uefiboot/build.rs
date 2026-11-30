@@ -35,6 +35,10 @@ fn main() {
         "loongarch64-unknown-none" => {
             emit(&manifest_dir, "uefiboot-loongarch64.ld");
         }
+        "mips64el-plan9" => {
+            emit(&manifest_dir, "uefiboot-mips64el.ld");
+            println!("cargo:rustc-link-arg=--emit-relocs");
+        }
         // x86_64-unknown-uefi / aarch64-unknown-uefi: the official UEFI
         // target specs already provide the entry point and image layout.
         _ => {}

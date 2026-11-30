@@ -134,6 +134,7 @@ impl Builder {
             "aarch64" => "aarch64-unknown-uefi",
             "riscv64" => "riscv64gc-unknown-none-elf",
             "loongarch64" => "loongarch64-unknown-none",
+            "mips64el" => "mips64el-plan9",
             _ => "x86_64-unknown-uefi",
         }
     }
@@ -146,6 +147,7 @@ impl Builder {
             "aarch64" => "aarch64-unknown-none",
             "riscv64" => "riscv64imac-unknown-none-elf",
             "loongarch64" => "loongarch64-unknown-none",
+            "mips64el" => "mips64el-plan9",
             _ => "x86_64-unknown-none",
         }
     }
@@ -164,8 +166,21 @@ impl Builder {
             "aarch64" => "BOOTAA64.EFI",
             "riscv64" => "BOOTRISCV64.EFI",
             "loongarch64" => "BOOTLOONGARCH64.EFI",
+            "mips64el" => "BOOTMIPS.EFI",
             _ => "BOOTX64.EFI",
         }
+    }
+
+    fn cargo(&self, target: &str, action: &str) -> Command {
+        let mut cargo = Command::new("cargo");
+        cargo.arg(action);
+        if target == "mips64el-plan9" {
+            cargo.args(["-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem", "-Z", "json-target-spec", "--target"])
+                .arg(self.source_dir.join("mips64el-plan9.json"));
+        } else {
+            cargo.args(["--target", target]);
+        }
+        cargo
     }
 
 
@@ -184,6 +199,7 @@ impl Builder {
             || self.arch == "aarch64"
             || self.arch == "riscv64"
             || self.arch == "loongarch64"
+            || self.arch == "mips64el"
     }
 
     /// Build the Plan 9 command binaries (`/bin/*`, `/rc/bin/rc`).
@@ -193,15 +209,15 @@ impl Builder {
             return Ok(());
         }
         println!("[BUILD] Compiling plan9-cmd commands...");
-        let status = Command::new("cargo")
-            .current_dir(self.source_dir.join("crates/cmd"))
-            .arg("build")
+        let mut cmd = self.cargo(self.kernel_triple(), "build");
+        if self.arch == "mips64el" {
+            cmd.env("CARGO_PROFILE_RELEASE_DEBUG", "0");
+        }
+        let status = cmd.current_dir(self.source_dir.join("crates/cmd"))
             .arg("--manifest-path")
             .arg(self.source_dir.join("Cargo.toml"))
             .arg("-p")
             .arg("plan9-cmd")
-            .arg("--target")
-            .arg(self.kernel_triple())
             .arg("--release")
             .status()
             .context("Failed to build plan9-cmd")?;
@@ -281,9 +297,9 @@ impl Builder {
         println!("[BUILD] Building UEFI boot loader for {} ...", self.arch);
         self.ensure_dirs()?;
 
-        let status = Command::new("cargo")
+        let status = self.cargo(self.target_triple(), "build")
             .current_dir(&self.source_dir)
-            .args(["build", "-p", "plan9-uefiboot", "--target", self.target_triple(), "--release"])
+            .args(["-p", "plan9-uefiboot", "--release"])
             .status()
             .context("Failed to run Cargo for the UEFI boot loader")?;
         if !status.success() {
@@ -335,17 +351,15 @@ impl Builder {
             "aarch64-unknown-none",
             "riscv64imac-unknown-none-elf",
             "loongarch64-unknown-none",
+            "mips64el-plan9",
         ];
         let mut failures: Vec<String> = Vec::new();
         for triple in &triples {
             println!("[CHECK] {}", triple);
-            let status = Command::new("cargo")
-                .arg("check")
+            let status = self.cargo(triple, "check")
                 .args(["-p", "plan9-kernel", "-p", "plan9-init", "-p", "plan9-cmd"])
                 .arg("--manifest-path")
                 .arg(self.source_dir.join("Cargo.toml"))
-                .arg("--target")
-                .arg(triple)
                 .arg("--release")
                 .status()
                 .with_context(|| format!("cargo check for {}", triple))?;
@@ -501,14 +515,11 @@ impl Builder {
         self.ensure_dirs()?;
         
         // Build init from workspace with bare-metal target and release profile.
-        let mut cmd = std::process::Command::new("cargo");
-        cmd.arg("build")
-           .arg("--manifest-path")
+        let mut cmd = self.cargo(self.kernel_triple(), "build");
+        cmd.arg("--manifest-path")
            .arg(self.source_dir.join("Cargo.toml"))
            .arg("-p")
            .arg("plan9-init")
-           .arg("--target")
-           .arg(self.kernel_triple())
            .arg("--release");
         let status = cmd.status().context("Failed to build init")?;
         if !status.success() {
@@ -529,7 +540,7 @@ impl Builder {
             anyhow::bail!("ssh binary not found at {}", self.ssh_elf_source().display());
         }
         
-        println!("[BUILD] plan9-init, bash and ssh built successfully");
+        println!("[BUILD] User-space init binaries built successfully");
         Ok(())
     }
 
@@ -544,15 +555,12 @@ impl Builder {
         }
         
         // Build kernel with the bare-metal target and release profile.
-        let mut cmd = std::process::Command::new("cargo");
+        let mut cmd = self.cargo(self.kernel_triple(), "build");
         cmd.current_dir(self.source_dir.join("crates/kernel"))
-           .arg("build")
            .arg("-p")
            .arg("plan9-kernel")
            .arg("--manifest-path")
            .arg(self.source_dir.join("Cargo.toml"))
-           .arg("--target")
-           .arg(self.kernel_triple())
            .arg("--release");
         if std::env::var_os("PLAN9_PANIC_SMOKE").is_some_and(|value| value == "1") {
             cmd.args(["--features", "panic-smoke"]);
@@ -709,7 +717,7 @@ impl Builder {
         println!("[BUILD] Building ISO image for {} ...", self.arch);
 
         // Always rebuild ESP/rootfs so a freshly built kernel and init are
-        // reflected in the ISO.  All four architectures share the same UEFI
+        // reflected in the ISO. All architectures share the same UEFI
         // layout: EFI/BOOT/BOOT<ARCH>.EFI + \boot\*.
         self.build_esp()?;
 
@@ -719,6 +727,7 @@ impl Builder {
         // Build a FAT16 ESP image holding the boot loader, kernel, init and rootfs.
         // xorriso's -e needs a real FAT El Torito boot image, not a directory.
         let esp_img = tmp_dir.path().join("esp.img");
+        let mips = self.arch == "mips64el";
         let mut payload_size = 0;
         for path in [self.boot_efi(), self.kernel_boot_elf(), self.rootfs_cpio()] {
             payload_size += std::fs::metadata(path)?.len();
@@ -727,11 +736,11 @@ impl Builder {
             payload_size += std::fs::metadata(self.init_boot_elf())?.len();
         }
         const MIB: u64 = 1024 * 1024;
-        let esp_size = (payload_size.div_ceil(MIB) + 2).max(24) * MIB;
+        let esp_size = (payload_size.div_ceil(MIB) + 2).max(if mips { 64 } else { 24 }) * MIB;
         std::fs::File::create(&esp_img)?.set_len(esp_size)?;
         let mkfs = Command::new("mkfs.vfat")
             .arg("-F")
-            .arg("16")
+            .arg(if mips { "32" } else { "16" })
             .arg("-n")
             .arg("PLAN9ESP")
             .arg(&esp_img)
@@ -777,6 +786,11 @@ impl Builder {
             mcopy(&self.init_boot_elf(), "/boot/init")?;
         }
         mcopy(&self.rootfs_cpio(), "/boot/rootfs.cpio")?;
+        if mips {
+            let disk = self.build_dir.join("esp.img");
+            std::fs::copy(&esp_img, &disk)?;
+            println!("[BUILD] FAT boot disk: {}", disk.display());
+        }
 
         copy_dir_all(&self.esp_dir().join("EFI"), &tmp_dir.path().join("EFI"))?;
         copy_dir_all(&self.esp_dir().join("boot"), &tmp_dir.path().join("boot"))?;

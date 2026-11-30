@@ -26,9 +26,21 @@
 //!   6. Hand off: arch-specific CPU state + jump.
 
 #![no_std]
+#![cfg_attr(target_arch = "mips64", feature(asm_experimental_arch))]
 #![no_main]
 
+#[cfg(not(target_arch = "mips64"))]
 use core::arch::asm;
+
+#[cfg(not(target_arch = "mips64"))]
+macro_rules! efi_fn {
+    ($(unsafe)? fn($($arg:ty),* $(,)?) -> $ret:ty) => { extern "efiapi" fn($($arg),*) -> $ret };
+}
+
+#[cfg(target_arch = "mips64")]
+macro_rules! efi_fn {
+    ($(unsafe)? fn($($arg:ty),* $(,)?) -> $ret:ty) => { extern "C" fn($($arg),*) -> $ret };
+}
 use core::mem::size_of;
 
 // ===========================================================================
@@ -63,12 +75,12 @@ pub struct SystemTable {
 #[repr(C)]
 pub struct SimpleTextOut {
     reset: u64,
-    output_string: extern "efiapi" fn(*const SimpleTextOut, *const u16) -> usize,
+    output_string: efi_fn!(fn(*const SimpleTextOut, *const u16) -> usize),
     test_string: u64,
     query_mode: u64,
     set_mode: u64,
-    clear_screen: extern "efiapi" fn(*const SimpleTextOut) -> usize,
-    set_attribute: extern "efiapi" fn(*const SimpleTextOut, usize) -> usize,
+    clear_screen: efi_fn!(fn(*const SimpleTextOut) -> usize),
+    set_attribute: efi_fn!(fn(*const SimpleTextOut, usize) -> usize),
     mode: *const u8,
     cursor_x: i32,
     cursor_y: i32,
@@ -77,7 +89,7 @@ pub struct SimpleTextOut {
 #[repr(C)]
 pub struct SimpleInput {
     reset: u64,
-    read_key_stroke: extern "efiapi" fn(*const SimpleInput, *mut InputKey) -> usize,
+    read_key_stroke: efi_fn!(fn(*const SimpleInput, *mut InputKey) -> usize),
     wait_for_key: usize,
 }
 
@@ -120,6 +132,7 @@ const CHAR_Q: u16 = 0x71;
 const SLOT_ALLOCATE_PAGES: usize = 2 + 3;
 const SLOT_GET_MEMORY_MAP: usize = 4 + 3;
 const SLOT_ALLOCATE_POOL: usize = 5 + 3;
+#[cfg(not(target_arch = "mips64"))]
 const SLOT_WAIT_FOR_EVENT: usize = 9 + 3;
 const SLOT_HANDLE_PROTOCOL: usize = 16 + 3; // spec index 16 = HandleProtocol
 const SLOT_LOCATE_HANDLE_BUFFER: usize = 36 + 3; // spec index 36 = LocateHandleBuffer
@@ -184,20 +197,20 @@ const GOP_GUID: EfiGuid = EfiGuid::new(
 #[repr(C)]
 pub struct SimpleFileSystemProtocol {
     revision: u64,
-    open_volume: extern "efiapi" fn(*const SimpleFileSystemProtocol, *mut *mut FileProto) -> usize,
+    open_volume: efi_fn!(fn(*const SimpleFileSystemProtocol, *mut *mut FileProto) -> usize),
 }
 
 #[repr(C)]
 pub struct FileProto {
     revision: u64,
-    open: extern "efiapi" fn(*const FileProto, *mut *mut FileProto, *const u16, u64, u64) -> usize,
-    close: extern "efiapi" fn(*const FileProto) -> usize,
+    open: efi_fn!(fn(*const FileProto, *mut *mut FileProto, *const u16, u64, u64) -> usize),
+    close: efi_fn!(fn(*const FileProto) -> usize),
     delete: u64,
-    read: extern "efiapi" fn(*const FileProto, *mut usize, *mut u8) -> usize,
+    read: efi_fn!(fn(*const FileProto, *mut usize, *mut u8) -> usize),
     write: u64,
     get_position: u64,
     set_position: u64,
-    get_info: extern "efiapi" fn(*const FileProto, *const EfiGuid, *mut usize, *mut u8) -> usize,
+    get_info: efi_fn!(fn(*const FileProto, *const EfiGuid, *mut usize, *mut u8) -> usize),
     _pad: [u64; 4],
 }
 
@@ -265,18 +278,35 @@ fn read_key() -> Option<InputKey> {
     let mut k = InputKey::default();
     let rc = (con_in().read_key_stroke)(con_in(), &mut k);
     if rc == EFI_SUCCESS {
-        Some(k)
-    } else {
-        None
+        return Some(k);
+    }
+    #[cfg(target_arch = "mips64")]
+    unsafe {
+        let uart = 0x9000_0000_1fe0_01e0 as *const u8;
+        if uart.add(5).read_volatile() & 1 != 0 {
+            return Some(InputKey { scan_code: 0, unicode_char: uart.read_volatile().into() });
+        }
+    }
+    None
+}
+
+#[cfg(target_arch = "mips64")]
+fn wait_key() -> InputKey {
+    loop {
+        if let Some(key) = read_key() {
+            return key;
+        }
+        stall(5_000);
     }
 }
 
+#[cfg(not(target_arch = "mips64"))]
 fn wait_key() -> InputKey {
     // WaitForKey is the third field of SimpleInput (an event).
     let ev = con_in().wait_for_key;
     let mut idx: usize = 0;
     let events = [ev];
-    let wait_for_event: extern "efiapi" fn(usize, *const usize, *mut usize) -> usize =
+    let wait_for_event: efi_fn!(fn(usize, *const usize, *mut usize) -> usize) =
         bs_call(SLOT_WAIT_FOR_EVENT);
     let _ = wait_for_event(1, events.as_ptr(), &mut idx);
     read_key().unwrap_or(InputKey::default())
@@ -519,7 +549,7 @@ struct BltPixel {
 
 const BLT_VIDEO_FILL: usize = 0;
 
-type BltFn = unsafe extern "efiapi" fn(
+type BltFn = efi_fn!(fn(
     *const u64, // This
     *mut BltPixel,
     usize, // operation
@@ -530,7 +560,7 @@ type BltFn = unsafe extern "efiapi" fn(
     usize, // Width
     usize, // Height
     usize, // Delta (source row stride in bytes)
-) -> usize;
+) -> usize);
 
 /// Fill a rectangle via GOP->Blt (works for Blt-only GOPs too).
 unsafe fn gfill(g: &Gfx, x: u32, y: u32, w: u32, h: u32, c: Rgb) {
@@ -953,7 +983,7 @@ fn menu_interactive(gfx: Option<&Gfx>, mut selected: usize) -> usize {
 
 /// Boot-services Stall: busy-wait `us` microseconds through the firmware.
 fn stall(us: u64) {
-    let st: extern "efiapi" fn(u64) -> usize = bs_call(SLOT_STALL);
+    let st: efi_fn!(fn(u64) -> usize) = bs_call(SLOT_STALL);
     let _ = st(us);
 }
 
@@ -1041,6 +1071,8 @@ const ELF_MACHINE: u16 = 183;
 const ELF_MACHINE: u16 = 243;
 #[cfg(target_arch = "loongarch64")]
 const ELF_MACHINE: u16 = 258;
+#[cfg(target_arch = "mips64")]
+const ELF_MACHINE: u16 = 8;
 
 /// Copy every PT_LOAD segment of `elf` to its physical address (p_paddr),
 /// zero-filling BSS.  Returns the entry point.
@@ -1085,14 +1117,18 @@ unsafe fn load_elf(elf: &[u8]) -> Result<u64, usize> {
         let segment_end = p.p_paddr.checked_add(p.p_memsz).ok_or(EFI_LOAD_ERROR)?;
         start = start.min(p.p_paddr & !(PAGE_SIZE - 1));
         end = end.max(segment_end);
-        entry_loaded |= p.p_flags & 1 != 0 && (p.p_paddr..segment_end).contains(&eh.e_entry);
+        let vaddr_end = p.p_vaddr.checked_add(p.p_memsz).ok_or(EFI_LOAD_ERROR)?;
+        entry_loaded |= p.p_flags & 1 != 0 && (p.p_vaddr..vaddr_end).contains(&eh.e_entry);
     }
     if !entry_loaded {
         return Err(EFI_LOAD_ERROR);
     }
     let pages = (end - start).div_ceil(PAGE_SIZE) as usize;
+    #[cfg(target_arch = "mips64")]
+    let mut addr = (0x9800_0000_0000_0000 | start) as usize;
+    #[cfg(not(target_arch = "mips64"))]
     let mut addr = start as usize;
-    let allocate: extern "efiapi" fn(usize, usize, usize, *mut usize) -> usize =
+    let allocate: efi_fn!(fn(usize, usize, usize, *mut usize) -> usize) =
         bs_call(SLOT_ALLOCATE_PAGES);
     let rc = allocate(ALLOCATE_ADDRESS, MEM_TYPE_LOADER_DATA, pages, &mut addr);
     if rc != EFI_SUCCESS {
@@ -1100,6 +1136,9 @@ unsafe fn load_elf(elf: &[u8]) -> Result<u64, usize> {
     }
 
     for p in segments() {
+        #[cfg(target_arch = "mips64")]
+        let dst = (0x9800_0000_0000_0000 | p.p_paddr) as *mut u8;
+        #[cfg(not(target_arch = "mips64"))]
         let dst = p.p_paddr as *mut u8;
         let filesz = p.p_filesz as usize;
         core::ptr::copy_nonoverlapping(elf.as_ptr().add(p.p_offset as usize), dst, filesz);
@@ -1107,7 +1146,13 @@ unsafe fn load_elf(elf: &[u8]) -> Result<u64, usize> {
             core::ptr::write_bytes(dst.add(filesz), 0, (p.p_memsz - p.p_filesz) as usize);
         }
     }
-    Ok(eh.e_entry)
+    #[cfg(target_arch = "mips64")]
+    return Ok(eh.e_entry);
+    #[cfg(not(target_arch = "mips64"))]
+    segments().find_map(|p| {
+        let offset = eh.e_entry.checked_sub(p.p_vaddr)?;
+        (p.p_flags & 1 != 0 && offset < p.p_memsz).then(|| p.p_paddr + offset)
+    }).ok_or(EFI_LOAD_ERROR)
 }
 
 // ===========================================================================
@@ -1128,7 +1173,7 @@ fn ascii_to_utf16(s: &str, out_buf: &mut [u16]) -> usize {
 }
 
 fn handle_protocol(handle: EfiHandle, guid: &EfiGuid) -> Option<*mut u8> {
-    let hp: extern "efiapi" fn(EfiHandle, *const u64, *mut *mut u8) -> usize = bs_call(SLOT_HANDLE_PROTOCOL);
+    let hp: efi_fn!(fn(EfiHandle, *const u64, *mut *mut u8) -> usize) = bs_call(SLOT_HANDLE_PROTOCOL);
     let mut iface: *mut u8 = core::ptr::null_mut();
     // The spec signature takes EFI_GUID*; pack the struct by reference.
     let rc = hp(handle, guid as *const EfiGuid as *const u64, &mut iface);
@@ -1140,13 +1185,13 @@ fn handle_protocol(handle: EfiHandle, guid: &EfiGuid) -> Option<*mut u8> {
 }
 
 fn locate_handles(guid: &EfiGuid) -> Option<&'static [EfiHandle]> {
-    let lhb: extern "efiapi" fn(
+    let lhb: efi_fn!(fn(
         usize,
         *const u64,
         *const u8,
         *mut usize,
         *mut *mut EfiHandle,
-    ) -> usize = bs_call(SLOT_LOCATE_HANDLE_BUFFER);
+    ) -> usize) = bs_call(SLOT_LOCATE_HANDLE_BUFFER);
     let mut n = 0usize;
     let mut hs: *mut EfiHandle = core::ptr::null_mut();
     let rc = lhb(BY_PROTOCOL, guid as *const EfiGuid as *const u64, core::ptr::null(), &mut n, &mut hs);
@@ -1268,7 +1313,7 @@ fn read_file(fs: &SimpleFileSystemProtocol, path: &str) -> Result<&'static mut [
 
     let pages = (file_size + 0xFFF) / 0x1000;
     let mut buf: usize = 0;
-    let alloc_pages: extern "efiapi" fn(usize, usize, usize, *mut usize) -> usize =
+    let alloc_pages: efi_fn!(fn(usize, usize, usize, *mut usize) -> usize) =
         bs_call(SLOT_ALLOCATE_PAGES);
     let rc = alloc_pages(ALLOCATE_ANY_PAGES, MEM_TYPE_LOADER_DATA, pages, &mut buf);
     if rc != EFI_SUCCESS {
@@ -1373,6 +1418,9 @@ unsafe fn build_mb2_info(
     for e in memmap {
         w.w32(24); // entry size (MB1 convention, includes this field)
         w.w32(0);  // alignment pad
+        #[cfg(target_arch = "mips64")]
+        w.w64(e.phys_start & 0x0000_ffff_ffff_ffff);
+        #[cfg(not(target_arch = "mips64"))]
         w.w64(e.phys_start);
         w.w64(e.pages * 4096);
         w.w32(e.kind);
@@ -1388,6 +1436,9 @@ unsafe fn build_mb2_info(
     if let Some(fb) = fb {
         w.w32(8);
         w.w32(38);
+        #[cfg(target_arch = "mips64")]
+        w.w64(fb.address & 0x0000_ffff_ffff_ffff);
+        #[cfg(not(target_arch = "mips64"))]
         w.w64(fb.address);
         w.w32(fb.pitch);
         w.w32(fb.width);
@@ -1435,7 +1486,7 @@ unsafe fn build_mb2_info(
 
 /// AllocatePool slot helper.
 fn allocate_pool(kind: usize, size: usize) -> Result<usize, usize> {
-    let ap: extern "efiapi" fn(usize, usize, *mut *mut u8) -> usize = bs_call(SLOT_ALLOCATE_POOL);
+    let ap: efi_fn!(fn(usize, usize, *mut *mut u8) -> usize) = bs_call(SLOT_ALLOCATE_POOL);
     let mut p: *mut u8 = core::ptr::null_mut();
     let rc = ap(kind, size, &mut p);
     if rc == EFI_SUCCESS {
@@ -1448,13 +1499,13 @@ fn allocate_pool(kind: usize, size: usize) -> Result<usize, usize> {
 /// GetMemoryMap with retry; returns (key, entries) with the entries
 /// borrowed from a BootServicesData pool allocation.
 unsafe fn get_memmap() -> Result<(usize, &'static [EfiMemoryDescriptor]), usize> {
-    let gmm: extern "efiapi" fn(
+    let gmm: efi_fn!(fn(
         *mut usize,
         *mut EfiMemoryDescriptor,
         *mut usize,
         *mut usize,
         *mut u32,
-    ) -> usize = bs_call(SLOT_GET_MEMORY_MAP);
+    ) -> usize) = bs_call(SLOT_GET_MEMORY_MAP);
 
     let mut size = 0usize;
     let mut key = 0usize;
@@ -1591,15 +1642,57 @@ unsafe fn handoff(kernel_entry: u64, mb2_info: u64) -> ! {
     );
 }
 
+#[cfg(target_arch = "mips64")]
+core::arch::global_asm!(
+    ".set push",
+    ".set noreorder",
+    ".section .text._start,\"ax\",@progbits",
+    ".globl _start",
+    "_start:",
+    "move $8, $31",
+    "bal 1f",
+    "nop",
+    "1:",
+    "daddiu $25, $31, %lo(__efi_main_delta)",
+    "b efi_main",
+    "move $31, $8",
+    ".text",
+    ".globl mips_handoff",
+    "mips_handoff:",
+    "di",
+    "ehb",
+    "move $25, $4",
+    "move $4, $5",
+    "jr $25",
+    "move $5, $6",
+    ".set pop",
+);
+
+#[cfg(target_arch = "mips64")]
+unsafe fn handoff(kernel_entry: u64, mb2_info: u64) -> ! {
+    unsafe extern "C" {
+        fn mips_handoff(entry: u64, magic: u64, info: u64) -> !;
+    }
+    mips_handoff(kernel_entry, MB2_BOOTLOADER_MAGIC as u64, mb2_info)
+}
+
 // ===========================================================================
 // Entry point
 // ===========================================================================
 
 #[no_mangle]
+#[cfg(not(target_arch = "mips64"))]
 pub extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *const SystemTable) -> usize {
     // Bare-metal `none` targets have no Rust-provided entry glue, so the
     // firmware jumps to `_start` (see the per-arch stubs below) which then
     // calls this function with the UEFI arguments in the arch's registers.
+    efi_main_impl(image_handle, system_table)
+}
+
+#[no_mangle]
+#[cfg(target_arch = "mips64")]
+#[link_section = ".text.efi_main"]
+pub extern "C" fn efi_main(image_handle: EfiHandle, system_table: *const SystemTable) -> usize {
     efi_main_impl(image_handle, system_table)
 }
 
@@ -1687,6 +1780,17 @@ fn efi_main_impl(image_handle: EfiHandle, system_table: *const SystemTable) -> u
     outln(MENU[choice].title);
 
     // ---- Load kernel -----------------------------------------------------
+    #[cfg(target_arch = "mips64")]
+    {
+        let allocate: efi_fn!(fn(usize, usize, usize, *mut usize) -> usize) =
+            bs_call(SLOT_ALLOCATE_PAGES);
+        let mut heap = 0x9800_0000_0400_0000;
+        let result = allocate(ALLOCATE_ADDRESS, MEM_TYPE_LOADER_DATA, 8192, &mut heap);
+        if result != EFI_SUCCESS {
+            outln("!! Cannot reserve the kernel boot heap.");
+            return result;
+        }
+    }
     out("Loading \\boot\\9kernel.elf ... ");
     let kernel_elf = match read_file(fs, "\\boot\\9kernel.elf") {
         Ok(b) => b,
@@ -1777,7 +1881,7 @@ fn efi_main_impl(image_handle: EfiHandle, system_table: *const SystemTable) -> u
         // GetMemoryMap, otherwise the returned map key goes stale and
         // ExitBootServices fails with EFI_INVALID_PARAMETER.
         let mut mb2_page: usize = 0;
-        let alloc_pages: extern "efiapi" fn(usize, usize, usize, *mut usize) -> usize =
+        let alloc_pages: efi_fn!(fn(usize, usize, usize, *mut usize) -> usize) =
             bs_call(SLOT_ALLOCATE_PAGES);
         let rc = alloc_pages(ALLOCATE_ANY_PAGES, MEM_TYPE_BOOT_SERVICES_DATA, 8, &mut mb2_page);
         if rc != EFI_SUCCESS {
@@ -1817,7 +1921,7 @@ fn efi_main_impl(image_handle: EfiHandle, system_table: *const SystemTable) -> u
             }
         };
 
-        let ebs: extern "efiapi" fn(EfiHandle, usize) -> usize = bs_call(SLOT_EXIT_BOOT_SERVICES);
+        let ebs: efi_fn!(fn(EfiHandle, usize) -> usize) = bs_call(SLOT_EXIT_BOOT_SERVICES);
         let mut rc = ebs(image_handle, key);
         if rc != EFI_SUCCESS {
             // The map may have grown; retry exactly once per spec.

@@ -1,8 +1,8 @@
 # =============================================================================
 # Plan 9 from Outer Space — Rust Edition
 #
-# Build and QEMU smoke helpers for the four supported bare-metal targets:
-#   x86_64, aarch64, riscv64, loongarch64
+# Build and QEMU smoke helpers for the five supported bare-metal targets:
+#   x86_64, aarch64, riscv64, loongarch64, mips64el
 #
 # All build orchestration is handled by:
 #   cd source && cargo run -p build-tool -- [command]
@@ -15,7 +15,7 @@
 #   make esp                      # Build the EFI System Partition
 #   make rootfs                   # Build the root filesystem
 #   make iso                      # Build the bootable ISO
-#   make check-all                # cargo check for all four targets
+#   make check-all                # cargo check for all five targets
 #   make clean                    # Clean build artifacts
 #   make run                      # Launch the selected ARCH in QEMU
 #   make run-console              # Launch QEMU with an interactive serial console
@@ -24,7 +24,7 @@
 #   make help                     # Print this help message
 #
 # Override defaults:
-#   make ARCH=aarch64             # aarch64 | riscv64 | loongarch64 | x86_64
+#   make ARCH=aarch64             # aarch64 | riscv64 | loongarch64 | mips64el | x86_64
 #   make MEM=512                  # QEMU memory in MB
 # =============================================================================
 
@@ -40,7 +40,7 @@ ISO_FILE     = $(BUILD_DIR)/plan9.iso
 # Cargo commands should run from source/ where the workspace is.
 CARGO_CMD = cd $(SOURCE_DIR) && $(CARGO)
 
-.PHONY: all build-tool kernel init esp rootfs iso check-all clean run run-console run-serial boot-smoke net-smoke mount-smoke native-9p-smoke panic-smoke rootdisk-smoke rc-diff acid-smoke help
+.PHONY: all build-tool kernel init esp rootfs iso check-all clean firmware-mips64el run run-console run-serial boot-smoke net-smoke mount-smoke native-9p-smoke panic-smoke rootdisk-smoke rc-diff acid-smoke help
 
 # =============================================================================
 # Build targets (delegate to build-tool)
@@ -76,12 +76,15 @@ clean:
 # QEMU launcher
 #
 # The EFI loader supplies the kernel with the memory map, init and rootfs.
-# Boot the freshly built ISO on every target. A bare kernel alone cannot
-# start user space, so a missing firmware is an error, not a fallback.
+# Boot the freshly built EFI media. loongson3-virt uses a FAT32 disk.
 UEFI_FW_x86_64 ?= $(firstword $(wildcard /usr/share/ovmf/OVMF.fd /usr/share/qemu/OVMF.fd /usr/share/OVMF/OVMF_CODE_4M.fd))
 UEFI_FW_aarch64 ?= $(firstword $(wildcard /usr/share/qemu-efi-aarch64/QEMU_EFI.fd /usr/share/edk2-aarch64/QEMU_EFI.fd))
 UEFI_FW_riscv64 ?= $(firstword $(wildcard /usr/share/qemu-efi-riscv64/RISCV_VIRT_CODE.fd /usr/share/edk2-riscv64/RISCV_VIRT_CODE.fd))
 UEFI_FW_loongarch64 ?= $(firstword $(wildcard /usr/share/qemu-efi-loongarch64/QEMU_EFI.fd /usr/share/edk2-loongarch64/QEMU_EFI.fd))
+MIPS_FIRMWARE := $(PROJECT_ROOT)/build/firmware/bios_loongson3.bin
+MIPS_FIRMWARE_REV := 10b1d147c08812843b2053fa214a7b73b44a8c3a
+MIPS_FIRMWARE_SHA256 := cda2abb0ea3a2467e27a31c95bbfc2fcbd684a49d843e69769b131b4d1bc4500
+UEFI_FW_mips64el ?= $(MIPS_FIRMWARE)
 UEFI_VARS_riscv64 ?= $(firstword $(wildcard /usr/share/qemu-efi-riscv64/RISCV_VIRT_VARS.fd /usr/share/edk2-riscv64/RISCV_VIRT_VARS.fd))
 UEFI_VARS_x86_64 ?= $(if $(filter %OVMF_CODE_4M.fd,$(UEFI_FW_x86_64)),$(dir $(UEFI_FW_x86_64))OVMF_VARS_4M.fd)
 UEFI_FW = $(UEFI_FW_$(ARCH))
@@ -94,12 +97,32 @@ QEMU_UEFI_KEYBOARD = -device qemu-xhci -device usb-kbd
 QEMU_MACHINE_aarch64 = -M virt,highmem-mmio=off -cpu cortex-a72 -device ramfb $(QEMU_UEFI_KEYBOARD) -device virtio-keyboard-device
 QEMU_MACHINE_riscv64 = -M virt -device VGA $(QEMU_UEFI_KEYBOARD) -device virtio-keyboard-device
 QEMU_MACHINE_loongarch64 = -M virt -cpu la464 -device VGA $(QEMU_UEFI_KEYBOARD) -device virtio-keyboard-pci
-QEMU_NIC ?= e1000
+SMP ?= 4
+QEMU_MIPS_ACCEL ?= -accel tcg,thread=multi
+QEMU_MACHINE_mips64el = $(QEMU_MIPS_ACCEL) -M loongson3-virt -cpu Loongson-3A4000 -smp $(SMP) -device virtio-keyboard-pci
+QEMU_NIC_mips64el = virtio-net-pci,romfile=
+QEMU_NIC ?= $(or $(QEMU_NIC_$(ARCH)),e1000)
+QEMU_BOOT = $(if $(filter mips64el,$(ARCH)),$(QEMU_MIPS_BOOT),-cdrom "$(ISO_FILE)")
+QEMU_MIPS_BOOT = -drive if=none,id=esp,format=raw,snapshot=on,file="$(BUILD_DIR)/esp.img" \
+	-device virtio-blk-pci,drive=esp,bootindex=0
 QEMU_CMD = qemu-system-$(ARCH) $(QEMU_MACHINE_$(ARCH)) -m $(MEM) $(UEFI_ARGS) $(QEMU_STORAGE) \
 	-netdev user,id=net0$(QEMU_NET_OPTIONS) -device $(QEMU_NIC),netdev=net0 $(QEMU_EXTRA_NETWORK) \
-	-cdrom "$(ISO_FILE)" -monitor none
+	$(QEMU_BOOT) -monitor none
 
-run: QEMU_OUTPUT = -display gtk
+firmware-mips64el: $(MIPS_FIRMWARE)
+
+$(MIPS_FIRMWARE):
+	@mkdir -p "$(@D)"
+	@set -eu; temporary=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$temporary"' EXIT; \
+		curl --fail --location --connect-timeout 10 --max-time 90 --retry 2 --output "$$temporary" "https://raw.githubusercontent.com/loongson-community/firmware-nonfree/$(MIPS_FIRMWARE_REV)/uefi/loongson3-virt/bios_loongson3.bin"; \
+		printf '%s  %s\n' '$(MIPS_FIRMWARE_SHA256)' "$$temporary" | sha256sum -c -; \
+		mv "$$temporary" "$@"
+
+ifeq ($(ARCH):$(UEFI_FW),mips64el:$(MIPS_FIRMWARE))
+run run-console run-serial boot-smoke net-smoke mount-smoke native-9p-smoke panic-smoke rootdisk-smoke rc-diff acid-smoke: firmware-mips64el
+endif
+
+run: QEMU_OUTPUT = -display gtk $(if $(filter mips64el,$(ARCH)),-serial stdio)
 run-console: QEMU_OUTPUT = -display none -serial stdio
 run-serial: QEMU_OUTPUT = -display none -serial file:"$(BUILD_DIR)/serial.log"
 boot-smoke net-smoke mount-smoke native-9p-smoke rootdisk-smoke rc-diff acid-smoke: QEMU_OUTPUT = -display none -serial stdio
@@ -142,7 +165,7 @@ help:
 	@echo "  esp          - Build the EFI System Partition"
 	@echo "  rootfs       - Build the root filesystem"
 	@echo "  iso          - Build the bootable ISO image"
-	@echo "  check-all    - cargo check all four bare-metal targets"
+	@echo "  check-all    - cargo check all five bare-metal targets"
 	@echo "  clean        - Clean build artifacts"
 	@echo ""
 	@echo "Runtime targets:"
@@ -161,7 +184,7 @@ help:
 	@echo "                 Add NATIVE_ACID_ISO=/path/to/9front.iso for native acid"
 	@echo ""
 	@echo "Variables:"
-	@echo "  ARCH=x86_64|aarch64|riscv64|loongarch64"
+	@echo "  ARCH=x86_64|aarch64|riscv64|loongarch64|mips64el"
 	@echo "  MEM=512                    # QEMU memory in MB"
 	@echo ""
 	@echo "Examples:"
