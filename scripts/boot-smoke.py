@@ -145,6 +145,10 @@ def check_help(output):
         raise RuntimeError(f"unexpected help output: {output!r}")
 
 
+def kernel_arch(boot_arch):
+    return "x86_64" if boot_arch == "x86" else boot_arch
+
+
 def check_boot(arch, shell, qmp, output_dir):
     shell.read_until(re.compile(MENU_MARKER), 90, "UEFI GOP menu")
     qmp.capture(output_dir / "smoke-menu.ppm",
@@ -162,6 +166,10 @@ def check_boot(arch, shell, qmp, output_dir):
         raise RuntimeError("UEFI menu did not accept the verbose boot selection")
     if FRAMEBUFFER_MARKER not in boot or b"[console] cols=" not in boot:
         raise RuntimeError("kernel did not initialize the graphical console from the firmware framebuffer")
+    if arch == "x86":
+        expected = len(qmp.call("query-cpus-fast"))
+        if f"AP(s) started, online={expected:08x}".encode() not in boot:
+            raise RuntimeError(f"IA32 boot did not bring all {expected} CPUs online")
 
     def shows_console(pixels):
         return pixels.count(b"\x00\x00\x00") > len(pixels) // 6 and pixels.count(b"\xcc\xcc\xcc") > 100
@@ -184,7 +192,7 @@ def check_boot(arch, shell, qmp, output_dir):
 
     if b"plan9-smoke bookkeeper" not in shell.command(b"echo plan9-smoke bookkeeper").splitlines():
         raise RuntimeError("echo did not preserve spaces and repeated characters")
-    check_system_files(shell, arch)
+    check_system_files(shell, kernel_arch(arch))
     check_rc_and_processes(shell)
     if arch == "mips64el":
         cpus = len(qmp.call("query-cpus-fast"))
@@ -206,7 +214,7 @@ def check_panic(shell, qmp, arch, cpu_service, dump=False):
         "riscv64": rb"RISC-V trap: scause=0x2 sepc=0x[0-9a-f]+ stval=0x[0-9a-f]+",
         "loongarch64": rb"LoongArch kernel fault: ecode=13 ESTAT=0x[0-9a-f]+ ERA=0x[0-9a-f]+ BADV=0x[0-9a-f]+",
         "mips64el": rb"MIPS kernel trap: cause=0x[0-9a-f]+ pc=0x[0-9a-f]+ address=0x[0-9a-f]+",
-    }[arch]
+    }[kernel_arch(arch)]
     shell.read_until(re.compile(rb"PANIC: [^\n]*\n\s*" + message), 45, "illegal kernel instruction panic")
     if arch == "mips64el":
         shell.read_until(re.compile(rb"CP0 EPC=0x[0-9a-f]+ Cause=0x[0-9a-f]+ BadVAddr=0x[0-9a-f]+"),
@@ -2112,7 +2120,9 @@ def main():
     parser.add_argument("log")
     parser.add_argument("qemu", nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    if args.acid and args.arch != "x86_64":
+    if args.arch in ("i386", "i486", "i586", "i686"):
+        args.arch = "x86"
+    if args.acid and kernel_arch(args.arch) != "x86_64":
         parser.error("--acid requires the x86_64 guest")
     if args.native_acid_iso and not args.acid:
         parser.error("--native-acid-iso requires --acid")
@@ -2142,7 +2152,7 @@ def main():
                 if args.dump:
                     with dump_image.open("rb") as disk:
                         machine, _, segments, diagnostic = dump_info(disk)
-                        if machine != MACHINES[args.arch] or sum(length for _, length, _ in segments) < 64 << 20:
+                        if machine != MACHINES[kernel_arch(args.arch)] or sum(length for _, length, _ in segments) < 64 << 20:
                             raise RuntimeError("incomplete physical memory map in panic dump")
                         if not diagnostic or not diagnostic.startswith(b"PANIC: ") \
                                 or not re.search(rb"Kernel backtrace \(return PCs, sp=0x[0-9a-f]+\)", diagnostic):
