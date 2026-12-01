@@ -1229,7 +1229,7 @@ pub fn main(argc: usize, argv: *const *const u8) -> i32 {
         let _ = shell.set("cflag", &[String::from(expression)]);
     }
     if login {
-        if let Err(error) = shell.login(startup.unwrap_or("/rc/lib/rcmain")) {
+        if let Err(error) = shell.login(startup.unwrap_or("/rc/lib/login")) {
             report(error);
             return 1;
         }

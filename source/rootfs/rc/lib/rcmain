@@ -1,2 +1,21 @@
-. /rc/bin/termrc
-cd
+if(flag p) path=/bin
+if not {
+    finit
+    if(~ $#path 0) path=(. /bin)
+}
+if(flag l) {
+    . /rc/lib/login
+    if(/bin/test -r $home/lib/profile) . $home/lib/profile
+}
+status=''
+if(flag c) {
+    eval $cflag
+    exit $status
+}
+if(flag i) {
+    if(! ~ $#* 0) . $*
+    . -i /fd/0
+    exit $status
+}
+if(~ $#* 0) . /fd/0
+if not . $*
