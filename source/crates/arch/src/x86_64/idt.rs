@@ -78,6 +78,7 @@ pub struct IdtPointer {
 // Symbols provided by `idt_asm.S`. Each one is the entry point of the
 // stub for the matching vector number.
 extern "C" {
+    static plan9_amd64_syscall_entry: u8;
     static __isr_stub_0:  u8;
     static __isr_stub_1:  u8;
     static __isr_stub_2:  u8;
@@ -198,7 +199,13 @@ pub unsafe fn idt_init() {
     // Install our handlers. 0x8E = present, DPL 0, 64-bit interrupt gate.
     for (vector, handler) in vector_stubs.iter().copied() {
         let entry = &mut table.entries[vector as usize];
-        entry.set_handler(handler, SEL_KERNEL_CS, 0, 0x8E);
+        let ist = match vector {
+            2 => 1,
+            8 => 2,
+            18 => 3,
+            _ => 0,
+        };
+        entry.set_handler(handler, SEL_KERNEL_CS, ist, 0x8E);
     }
     unsafe { dbg(b'5'); }
 
@@ -221,6 +228,7 @@ pub unsafe fn idt_init() {
         options(nostack, preserves_flags),
     );
     load_idt();
+    enable_syscall_instruction();
     // MARKER: 'Y' right after lidt (if we reach here, lidt succeeded)
     core::arch::asm!(
         "mov r10w, dx",
@@ -240,6 +248,25 @@ pub unsafe fn idt_init() {
     // ready yet; `start_interrupts` unmasks them once those are initialised.
     pic_init();
     // Leave IF=0: the caller enables interrupts after kernel init.
+}
+
+unsafe fn enable_syscall_instruction() {
+    const EFER: u32 = 0xc000_0080;
+    const STAR: u32 = 0xc000_0081;
+    const LSTAR: u32 = 0xc000_0082;
+    const FMASK: u32 = 0xc000_0084;
+    let write_msr = |register: u32, value: u64| {
+        core::arch::asm!("wrmsr", in("ecx") register, in("eax") value as u32,
+            in("edx") (value >> 32) as u32, options(nostack, preserves_flags));
+    };
+    write_msr(STAR, u64::from(SEL_KERNEL_CS) << 32);
+    write_msr(LSTAR, &raw const plan9_amd64_syscall_entry as u64);
+    write_msr(FMASK, u64::from(u32::MAX));
+    let low: u32;
+    let high: u32;
+    core::arch::asm!("rdmsr", in("ecx") EFER, out("eax") low, out("edx") high,
+        options(nostack, preserves_flags));
+    write_msr(EFER, (u64::from(high) << 32) | u64::from(low | 1));
 }
 
 /// Load the IDT installed by the boot CPU without modifying it or the PIC.

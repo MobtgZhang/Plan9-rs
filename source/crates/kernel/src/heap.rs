@@ -32,6 +32,7 @@ static HEAP_FREE: AtomicUsize = AtomicUsize::new(0);
 static HEAP_BASE: AtomicUsize = AtomicUsize::new(0);
 /// One-past-the-end of the heap region.
 static HEAP_END:  AtomicUsize = AtomicUsize::new(0);
+static HEAP_LOCK: plan9_common::sync::Spinlock<()> = plan9_common::sync::Spinlock::new(());
 
 /// Size of the block header (`size` + `next`), and the minimum block
 /// granularity. 16-byte granularity keeps every payload 16-byte aligned.
@@ -84,9 +85,8 @@ pub unsafe fn heap_init(start: VirtAddr, end: VirtAddr) {
     // The whole region starts as one big free block; round the end down
     // so every block size stays a multiple of HDR.
     let size = (heap_end - heap_addr) & !(HDR - 1);
-    let block = heap_addr as *mut usize;
-    *block = size;        // size (free: bit 0 clear)
-    *block.add(1) = 0;    // next (none)
+    write_word(heap_addr, size);
+    set_block_next(heap_addr, 0);
     HEAP_BASE.store(heap_addr, Ordering::SeqCst);
     HEAP_END.store(heap_addr + size, Ordering::SeqCst);
     // Store the free-list head last so the allocator can detect
@@ -126,12 +126,23 @@ pub static mut STATIC_HEAP: StaticHeap = StaticHeap {
 pub const BOOT_HEAP_START: u64 = 0x4200_0000; // RAM base + 32 MiB
 #[cfg(target_arch = "riscv64")]
 pub const BOOT_HEAP_START: u64 = 0x8200_0000; // RAM base + 32 MiB
-#[cfg(target_arch = "mips64")]
+#[cfg(any(target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64"))]
 pub const BOOT_HEAP_START: u64 = 0x0400_0000;
-#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "mips64")))]
+#[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
 pub const BOOT_HEAP_START: u64 = 0x0100_0000; // 16 MiB
-pub const BOOT_HEAP_SIZE:  u64 = 0x0200_0000; // 32 MiB
-pub const BOOT_HEAP_END:   u64 = BOOT_HEAP_START + BOOT_HEAP_SIZE;
+
+#[cfg(target_arch = "x86")]
+extern "C" {
+    static _boot_heap_start: u8;
+    static _boot_heap_end: u8;
+}
+
+pub fn boot_heap_range() -> (u64, u64) {
+    #[cfg(target_arch = "x86")]
+    return ((&raw const _boot_heap_start) as u64, (&raw const _boot_heap_end) as u64);
+    #[cfg(not(target_arch = "x86"))]
+    return (BOOT_HEAP_START, BOOT_HEAP_START + 0x0200_0000);
+}
 
 #[inline]
 unsafe fn read_word(addr: usize) -> usize {
@@ -147,7 +158,12 @@ unsafe fn block_size(block: usize) -> usize {
 }
 #[inline]
 unsafe fn block_next(block: usize) -> usize {
-    read_word(block + 8)
+    read_word(block + size_of::<usize>())
+}
+
+#[inline]
+unsafe fn set_block_next(block: usize, next: usize) {
+    write_word(block + size_of::<usize>(), next);
 }
 
 /// The `GlobalAlloc` implementation. Safe to call once `heap_init()` has
@@ -170,8 +186,7 @@ unsafe impl GlobalAlloc for KernelHeap {
         // requested size is rounded up to keep every block 16-aligned.
         let size = round_up(layout.size(), HDR);
 
-        static LOCK: plan9_common::sync::Spinlock<()> = plan9_common::sync::Spinlock::new(());
-        let _guard = LOCK.lock();
+        let _guard = HEAP_LOCK.lock();
         head = HEAP_FREE.load(Ordering::SeqCst);
 
         // First-fit scan over the address-sorted free list.
@@ -212,7 +227,7 @@ unsafe impl GlobalAlloc for KernelHeap {
                         alloc_size = alloc_span;
                         list_next = hdr + alloc_span;
                         write_word(list_next, rem_tail);
-                        write_word(list_next + 8, bnext);
+                        set_block_next(list_next, bnext);
                     } else {
                         // Donate the too-small tail to the allocation.
                         alloc_size = bsize;
@@ -222,7 +237,7 @@ unsafe impl GlobalAlloc for KernelHeap {
                     if prev == 0 {
                         HEAP_FREE.store(list_next, Ordering::SeqCst);
                     } else {
-                        write_word(prev + 8, list_next);
+                        set_block_next(prev, list_next);
                     }
                 } else {
                     // The region before the aligned header stays free.
@@ -232,7 +247,7 @@ unsafe impl GlobalAlloc for KernelHeap {
                         alloc_size = alloc_span;
                         let tail = hdr + alloc_span;
                         write_word(tail, rem_tail);
-                        write_word(tail + 8, bnext);
+                        set_block_next(tail, bnext);
                         front_next = tail;
                     } else {
                         // Donate the tail to the allocation.
@@ -240,12 +255,12 @@ unsafe impl GlobalAlloc for KernelHeap {
                         front_next = bnext;
                     }
                     write_word(cur, front); // front region: free block
-                    write_word(cur + 8, front_next);
+                    set_block_next(cur, front_next);
                     write_word(hdr, alloc_size | 1);
                     if prev == 0 {
                         HEAP_FREE.store(cur, Ordering::SeqCst);
                     } else {
-                        write_word(prev + 8, cur);
+                        set_block_next(prev, cur);
                     }
                 }
                 STAT_ALLOCS.fetch_add(1, Ordering::Relaxed);
@@ -260,7 +275,7 @@ unsafe impl GlobalAlloc for KernelHeap {
         core::ptr::null_mut()
     }
 
-    unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         let base = HEAP_BASE.load(Ordering::SeqCst);
         let end = HEAP_END.load(Ordering::SeqCst);
         if base == 0 || ptr.is_null() {
@@ -271,8 +286,7 @@ unsafe impl GlobalAlloc for KernelHeap {
             return;
         }
 
-        static LOCK: plan9_common::sync::Spinlock<()> = plan9_common::sync::Spinlock::new(());
-        let _guard = LOCK.lock();
+        let _guard = HEAP_LOCK.lock();
 
         let hdr = addr - HDR;
         let size = read_word(hdr);
@@ -315,15 +329,15 @@ unsafe impl GlobalAlloc for KernelHeap {
         // the following block, and the old next pointer may point
         // inside the merged block.
         write_word(new_block, new_size);
-        write_word(new_block + 8, new_next);
+        set_block_next(new_block, new_next);
         if prev == 0 {
             HEAP_FREE.store(new_block, Ordering::SeqCst);
         } else if new_block != prev {
-            write_word(prev + 8, new_block);
+            set_block_next(prev, new_block);
         }
 
         STAT_FREES.fetch_add(1, Ordering::Relaxed);
-        STAT_LIVE.fetch_sub(sz - HDR, Ordering::Relaxed);
+        STAT_LIVE.fetch_sub(round_up(layout.size(), HDR), Ordering::Relaxed);
     }
 }
 

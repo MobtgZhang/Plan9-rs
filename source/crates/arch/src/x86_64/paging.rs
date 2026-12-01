@@ -13,22 +13,22 @@ use plan9_common::types::{PhysAddr, VirtAddr};
 // ============================================================================
 
 /// Page size (4KB)
-pub const PAGESIZE: usize = 4096;
+pub const PAGESIZE: usize = 1 << PAGE_SHIFT;
 
 /// Page shift (12 bits for 4KB pages)
-pub const PAGE_SHIFT: u32 = 12;
+pub const PAGE_SHIFT: u32 = if cfg!(target_arch = "sparc64") { 13 } else { 12 };
 
 /// Large page size (2MB)
-pub const LARGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
+pub const LARGE_PAGE_SIZE: usize = 1 << LARGE_PAGE_SHIFT;
 
 /// Large page shift (21 bits for 2MB pages)
-pub const LARGE_PAGE_SHIFT: u32 = 21;
+pub const LARGE_PAGE_SHIFT: u32 = PAGE_SHIFT + 9;
 
 /// Huge page size (1GB)
-pub const HUGE_PAGE_SIZE: usize = 1024 * 1024 * 1024;
+pub const HUGE_PAGE_SIZE: usize = 1 << HUGE_PAGE_SHIFT;
 
 /// Huge page shift (30 bits for 1GB pages)
-pub const HUGE_PAGE_SHIFT: u32 = 30;
+pub const HUGE_PAGE_SHIFT: u32 = LARGE_PAGE_SHIFT + 9;
 
 /// Number of entries in a page table
 pub const PT_ENTRIES: usize = 512;
@@ -40,10 +40,10 @@ pub const ADDR_SPACE_BITS: u32 = 48;
 pub const VADDR_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 /// Page table level indices
-pub const PML4_INDEX_SHIFT: u32 = 39;
-pub const PDPT_INDEX_SHIFT: u32 = 30;
-pub const PD_INDEX_SHIFT: u32 = 21;
-pub const PT_INDEX_SHIFT: u32 = 12;
+pub const PML4_INDEX_SHIFT: u32 = HUGE_PAGE_SHIFT + 9;
+pub const PDPT_INDEX_SHIFT: u32 = HUGE_PAGE_SHIFT;
+pub const PD_INDEX_SHIFT: u32 = LARGE_PAGE_SHIFT;
+pub const PT_INDEX_SHIFT: u32 = PAGE_SHIFT;
 
 /// Memory region boundaries
 #[cfg(not(target_arch = "mips64"))]
@@ -61,13 +61,20 @@ pub const USER_VIRT_END: u64 = 0x0000_00FF_FFFF_FFFF;
 #[cfg(not(target_arch = "mips64"))]
 pub const KERNEL_IMAGE_VIRT: u64 = 0xFFFF_8000_0010_0000;
 #[cfg(target_arch = "mips64")]
-pub const KERNEL_IMAGE_VIRT: u64 = KERNEL_VIRT_BASE | 0x0020_0000;
+pub const KERNEL_IMAGE_VIRT: u64 = KERNEL_VIRT_BASE | 0x0400_0000;
 
 /// Physical memory virtual base (direct mapping)
-#[cfg(not(target_arch = "mips64"))]
+#[cfg(not(any(target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64")))]
 pub const PHYS_MEMORY_VIRT: u64 = 0xFFFF_8800_0000_0000;
 #[cfg(target_arch = "mips64")]
 pub const PHYS_MEMORY_VIRT: u64 = 0x9800_0000_0000_0000;
+#[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+pub const PHYS_MEMORY_VIRT: u64 = 0;
+
+#[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+const TABLE_VIRT_BASE: u64 = PHYS_MEMORY_VIRT;
+#[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
+const TABLE_VIRT_BASE: u64 = KERNEL_VIRT_BASE;
 
 // ============================================================================
 // Page Table Entry Flags
@@ -188,7 +195,7 @@ pub struct PageTableEntry(u64);
 impl PageTableEntry {
     /// Create a new PTE pointing to a physical address
     pub fn new(addr: PhysAddr, flags: PteFlags) -> Self {
-        debug_assert!(addr.as_u64() & 0xFFF == 0, "PTE address must be page-aligned");
+        debug_assert!(addr.as_u64() & (PAGESIZE as u64 - 1) == 0, "PTE address must be page-aligned");
         Self(addr.as_u64() | flags.bits())
     }
 
@@ -303,7 +310,7 @@ impl PageTableIndices {
             pdpt: ((addr >> PDPT_INDEX_SHIFT) & 0x1FF) as usize,
             pd: ((addr >> PD_INDEX_SHIFT) & 0x1FF) as usize,
             pt: ((addr >> PT_INDEX_SHIFT) & 0x1FF) as usize,
-            offset: addr & 0xFFF,
+            offset: addr & (PAGESIZE as u64 - 1),
         }
     }
 
@@ -397,7 +404,7 @@ pub mod virt_addr {
 
     /// Get the offset within a page
     pub fn page_offset(addr: VirtAddr) -> u64 {
-        addr.as_u64() & 0xFFF
+        addr.as_u64() & (PAGESIZE as u64 - 1)
     }
 }
 
@@ -536,7 +543,7 @@ pub fn walk_page_table_entry(pml4: PhysAddr, virt: VirtAddr) -> Option<PageTable
     let indices = PageTableIndices::from_virt(virt);
 
     // Read PML4 entry
-    let pml4_virt = VirtAddr::new(KERNEL_VIRT_BASE | pml4.as_u64());
+    let pml4_virt = VirtAddr::new(TABLE_VIRT_BASE | pml4.as_u64());
     let pml4_entry = read_page_table_entry(pml4_virt, indices.pml4)?;
 
     if !pml4_entry.is_present() {
@@ -545,7 +552,7 @@ pub fn walk_page_table_entry(pml4: PhysAddr, virt: VirtAddr) -> Option<PageTable
 
     // Read PDPT entry
     let pdpt_phys = pml4_entry.addr();
-    let pdpt_virt = VirtAddr::new(KERNEL_VIRT_BASE | pdpt_phys.as_u64());
+    let pdpt_virt = VirtAddr::new(TABLE_VIRT_BASE | pdpt_phys.as_u64());
     let pdpt_entry = read_page_table_entry(pdpt_virt, indices.pdpt)?;
 
     if !pdpt_entry.is_present() {
@@ -559,7 +566,7 @@ pub fn walk_page_table_entry(pml4: PhysAddr, virt: VirtAddr) -> Option<PageTable
 
     // Read PD entry
     let pd_phys = pdpt_entry.addr();
-    let pd_virt = VirtAddr::new(KERNEL_VIRT_BASE | pd_phys.as_u64());
+    let pd_virt = VirtAddr::new(TABLE_VIRT_BASE | pd_phys.as_u64());
     let pd_entry = read_page_table_entry(pd_virt, indices.pd)?;
 
     if !pd_entry.is_present() {
@@ -573,7 +580,7 @@ pub fn walk_page_table_entry(pml4: PhysAddr, virt: VirtAddr) -> Option<PageTable
 
     // Read PT entry
     let pt_phys = pd_entry.addr();
-    let pt_virt = VirtAddr::new(KERNEL_VIRT_BASE | pt_phys.as_u64());
+    let pt_virt = VirtAddr::new(TABLE_VIRT_BASE | pt_phys.as_u64());
     read_page_table_entry(pt_virt, indices.pt)
 }
 
@@ -603,9 +610,9 @@ unsafe fn write_page_table_entry(table_virt: VirtAddr, index: usize, value: u64)
 /// Flush a single TLB entry for the given virtual address.
 #[inline(always)]
 pub fn invlpg(virt: VirtAddr) {
-    #[cfg(target_arch = "mips64")]
+    #[cfg(any(target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64"))]
     super::mmu::invlpg(virt);
-    #[cfg(not(target_arch = "mips64"))]
+    #[cfg(target_arch = "x86_64")]
     unsafe {
         core::arch::asm!("invlpg [{}]", in(reg) virt.as_u64(), options(nostack, preserves_flags));
     }
@@ -615,9 +622,9 @@ pub fn invlpg(virt: VirtAddr) {
 /// subsequent TLB invalidation or page-table walk.
 #[inline(always)]
 pub fn paging_sfence() {
-    #[cfg(target_arch = "mips64")]
+    #[cfg(any(target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64"))]
     super::cpu::sync();
-    #[cfg(not(target_arch = "mips64"))]
+    #[cfg(target_arch = "x86_64")]
     unsafe {
         core::arch::asm!("sfence", options(nostack, preserves_flags));
     }
@@ -646,7 +653,7 @@ pub fn map_huge_page(
     let indices = PageTableIndices::from_virt_huge(virt);
 
     // Resolve PDPT from the PML4 entry.
-    let pml4_virt = VirtAddr::new(KERNEL_VIRT_BASE | pml4.as_u64());
+    let pml4_virt = VirtAddr::new(TABLE_VIRT_BASE | pml4.as_u64());
     let pml4_entry = unsafe { read_page_table_entry_unchecked(pml4_virt, indices.pml4) };
 
     if pml4_entry & PteFlags::PRESENT.bits() == 0 {
@@ -656,7 +663,7 @@ pub fn map_huge_page(
     }
 
     let pdpt_phys = PhysAddr::new(pml4_entry & 0x000_FFFF_FFFF_F000);
-    let pdpt_virt = VirtAddr::new(KERNEL_VIRT_BASE | pdpt_phys.as_u64());
+    let pdpt_virt = VirtAddr::new(TABLE_VIRT_BASE | pdpt_phys.as_u64());
 
     // 1GB huge pages require the physical base to be 1GB-aligned.
     let phys_aligned = PhysAddr::new(phys.as_u64() & !0x3FFF_FFFF);
@@ -681,7 +688,7 @@ pub fn map_huge_page(
 pub fn unmap_huge_page(pml4: PhysAddr, virt: VirtAddr) -> Result<(), Error> {
     let indices = PageTableIndices::from_virt_huge(virt);
 
-    let pml4_virt = VirtAddr::new(KERNEL_VIRT_BASE | pml4.as_u64());
+    let pml4_virt = VirtAddr::new(TABLE_VIRT_BASE | pml4.as_u64());
     let pml4_entry = unsafe { read_page_table_entry_unchecked(pml4_virt, indices.pml4) };
 
     if pml4_entry & PteFlags::PRESENT.bits() == 0 {
@@ -689,7 +696,7 @@ pub fn unmap_huge_page(pml4: PhysAddr, virt: VirtAddr) -> Result<(), Error> {
     }
 
     let pdpt_phys = PhysAddr::new(pml4_entry & 0x000_FFFF_FFFF_F000);
-    let pdpt_virt = VirtAddr::new(KERNEL_VIRT_BASE | pdpt_phys.as_u64());
+    let pdpt_virt = VirtAddr::new(TABLE_VIRT_BASE | pdpt_phys.as_u64());
 
     unsafe {
         write_page_table_entry(pdpt_virt, indices.pdpt, 0);
@@ -707,11 +714,11 @@ pub fn phys_to_virt(phys: PhysAddr) -> VirtAddr {
 
 /// Calculate physical address from kernel virtual address
 pub fn virt_to_phys(virt: VirtAddr) -> Option<PhysAddr> {
-    if virt_addr::is_kernel(virt) && virt.as_u64() >= PHYS_MEMORY_VIRT {
-        Some(PhysAddr::new(virt.as_u64() - PHYS_MEMORY_VIRT))
-    } else {
-        None
-    }
+    #[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+    return Some(PhysAddr::new(virt.as_u64()));
+    #[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
+    return virt_addr::is_kernel(virt)
+        .then(|| virt.as_u64().checked_sub(PHYS_MEMORY_VIRT).map(PhysAddr::new)).flatten();
 }
 
 // ============================================================================

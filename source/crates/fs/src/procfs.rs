@@ -1029,7 +1029,7 @@ pub fn proc_readmem(pid: i32, addr: *mut u8, buf: &mut [u8]) -> i32 {
         
         // Verify address is in valid range (user space)
         let addr_val = addr as usize;
-        if addr_val >= 0x8000_0000_0000_0000 && addr_val < 0xFFFF_FFFF_FFFF_FFFF {
+        if ((usize::MAX / 2 + 1)..usize::MAX).contains(&addr_val) {
             // User space address - would need page table traversal in real implementation
             // For now, simulate a simple read for testing
             for (i, b) in buf[..read_size].iter_mut().enumerate() {
@@ -1056,7 +1056,7 @@ pub fn proc_writemem(pid: i32, addr: *mut u8, buf: &[u8]) -> i32 {
         
         // Verify address is in valid range (user space)
         let addr_val = addr as usize;
-        if addr_val >= 0x8000_0000_0000_0000 && addr_val < 0xFFFF_FFFF_FFFF_FFFF {
+        if ((usize::MAX / 2 + 1)..usize::MAX).contains(&addr_val) {
             // User space address - would need page table traversal in real implementation
             // For now, simulate a successful write for testing
             return write_size as i32;

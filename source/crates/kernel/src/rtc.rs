@@ -1,15 +1,127 @@
-//! CMOS RTC clock (x86 ports 0x70/0x71).
-//!
-//! Plan 9 keeps wall-clock time in the kernel and publishes it through
-//! `/dev/time`; here the RTC backs the `TIME` prototype syscall so that
-//! user programs (`date`, `time`, `awk`, ...) can read real calendar time.
-//!
-//! The RTC registers hold BCD (or binary) values for seconds/minutes/hours,
-//! day/month/year and an optional century byte.  Reading is done with the
-//! classic NMI-disable dance: write the register index to port 0x70 (bit 7
-//! also disables NMI), then read the value from port 0x71.
+//! Unix wall time anchored to the firmware clock at kernel startup.
 
 use crate::plan9_arch::hal::io;
+use crate::plan9_arch::hal::timer;
+
+const NS_PER_SECOND: i64 = 1_000_000_000;
+static CLOCK: crate::Spinlock<Option<Clock>> = crate::Spinlock::new(None);
+
+struct Clock {
+    anchor: Reading,
+    last_tick: u64,
+    last_unix_ns: i64,
+    trim_ns: i64,
+    trim_period_ns: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Reading {
+    pub unix_ns: i64,
+    pub tick: u64,
+    pub frequency: u64,
+    pub monotonic_ns: u64,
+}
+
+pub(crate) enum Adjustment {
+    Set(i64),
+    Trim { delta_ns: i64, seconds: u32 },
+    Frequency(u64),
+}
+
+impl Clock {
+    fn new(unix_ns: i64, tick: u64, frequency: u64) -> Self {
+        Self {
+            anchor: Reading { unix_ns, tick, frequency, monotonic_ns: 0 },
+            last_tick: tick,
+            last_unix_ns: unix_ns,
+            trim_ns: 0,
+            trim_period_ns: 0,
+        }
+    }
+
+    fn elapsed_ns(&self, tick: u64) -> u64 {
+        let ticks = tick - self.anchor.tick;
+        let ns = u128::from(ticks) * NS_PER_SECOND as u128 / u128::from(self.anchor.frequency);
+        u64::try_from(ns).unwrap_or(u64::MAX)
+    }
+
+    fn trim_applied_ns(&self, elapsed_ns: u64) -> i64 {
+        if self.trim_period_ns == 0 {
+            return 0;
+        }
+        let elapsed = elapsed_ns.min(self.trim_period_ns);
+        (i128::from(self.trim_ns) * i128::from(elapsed) / i128::from(self.trim_period_ns)) as i64
+    }
+
+    fn sample(&mut self, tick: u64) -> Reading {
+        let tick = self.last_tick.max(tick);
+        let elapsed_ns = self.elapsed_ns(tick);
+        let unix_ns = i128::from(self.anchor.unix_ns) + i128::from(elapsed_ns)
+            + i128::from(self.trim_applied_ns(elapsed_ns));
+        self.last_tick = tick;
+        self.last_unix_ns = unix_ns.clamp(i128::from(self.last_unix_ns), i128::from(i64::MAX)) as i64;
+        Reading {
+            unix_ns: self.last_unix_ns,
+            tick,
+            frequency: self.anchor.frequency,
+            monotonic_ns: self.anchor.monotonic_ns.saturating_add(elapsed_ns),
+        }
+    }
+
+    fn adjust(&mut self, tick: u64, change: Adjustment) {
+        let reading = self.sample(tick);
+        let elapsed_ns = self.elapsed_ns(reading.tick);
+        self.trim_ns -= self.trim_applied_ns(elapsed_ns);
+        self.trim_period_ns = self.trim_period_ns.saturating_sub(elapsed_ns);
+        self.anchor = reading;
+        match change {
+            Adjustment::Set(ns) => {
+                self.anchor.unix_ns = ns;
+                self.last_unix_ns = ns;
+                self.trim_ns = 0;
+                self.trim_period_ns = 0;
+            }
+            Adjustment::Trim { delta_ns, seconds } => {
+                self.trim_ns = delta_ns;
+                self.trim_period_ns = u64::from(seconds.max(1)) * NS_PER_SECOND as u64;
+            }
+            Adjustment::Frequency(frequency) => self.anchor.frequency = frequency,
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn counter() -> (u64, u64) {
+    (timer::counter(), timer::frequency().max(1))
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn counter() -> (u64, u64) {
+    (timer::ms_since_boot(), 1000)
+}
+
+pub(crate) fn set_boot_clock(unix_ns: i64) {
+    let (tick, frequency) = counter();
+    *CLOCK.lock() = Some(Clock::new(unix_ns, tick, frequency));
+}
+
+fn with_clock<T>(operation: impl FnOnce(&mut Clock, u64) -> T) -> Option<T> {
+    let mut clock = CLOCK.lock();
+    if clock.is_none() {
+        let unix_ns = fallback_unix_ns()?;
+        let (tick, frequency) = counter();
+        *clock = Some(Clock::new(unix_ns, tick, frequency));
+    }
+    Some(operation(clock.as_mut()?, counter().0))
+}
+
+pub(crate) fn read_clock() -> Option<Reading> {
+    with_clock(Clock::sample)
+}
+
+pub(crate) fn adjust_clock(change: Adjustment) -> Option<()> {
+    with_clock(|clock, tick| clock.adjust(tick, change))
+}
 
 // ---------------------------------------------------------------------------
 // Register indices
@@ -132,29 +244,32 @@ fn days_from_civil(y: u32, m: u32, d: u32) -> i64 {
     era * 146097 + doe - 719468
 }
 
-/// Seconds since the Unix epoch, read from the CMOS RTC.
-///
-/// On targets without a CMOS RTC, use the boot epoch and elapsed seconds.
 pub fn now_unix() -> Option<i64> {
+    now_unix_ns().map(|ns| ns.div_euclid(NS_PER_SECOND))
+}
+
+pub(crate) fn now_unix_ns() -> Option<i64> {
+    read_clock().map(|reading| reading.unix_ns)
+}
+
+fn fallback_unix_ns() -> Option<i64> {
     #[cfg(target_arch = "mips64")]
     {
-        static RTC_LOCK: crate::Spinlock<()> = crate::Spinlock::new(());
-        let _guard = RTC_LOCK.lock();
         let registers = plan9_arch::mips64::mmu::mmio_phys_to_virt(0x1008_1000) as *const u32;
         let nanoseconds = unsafe {
             let low = registers.read_volatile();
             let high = registers.add(1).read_volatile();
             (u64::from(high) << 32) | u64::from(low)
         };
-        Some((nanoseconds / 1_000_000_000) as i64)
+        i64::try_from(nanoseconds).ok()
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "mips64")))]
     {
         // No CMOS RTC on MMIO-only boards: derive a wall clock from the
         // generic timer (boot epoch, 2026-01-01) so `date` and file
         // timestamps stay monotonic and plausible.
-        let boot_epoch: i64 = 1767225600; // 2026-01-01T00:00:00Z
-        Some(boot_epoch + (crate::plan9_arch::hal::timer::ms_since_boot() / 1000) as i64)
+        let boot_epoch = 1_767_225_600 * NS_PER_SECOND;
+        Some(boot_epoch.saturating_add((timer::ms_since_boot() as i64).saturating_mul(1_000_000)))
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -163,6 +278,7 @@ pub fn now_unix() -> Option<i64> {
             return None;
         }
         let days = days_from_civil(t.year, t.month, t.day);
-        Some(days * 86400 + (t.hour as i64) * 3600 + (t.min as i64) * 60 + t.sec as i64)
+        let seconds = days * 86_400 + i64::from(t.hour) * 3600 + i64::from(t.min) * 60 + i64::from(t.sec);
+        seconds.checked_mul(NS_PER_SECOND)
     }
 }

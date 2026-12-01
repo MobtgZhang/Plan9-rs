@@ -8,6 +8,7 @@
 //! The device table is owned by `crate::dev`; this module only borrows
 //! devices through the small helpers exported there.
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -38,7 +39,25 @@ pub const ROOTDEV: char = '/';
 
 const OCEXEC: u32 = 0x20;
 const OEXCL: u32 = 0x1000;
+pub(crate) const ORCLOSE: u32 = 0x40;
 const OTRUNC: u32 = 0x10;
+const OEXEC: u32 = 3;
+
+pub(crate) fn check_native_open_mode(mode: u32, create: bool) -> crate::syscall::Result<()> {
+    let flags = OCEXEC | ORCLOSE | OTRUNC | if create { OEXCL } else { 0 };
+    if mode & !flags > OEXEC {
+        return Err(crate::syscall::Error::Einval);
+    }
+    Ok(())
+}
+
+fn mark_remove_on_close(chan: &mut Chan, mode: u32, native: bool) {
+    if native && mode & ORCLOSE != 0
+        && (root_device_index() == Some(chan.dev) || dev::devs().find_by_char('e') == Some(chan.dev))
+    {
+        chan.flag |= crate::chan::chanflag::CRCLOSE;
+    }
+}
 
 /// Mount flags (Plan 9 semantics)
 pub const MBEFORE: u32 = 0x01;
@@ -303,10 +322,12 @@ pub enum VfsError {
     Ok,
     Enoent,
     Eperm,
+    Enoattach,
     Enomem,
     Ebadfd,
     Eio,
     Eintr,
+    Eagain,
     Einval,
     Eisdir,
     Enotdir,
@@ -321,11 +342,12 @@ impl VfsError {
         match self {
             VfsError::Ok => 0,
             VfsError::Enoent => -12,
-            VfsError::Eperm => -6,
+            VfsError::Eperm | VfsError::Enoattach => -6,
             VfsError::Enomem => -2,
             VfsError::Ebadfd => -4,
             VfsError::Eio => -3,
             VfsError::Eintr => crate::syscall::Error::Eintr.to_isize(),
+            VfsError::Eagain => crate::syscall::Error::Eagain.to_isize(),
             VfsError::Einval => -10,
             VfsError::Eisdir => -9,
             VfsError::Enotdir => -8,
@@ -345,6 +367,7 @@ impl VfsError {
             DevError::Ebadfd => VfsError::Ebadfd,
             DevError::Eio => VfsError::Eio,
             DevError::Eintr => VfsError::Eintr,
+            DevError::Eagain => VfsError::Eagain,
             DevError::Einval => VfsError::Einval,
             DevError::Enotdir => VfsError::Enotdir,
             DevError::Eisdir => VfsError::Eisdir,
@@ -448,7 +471,7 @@ fn append_component(path: &mut Vec<u8>, component: &[u8]) {
     path.extend_from_slice(component);
 }
 
-fn path_start(path: &[u8]) -> Result<(Chan, Option<Vec<u8>>, Option<&[u8]>), VfsError> {
+fn path_start(path: &[u8], unmount_source: bool) -> Result<(Chan, Option<Vec<u8>>, Option<&[u8]>), VfsError> {
     if path.is_empty() {
         return Err(VfsError::Einval);
     }
@@ -465,6 +488,10 @@ fn path_start(path: &[u8]) -> Result<(Chan, Option<Vec<u8>>, Option<&[u8]>), Vfs
 
         PathStart::Special(c) => {
             let idx = dev::devs().find_by_char(c).ok_or(VfsError::Enoent)?;
+            let unmount_root = unmount_source && path.len() == 2;
+            if !unmount_root && !matches!(c, '|' | 'd' | 'e' | 'c' | 'p') && attachments_restricted() {
+                return Err(VfsError::Enoattach);
+            }
             let suffix = rest.unwrap_or_default();
             let end = suffix.iter().position(|byte| *byte == b'/').unwrap_or(suffix.len());
             let spec = core::str::from_utf8(&suffix[..end]).map_err(|_| VfsError::Einval)?;
@@ -498,7 +525,11 @@ pub(crate) struct PathLookup {
 
 impl PathLookup {
     pub(crate) fn new(path: &[u8]) -> Result<Self, VfsError> {
-        let (current, path, rest) = path_start(path)?;
+        Self::start(path, false)
+    }
+
+    fn start(path: &[u8], unmount_source: bool) -> Result<Self, VfsError> {
+        let (current, path, rest) = path_start(path, unmount_source)?;
         let components = rest.map(parse_path).unwrap_or_default().into_iter().map(<[u8]>::to_vec).collect();
         Ok(Self { components, path, current: Some(current), component: None, pending: None,
             for_create: false, create_parent: None, missing_name: None })
@@ -646,7 +677,9 @@ impl Chan {
 
     pub fn open(&mut self, mode: u8) -> Result<(), VfsError> {
         let dev = devs_mut().get_mut(self.dev).ok_or(VfsError::Enoent)?;
-        dev.open(self, mode).map_err(VfsError::from_dev_error)
+        dev.open(self, mode).map_err(VfsError::from_dev_error)?;
+        self.mode = mode;
+        Ok(())
     }
 
     pub fn create(&mut self, name: &str, mode: u8, perm: u32) -> Result<(), VfsError> {
@@ -698,9 +731,7 @@ impl Chan {
 
 pub fn open(path: &[u8], mode: u32) -> Result<Chan, VfsError> {
     let mut chan = namec(path, NamecMode::Open(mode), 0, 0)?;
-    let dev = devs_mut().get_mut(chan.dev).ok_or(VfsError::Enoent)?;
-    dev.open(&mut chan, mode as u8)
-        .map_err(VfsError::from_dev_error)?;
+    chan.open(mode as u8)?;
     Ok(chan)
 }
 
@@ -715,24 +746,36 @@ impl DevChanAdapter {
         Self { chan, directory_records: None }
     }
 
+    fn into_file(self) -> alloc::boxed::Box<dyn crate::proc::Chan> {
+        if let Some(pid) = crate::procfs::fd_target(&self.chan) {
+            crate::devfd::FdReport::process(self.chan, pid)
+        } else {
+            alloc::boxed::Box::new(self)
+        }
+    }
+
     pub(crate) fn pending_names(&self, address: u64, size: usize) -> Option<crate::devmnt::PendingIo> {
         crate::devmnt::PendingIo::list(&self.chan, address, size)
     }
 
     fn read_channel(&mut self, buf: &mut [u8], interruptible: bool) -> crate::proc::Result<usize> {
+        let count = self.read_channel_at(buf, self.chan.offset, interruptible)?;
+        self.chan.offset += count as u64;
+        Ok(count)
+    }
+
+    fn read_channel_at(&mut self, buf: &mut [u8], offset: u64, interruptible: bool) -> crate::proc::Result<usize> {
         let device = devs_mut().get_mut(self.chan.dev).ok_or(crate::proc::Error::Eio)?;
-        let offset = self.chan.offset;
         let result = if interruptible {
             device.read_interruptible(&mut self.chan, buf, offset)
         } else {
             device.read(&mut self.chan, buf, offset)
         };
-        let count = result.map_err(|error| match error {
+        result.map_err(|error| match error {
             DevError::Eintr => crate::proc::Error::Eintr,
+            DevError::Eagain => crate::proc::Error::Eagain,
             _ => crate::proc::Error::Eio,
-        })?;
-        self.chan.offset += count as u64;
-        Ok(count)
+        })
     }
 
     fn read_names(&mut self, buf: &mut [u8]) -> crate::proc::Result<usize> {
@@ -824,11 +867,16 @@ fn local_directory_records(chan: &Chan) -> crate::proc::Result<Vec<u8>> {
 
 impl crate::proc::Chan for DevChanAdapter {
     fn access_mode(&self) -> u8 {
-        self.chan.mode & 3
+        match self.chan.mode & 3 {
+            3 => 0,
+            mode => mode,
+        }
     }
 
     fn dev_chan(&self) -> Option<Chan> {
-        Some(self.chan.clone())
+        let mut chan = self.chan.clone();
+        chan.flag &= !crate::chan::chanflag::CRCLOSE;
+        Some(chan)
     }
 
     fn io_device_chan(&self) -> Option<Chan> {
@@ -851,19 +899,35 @@ impl crate::proc::Chan for DevChanAdapter {
         }
     }
 
+    fn read_at(&mut self, buf: &mut [u8], offset: u64) -> crate::proc::Result<usize> {
+        if self.chan.qid.type_ & dev::qidtype::DIR == 0 {
+            return self.read_channel_at(buf, offset, false);
+        }
+        if offset == 0 {
+            self.set_offset(0);
+        } else if offset != self.chan.offset {
+            return Err(crate::proc::Error::Einval);
+        }
+        self.read_directory(buf, false)
+    }
+
     fn write(&mut self, buf: &[u8]) -> crate::proc::Result<usize> {
+        let count = self.write_at(buf, self.chan.offset)?;
+        self.chan.offset += count as u64;
+        Ok(count)
+    }
+
+    fn write_at(&mut self, buf: &[u8], offset: u64) -> crate::proc::Result<usize> {
         let dev = match devs_mut().get_mut(self.chan.dev) {
             Some(d) => d,
             None => return Err(crate::proc::Error::Eio),
         };
-        let offset = self.chan.offset;
-        let n = match dev.write(&mut self.chan, buf, offset) {
-            Ok(n) => n,
-            Err(DevError::Eintr) => return Err(crate::proc::Error::Eintr),
-            Err(_) => return Err(crate::proc::Error::Eio),
-        };
-        self.chan.offset += n as u64;
-        Ok(n)
+        match dev.write(&mut self.chan, buf, offset) {
+            Ok(count) => Ok(count),
+            Err(DevError::Eintr) => Err(crate::proc::Error::Eintr),
+            Err(DevError::Eagain) => Err(crate::proc::Error::Eagain),
+            Err(_) => Err(crate::proc::Error::Eio),
+        }
     }
 
     fn close(&mut self) {
@@ -892,6 +956,12 @@ impl crate::proc::Chan for DevChanAdapter {
     }
 
     fn seek(&mut self, offset: i64, whence: u8) -> crate::proc::Result<i64> {
+        if crate::devpipe::is_open_end(&self.chan) {
+            return Err(crate::proc::Error::Eisstream);
+        }
+        if whence > 2 {
+            return Err(crate::proc::Error::Einval);
+        }
         if crate::procfs::is_memory_channel(&self.chan) {
             let position = match whence {
                 0 => Some(offset as u64),
@@ -902,7 +972,7 @@ impl crate::proc::Chan for DevChanAdapter {
             return Ok(position as i64);
         }
         if self.chan.qid.type_ & dev::qidtype::DIR != 0 && (whence != 0 || offset != 0) {
-            return Err(crate::proc::Error::Einval);
+            return Err(crate::proc::Error::Eisdir);
         }
         let base = match whence {
             0 => 0,
@@ -911,13 +981,15 @@ impl crate::proc::Chan for DevChanAdapter {
             _ => return Err(crate::proc::Error::Einval),
         };
         let position = base.checked_add_signed(offset).and_then(|value| i64::try_from(value).ok())
-            .ok_or(crate::proc::Error::Einval)?;
+            .ok_or(crate::proc::Error::Enegoff)?;
         self.set_offset(position as u64);
         Ok(position)
     }
 
     fn dup(&self) -> alloc::boxed::Box<dyn crate::proc::Chan> {
-        alloc::boxed::Box::new(Self { chan: self.chan.dup(), directory_records: self.directory_records.clone() })
+        let mut chan = self.chan.dup();
+        chan.flag &= !crate::chan::chanflag::CRCLOSE;
+        alloc::boxed::Box::new(Self { chan, directory_records: self.directory_records.clone() })
     }
 
     fn stat(&mut self) -> crate::proc::Result<crate::dev::DirEntry> {
@@ -947,7 +1019,7 @@ fn alloc_device_channel(chan: Chan, close_on_exec: bool) -> Result<i32, VfsError
 }
 
 pub(crate) fn alloc_device_channel_in(group: &crate::proc::Fgrp, chan: Chan, close_on_exec: bool) -> Result<i32, VfsError> {
-    alloc_channel_in(group, alloc::boxed::Box::new(DevChanAdapter::new(chan)), close_on_exec)
+    alloc_channel_in(group, DevChanAdapter::new(chan).into_file(), close_on_exec)
 }
 
 pub(crate) fn fd_channel(fd: i32) -> Option<alloc::boxed::Box<dyn crate::proc::Chan>> {
@@ -961,12 +1033,43 @@ pub(crate) enum PathOperation {
     Open(u32),
     Create { mode: u32, perm: u32 },
     Remove,
-    Stat { address: u64, size: usize },
+    Stat(crate::syscall::StatOutput),
     Wstat(Vec<u8>),
+    Permissions(PermissionChange),
+    Acl { uid: u32, bits: u32, query: bool },
     List { address: u64, size: usize },
     Chdir(Vec<u8>),
     Bind { target: Vec<u8>, flags: u32 },
+    Mount { file: Option<Box<dyn crate::proc::Chan>>, auth: Option<Chan>, flags: u32, spec: Vec<u8> },
     Unmount(Option<Vec<u8>>),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PermissionChange {
+    Mode(u32),
+    Owner { uid: u32, gid: u32 },
+}
+
+impl PermissionChange {
+    pub(crate) fn apply(self, proc: &crate::proc::Proc, mut entry: DirEntry) -> crate::syscall::Result<DirEntry> {
+        use crate::syscall::Error;
+        if proc.uid != 0 && proc.uid != entry.uid {
+            return Err(Error::Eperm);
+        }
+        match self {
+            Self::Mode(mode) => entry.mode = (entry.mode & !0o777) | (mode & 0o777),
+            Self::Owner { uid, gid } => {
+                if proc.uid != 0 && ((uid != u32::MAX && uid != entry.uid)
+                    || (gid != u32::MAX && gid != entry.gid && !proc.groups.contains(&gid)))
+                {
+                    return Err(Error::Eperm);
+                }
+                if uid != u32::MAX { entry.uid = uid; }
+                if gid != u32::MAX { entry.gid = gid; }
+            }
+        }
+        Ok(entry)
+    }
 }
 
 pub(crate) struct PendingPath {
@@ -975,7 +1078,7 @@ pub(crate) struct PendingPath {
     resolved: Option<Chan>,
     mutation: Option<crate::devmnt::PendingOpen>,
     opening: Option<DirectoryOpens>,
-    metadata: Option<crate::devmnt::PendingIo>,
+    io: Option<crate::devmnt::PendingIo>,
     listing: Option<ListNames>,
 }
 
@@ -984,7 +1087,7 @@ impl PendingPath {
         let mut lookup = PathLookup::new(path)?;
         lookup.for_create = matches!(operation, PathOperation::Create { .. });
         Ok(Self { operation, lookup: Some(lookup), resolved: None, mutation: None,
-            opening: None, metadata: None, listing: None })
+            opening: None, io: None, listing: None })
     }
 
     pub(crate) fn progress(&mut self, proc: &mut crate::proc::Proc) -> crate::syscall::Result<Option<usize>> {
@@ -994,30 +1097,37 @@ impl PendingPath {
             let Some(mut chan) = lookup.progress(true, proc.has_pending_signals())? else { return Ok(None) };
             let missing_name = lookup.missing_name.take();
             self.lookup = None;
-            match &self.operation {
+            match &mut self.operation {
                 PathOperation::Create { mode, perm } => {
                     use crate::devmnt::{FidOperation, PendingOpen};
 
                     let clean_mode = *mode & !(OCEXEC | OEXCL);
-                    let close_on_exec = mode & OCEXEC != 0;
-                    let directory = perm & 0x8000_0000 != 0;
+                    let close_on_exec = *mode & OCEXEC != 0;
+                    let directory = *perm & 0x8000_0000 != 0;
+                    if missing_name.is_none() && *mode & OEXCL != 0 {
+                        return Err(VfsError::Eexists.into());
+                    }
+                    if proc.native_plan9 && clean_mode & 3 == OEXEC
+                        && (directory || chan.qid.type_ & dev::qidtype::DIR != 0 && missing_name.is_none())
+                    {
+                        return Err(Error::Eexecdir);
+                    }
+                    let wire_mode = if proc.native_plan9 { clean_mode } else { clean_mode & !ORCLOSE };
                     let operation = if let Some(name) = &missing_name {
-                        FidOperation::Create { mode: clean_mode as u8, perm: *perm, name: name.clone() }
+                        FidOperation::Create { mode: wire_mode as u8, perm: *perm, name: name.clone() }
                     } else {
-                        if mode & OEXCL != 0 {
-                            return Err(VfsError::Eexists.into());
-                        }
-                        let remote_mode = if directory { clean_mode } else { clean_mode | OTRUNC };
+                        let remote_mode = if directory { wire_mode } else { wire_mode | OTRUNC };
                         FidOperation::Open(remote_mode as u8)
                     };
                     match PendingOpen::start_operation(chan, operation) {
                         Ok(pending) => self.mutation = Some(pending),
                         Err(mut local) => {
+                            mark_remove_on_close(&mut local, clean_mode, proc.native_plan9);
                             if let Some(name) = &missing_name {
                                 create_on(&mut local, name, clean_mode, *perm)?;
                             }
-                            return finish_local_create(local, clean_mode, directory, close_on_exec)
-                                .map(|fd| Some(fd as usize)).map_err(Into::into);
+                            return finish_local_create(local, clean_mode, directory, close_on_exec, proc.native_plan9)
+                                .map(|fd| Some(fd as usize));
                         }
                     }
                 }
@@ -1043,6 +1153,20 @@ impl PendingPath {
                     self.resolved = Some(chan);
                     self.lookup = Some(PathLookup::new(target)?);
                 }
+                PathOperation::Mount { file, auth, flags, spec } => {
+                    use crate::devmnt::{self, ConnectOperation, PendingConnect};
+
+                    let file = file.take().ok_or(Error::Ebadfd)?;
+                    let user = proc.uname.split(|byte| *byte == 0).next().unwrap_or_default();
+                    if let Some(stream) = devmnt::mux_stream(file.as_ref()) {
+                        let operation = ConnectOperation::Mount { target: chan, flags: *flags, auth: auth.take() };
+                        self.io = Some(PendingConnect::start(file, stream, operation, user, spec)?);
+                    } else {
+                        let root = devmnt::attach_fd(file, auth.as_ref(), user, spec)?;
+                        replace_mount(root, chan, *flags)?;
+                        return Ok(Some(0));
+                    }
+                }
                 PathOperation::Unmount(source) => {
                     if let Some(source) = source {
                         if let Some(target) = self.resolved.take() {
@@ -1055,40 +1179,56 @@ impl PendingPath {
                             return Ok(Some(0));
                         }
                         self.resolved = Some(chan);
-                        self.lookup = Some(PathLookup::new(source)?);
+                        self.lookup = Some(PathLookup::start(source, true)?);
                     } else {
                         unmount_namespace(chan, None)?;
                         return Ok(Some(0));
                     }
                 }
                 PathOperation::Open(mode) => {
-                    let clean_mode = mode & !OCEXEC;
-                    let close_on_exec = mode & OCEXEC != 0;
-                    if let Some(fd) = open_special(&chan, clean_mode, close_on_exec)? {
+                    let clean_mode = *mode & !OCEXEC;
+                    let close_on_exec = *mode & OCEXEC != 0;
+                    if proc.native_plan9 && clean_mode & 3 == OEXEC && chan.qid.type_ & dev::qidtype::DIR != 0 {
+                        return Err(Error::Eexecdir);
+                    }
+                    if let Some(fd) = open_special(&chan, clean_mode, close_on_exec, proc.native_plan9)? {
                         return Ok(Some(fd as usize));
                     }
-                    self.opening = Some(DirectoryOpens::new(chan, clean_mode as u8, clean_mode == 0));
+                    self.opening = Some(DirectoryOpens::new(chan, clean_mode as u8, clean_mode == 0, proc.native_plan9));
                 }
                 PathOperation::List { .. } => {
                     if chan.qid.type_ & dev::qidtype::DIR == 0 {
                         return Err(Error::Enotdir);
                     }
-                    self.opening = Some(DirectoryOpens::new(chan, 0, true));
+                    self.opening = Some(DirectoryOpens::new(chan, 0, true, false));
                 }
-                PathOperation::Stat { address, size } => {
-                    self.metadata = crate::devmnt::PendingIo::stat(&chan, *address, *size, true);
-                    if self.metadata.is_none() {
+                PathOperation::Stat(output) => {
+                    self.io = crate::devmnt::PendingIo::stat(&chan, *output, true);
+                    if self.io.is_none() {
                         let result = crate::devmnt::stat_record(&mut chan, true);
                         let _ = dev::dev_close(&mut chan);
-                        return syscall::copy_stat_to_proc(proc, *address, *size, &result?).map(Some);
+                        return output.write(proc, &result?).map(Some);
                     }
                 }
                 PathOperation::Wstat(stat) => {
-                    self.metadata = crate::devmnt::PendingIo::wstat(&chan, stat)?;
-                    if self.metadata.is_none() {
+                    self.io = crate::devmnt::PendingIo::wstat(&chan, stat)?;
+                    if self.io.is_none() {
                         crate::devmnt::wstat(&mut chan, stat)?;
                         return Ok(Some(stat.len()));
                     }
+                }
+                PathOperation::Permissions(change) => {
+                    self.io = crate::devmnt::PendingIo::permissions(&chan, *change);
+                    if self.io.is_none() {
+                        let result = dev::dev_stat(&mut chan).map_err(Error::from)
+                            .and_then(|entry| change.apply(proc, entry))
+                            .and_then(|entry| dev::dev_wstat(&mut chan, &entry).map_err(Error::from));
+                        let _ = dev::dev_close(&mut chan);
+                        return result.map(|()| Some(0));
+                    }
+                }
+                PathOperation::Acl { uid, bits, query } => {
+                    return root_acl(proc, chan, *uid, *bits, *query).map(Some);
                 }
             }
         }
@@ -1103,8 +1243,8 @@ impl PendingPath {
                 _ => Err(Error::Eio),
             };
         }
-        if let Some(metadata) = &mut self.metadata {
-            return metadata.poll(proc).transpose();
+        if let Some(io) = &mut self.io {
+            return io.poll(proc).transpose();
         }
         if let Some(opening) = &mut self.opening {
             let Some(mut opened) = opening.progress(proc.has_pending_signals())? else { return Ok(None) };
@@ -1114,7 +1254,7 @@ impl PendingPath {
                 let channel: alloc::boxed::Box<dyn crate::proc::Chan> = if union {
                     alloc::boxed::Box::new(UnionDirectory::new(opened))
                 } else {
-                    alloc::boxed::Box::new(opened.pop().ok_or(Error::Eio)?)
+                    opened.pop().ok_or(Error::Eio)?.into_file()
                 };
                 let group = proc.fgrp.as_deref().ok_or(Error::Eperm)?;
                 return Ok(Some(alloc_channel_in(group, channel, mode & OCEXEC != 0)? as usize));
@@ -1128,18 +1268,39 @@ impl PendingPath {
     }
 }
 
-fn open_special(chan: &Chan, mode: u32, close_on_exec: bool) -> Result<Option<i32>, VfsError> {
+fn root_acl(proc: &crate::proc::Proc, mut chan: Chan, uid: u32, bits: u32, query: bool) -> crate::syscall::Result<usize> {
+    use crate::syscall::Error;
+    if dev::devs().find_by_char(ROOTDEV) != Some(chan.dev) {
+        return Err(Error::Eperm);
+    }
+    let entry = dev::dev_stat(&mut chan);
+    let _ = dev::dev_close(&mut chan);
+    let entry = entry?;
+    if proc.uid != 0 && proc.uid != entry.uid {
+        return Err(Error::Eperm);
+    }
+    let root = devs_mut().get_mut(chan.dev).and_then(|device| device.as_any_mut())
+        .and_then(|device| device.downcast_mut::<crate::rootfs::RootFsDev>()).ok_or(Error::Enoent)?;
+    if query {
+        return Ok(root.acl_entries(entry.qid.path).iter().find(|entry| entry.uid == uid)
+            .map_or(0, |entry| entry.bits as usize));
+    }
+    if !root.set_acl(entry.qid.path, uid, bits) {
+        return Err(Error::Enoent);
+    }
+    Ok(0)
+}
+
+fn open_special(chan: &Chan, mode: u32, close_on_exec: bool, native: bool) -> crate::syscall::Result<Option<i32>> {
     if let Some(image) = crate::procfs::open_exec_image(chan, mode) {
-        return alloc_device_channel(image.map_err(VfsError::from_dev_error)?, close_on_exec).map(Some);
+        return Ok(Some(alloc_device_channel(image.map_err(VfsError::from_dev_error)?, close_on_exec)?));
     }
     if crate::devfd::is_descriptor(chan) {
-        return alloc_channel(crate::devfd::reopen(chan, mode).map_err(VfsError::from_dev_error)?, close_on_exec)
-            .map(Some);
+        return Ok(Some(alloc_channel(crate::devfd::reopen(chan, mode, native)?, close_on_exec)?));
     }
     if crate::devsrv::is_service(chan) {
-        let published = crate::devsrv::open_service(chan, mode as u8)
-            .map_err(VfsError::from_dev_error)?;
-        return alloc_channel(published, close_on_exec).map(Some);
+        let published = crate::devsrv::open_service(chan, mode as u8).map_err(VfsError::from_dev_error)?;
+        return Ok(Some(alloc_channel(published, close_on_exec)?));
     }
     Ok(None)
 }
@@ -1150,10 +1311,11 @@ struct DirectoryOpens {
     active: Option<crate::devmnt::PendingOpen>,
     mode: u8,
     union: bool,
+    native: bool,
 }
 
 impl DirectoryOpens {
-    fn new(chan: Chan, mode: u8, expand_union: bool) -> Self {
+    fn new(chan: Chan, mode: u8, expand_union: bool, native: bool) -> Self {
         let entries = if expand_union && chan.qid.type_ & dev::qidtype::DIR != 0 {
             chan.namespace_path.as_deref().and_then(namespace_mounts).filter(|entries| entries.len() > 1)
         } else {
@@ -1161,7 +1323,7 @@ impl DirectoryOpens {
         };
         let union = entries.is_some();
         let channels = entries.map_or_else(|| vec![chan], |entries| entries.into_iter().map(|entry| entry.root).collect());
-        Self { channels: channels.into_iter(), opened: Vec::new(), active: None, mode, union }
+        Self { channels: channels.into_iter(), opened: Vec::new(), active: None, mode, union, native }
     }
 
     fn progress(&mut self, interrupted: bool) -> Result<Option<Vec<DevChanAdapter>>, VfsError> {
@@ -1174,12 +1336,16 @@ impl DirectoryOpens {
                 self.active = None;
                 result
             } else if let Some(chan) = self.channels.next() {
-                match crate::devmnt::PendingOpen::start(chan, self.mode) {
+                let wire_mode = if self.native { self.mode } else { self.mode & !(ORCLOSE as u8) };
+                match crate::devmnt::PendingOpen::start(chan, wire_mode) {
                     Ok(pending) => {
                         self.active = Some(pending);
                         continue;
                     }
-                    Err(mut chan) => chan.open(self.mode).map(|()| Some(chan)),
+                    Err(mut chan) => {
+                        mark_remove_on_close(&mut chan, u32::from(self.mode), self.native);
+                        chan.open(self.mode).map(|()| Some(chan))
+                    }
                 }
             } else if self.opened.is_empty() {
                 return Err(VfsError::Eperm);
@@ -1262,6 +1428,16 @@ struct UnionCursor {
     busy: bool,
 }
 
+impl UnionCursor {
+    fn rewind(&mut self) {
+        self.offset = 0;
+        self.index = 0;
+        for directory in &mut self.directories {
+            directory.set_offset(0);
+        }
+    }
+}
+
 impl Drop for UnionCursor {
     fn drop(&mut self) {
         for directory in &mut self.directories {
@@ -1275,6 +1451,7 @@ pub struct PendingUnionRead {
     cursor: Arc<Spinlock<UnionCursor>>,
     address: u64,
     size: usize,
+    position: Option<u64>,
     claimed: bool,
     active: Option<crate::devmnt::PendingData>,
 }
@@ -1290,6 +1467,9 @@ impl PendingUnionRead {
             let mut cursor = self.cursor.lock();
             if cursor.busy {
                 return Ok(None);
+            }
+            if self.position == Some(0) {
+                cursor.rewind();
             }
             cursor.busy = true;
             self.claimed = true;
@@ -1314,7 +1494,7 @@ impl PendingUnionRead {
             let mut cursor = self.cursor.lock();
             let index = cursor.index;
             let Some(directory) = cursor.directories.get_mut(index) else { return Ok(Some(0)) };
-            if let Ok(pending) = crate::devmnt::PendingData::start(directory.dup(), self.address, self.size, false) {
+            if let Ok(pending) = crate::devmnt::PendingData::start(directory.dup(), self.address, self.size, false, None) {
                 self.active = Some(pending);
                 continue;
             }
@@ -1348,8 +1528,8 @@ impl UnionDirectory {
 }
 
 impl crate::proc::Chan for UnionDirectory {
-    fn pending_union_read(&self, address: u64, size: usize) -> Option<PendingUnionRead> {
-        Some(PendingUnionRead { cursor: self.0.clone(), address, size, claimed: false, active: None })
+    fn pending_union_read(&self, address: u64, size: usize, position: Option<u64>) -> Option<PendingUnionRead> {
+        Some(PendingUnionRead { cursor: self.0.clone(), address, size, position, claimed: false, active: None })
     }
 
     fn read(&mut self, output: &mut [u8]) -> crate::proc::Result<usize> {
@@ -1394,14 +1574,10 @@ impl crate::proc::Chan for UnionDirectory {
             if cursor.busy {
                 return Err(crate::proc::Error::Eagain);
             }
-            cursor.offset = 0;
-            cursor.index = 0;
-            for directory in &mut cursor.directories {
-                directory.set_offset(0);
-            }
+            cursor.rewind();
             Ok(0)
         } else {
-            Err(crate::proc::Error::Einval)
+            Err(if whence <= 2 { crate::proc::Error::Eisdir } else { crate::proc::Error::Einval })
         }
     }
 
@@ -1410,16 +1586,14 @@ impl crate::proc::Chan for UnionDirectory {
     }
 }
 
-fn finish_local_create(mut chan: Chan, mode: u32, directory: bool, close_on_exec: bool) -> Result<i32, VfsError> {
+fn finish_local_create(mut chan: Chan, mode: u32, directory: bool, close_on_exec: bool, native: bool) -> crate::syscall::Result<i32> {
     if !directory && crate::devfd::is_descriptor(&chan) {
-        return alloc_channel(crate::devfd::reopen(&chan, mode).map_err(VfsError::from_dev_error)?, close_on_exec);
+        return Ok(alloc_channel(crate::devfd::reopen(&chan, mode, native)?, close_on_exec)?);
     }
     if chan.flag & dev::CREATED_OPEN != 0 {
-        return alloc_device_channel(chan, close_on_exec);
+        return Ok(alloc_device_channel(chan, close_on_exec)?);
     }
-    let dev = devs_mut().get_mut(chan.dev).ok_or(VfsError::Enoent)?;
-    dev.open(&mut chan, mode as u8)
-        .map_err(VfsError::from_dev_error)?;
+    chan.open(mode as u8)?;
     // Plan 9 `create` truncates an existing *file*.  Opening an existing
     // file goes through the walk path, so the truncation has to happen
     // here rather than in the device's create hook.  Directories are
@@ -1428,7 +1602,7 @@ fn finish_local_create(mut chan: Chan, mode: u32, directory: bool, close_on_exec
     if !directory {
         crate::dev::dev_truncate(&mut chan).map_err(VfsError::from_dev_error)?;
     }
-    alloc_device_channel(chan, close_on_exec)
+    Ok(alloc_device_channel(chan, close_on_exec)?)
 }
 
 pub fn sys_read(fd: i32, buf: &mut [u8]) -> Result<usize, VfsError> {
@@ -1531,6 +1705,10 @@ fn namespace() -> Option<&'static crate::proc::Namespace> {
     crate::proc::curproc()?.pgrp.as_ref()?.namespace()
 }
 
+pub(crate) fn attachments_restricted() -> bool {
+    namespace().is_some_and(|ns| ns.noattach.load(Ordering::Relaxed))
+}
+
 fn namespace_mounts(path: &[u8]) -> Option<Vec<MountEntry>> {
     namespace()?.mounts.lock().get(path).cloned()
 }
@@ -1605,8 +1783,7 @@ pub fn create_chan(chan: &mut Chan, name: &str, mode: u8, perm: u32) -> Result<(
 }
 
 pub fn open_chan(chan: &mut Chan, mode: u8) -> Result<(), VfsError> {
-    let dev = devs_mut().get_mut(chan.dev).ok_or(VfsError::Enoent)?;
-    dev.open(chan, mode).map_err(VfsError::from_dev_error)
+    chan.open(mode)
 }
 
 pub fn read_chan(chan: &mut Chan, buf: &mut [u8], offset: u64) -> Result<usize, VfsError> {

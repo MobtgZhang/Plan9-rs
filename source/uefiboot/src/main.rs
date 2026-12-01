@@ -71,10 +71,70 @@ pub struct SystemTable {
     con_out: *const SimpleTextOut,
     standard_err_handle: EfiHandle,
     std_err: *const SimpleTextOut,
-    runtime_services: *const u64,
+    runtime_services: *const RuntimeServices,
     boot_services: *const BootServices,
     config_table_count: usize,
     config_tables: *const ConfigurationTable,
+}
+
+#[repr(C)]
+struct RuntimeServices {
+    hdr: [u64; 3],
+    get_time: Option<efi_fn!(fn(*mut EfiTime, *mut u8) -> usize)>,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct EfiTime {
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    pad1: u8,
+    nanosecond: u32,
+    timezone: i16,
+    daylight: u8,
+    pad2: u8,
+}
+
+impl EfiTime {
+    fn unix_ns(&self) -> Option<i64> {
+        let year = i64::from(self.year);
+        let leap_day = i64::from(year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
+        let month_days = [31, 28 + leap_day, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        let month = usize::from(self.month.checked_sub(1)?);
+        let day = i64::from(self.day);
+        if !(1900..=9999).contains(&year)
+            || !(1..=*month_days.get(month)?).contains(&day)
+            || self.hour >= 24 || self.minute >= 60 || self.second >= 60 || self.nanosecond >= 1_000_000_000
+        {
+            return None;
+        }
+        let timezone = match self.timezone {
+            -1440..=1440 => i64::from(self.timezone),
+            2047 => 0,
+            _ => return None,
+        };
+        let leap_years = |last: i64| last / 4 - last / 100 + last / 400;
+        let days = (year - 1970) * 365 + leap_years(year - 1) - leap_years(1969)
+            + month_days[..month].iter().sum::<i64>() + day - 1;
+        let seconds = days * 86400 + i64::from(self.hour) * 3600
+            + (i64::from(self.minute) + timezone) * 60 + i64::from(self.second);
+        seconds.checked_mul(1_000_000_000)?.checked_add(i64::from(self.nanosecond))
+            .filter(|&ns| ns > 0)
+    }
+}
+
+unsafe fn firmware_time() -> Option<i64> {
+    let services = st().runtime_services.as_ref()?;
+    let get_time = services.get_time?;
+    let mut time = EfiTime::default();
+    if get_time(&mut time, core::ptr::null_mut()) != EFI_SUCCESS {
+        return None;
+    }
+    time.unix_ns()
 }
 
 #[repr(C)]
@@ -155,8 +215,13 @@ pub struct EfiMemoryDescriptor {
 
 const MEM_TYPE_LOADER_DATA: usize = 2;
 const MEM_TYPE_BOOT_SERVICES_DATA: usize = 4;
+#[cfg(not(target_arch = "x86"))]
 const ALLOCATE_ANY_PAGES: usize = 0;
+#[cfg(target_arch = "x86")]
+const ALLOCATE_MAX_ADDRESS: usize = 1;
 const ALLOCATE_ADDRESS: usize = 2;
+#[cfg(target_arch = "x86")]
+const IA32_BOOT_MAX_ADDRESS: u64 = 0x3fff_ffff;
 
 // SimpleFileSystem protocol.
 #[repr(C)]
@@ -231,6 +296,16 @@ fn bs_call<T: Copy>(slot: usize) -> T {
 fn allocate_pages(kind: usize, memory_type: usize, pages: usize, address: &mut u64) -> usize {
     let allocate: efi_fn!(fn(usize, usize, usize, *mut u64) -> usize) = bs_call(SLOT_ALLOCATE_PAGES);
     allocate(kind, memory_type, pages, address)
+}
+
+fn allocate_boot_buffer(memory_type: usize, pages: usize, address: &mut u64) -> usize {
+    #[cfg(target_arch = "x86")]
+    {
+        *address = IA32_BOOT_MAX_ADDRESS;
+        allocate_pages(ALLOCATE_MAX_ADDRESS, memory_type, pages, address)
+    }
+    #[cfg(not(target_arch = "x86"))]
+    allocate_pages(ALLOCATE_ANY_PAGES, memory_type, pages, address)
 }
 
 fn con_out() -> &'static SimpleTextOut {
@@ -1066,6 +1141,36 @@ struct Elf64Phdr {
     p_align: u64,
 }
 
+#[cfg(target_arch = "x86")]
+#[repr(C)]
+struct Elf32Ehdr {
+    ident: [u8; 16],
+    e_type: u16,
+    e_machine: u16,
+    e_version: u32,
+    e_entry: u32,
+    e_phoff: u32,
+    e_shoff: u32,
+    e_flags: u32,
+    e_ehsize: u16,
+    e_phentsize: u16,
+    e_phnum: u16,
+    _rest: [u8; 6],
+}
+
+#[cfg(target_arch = "x86")]
+#[repr(C)]
+struct Elf32Phdr {
+    p_type: u32,
+    p_offset: u32,
+    p_vaddr: u32,
+    p_paddr: u32,
+    p_filesz: u32,
+    p_memsz: u32,
+    p_flags: u32,
+    p_align: u32,
+}
+
 const PT_LOAD: u32 = 1;
 const ET_EXEC: u16 = 2;
 
@@ -1092,28 +1197,54 @@ unsafe fn load_elf(elf: &[u8]) -> Result<u64, usize> {
     }
 
     let phdr_off = usize::try_from(eh.e_phoff).map_err(|_| EFI_LOAD_ERROR)?;
-    let phnum = eh.e_phnum as usize;
-    let phentsize = eh.e_phentsize as usize;
-    if phentsize != size_of::<Elf64Phdr>()
-        || elf.len().saturating_sub(phdr_off) < phnum * phentsize
-    {
+    let segments = program_headers::<Elf64Phdr>(elf, phdr_off, eh.e_phnum, eh.e_phentsize)?;
+    load_segments(elf, eh.e_entry, segments)
+}
+
+#[cfg(target_arch = "x86")]
+unsafe fn load_elf32(elf: &[u8]) -> Result<u64, usize> {
+    if elf.len() < size_of::<Elf32Ehdr>() || &elf[..7] != b"\x7fELF\x01\x01\x01" {
         return Err(EFI_LOAD_ERROR);
     }
+    let eh = core::ptr::read_unaligned(elf.as_ptr().cast::<Elf32Ehdr>());
+    if eh.e_type != ET_EXEC || eh.e_machine != 3 {
+        return Err(EFI_UNSUPPORTED);
+    }
+    let segments = program_headers::<Elf32Phdr>(elf, eh.e_phoff as usize, eh.e_phnum, eh.e_phentsize)?;
+    if segments.clone().any(|segment| segment.p_type == PT_LOAD && segment.p_vaddr != segment.p_paddr) {
+        return Err(EFI_LOAD_ERROR);
+    }
+    load_segments(elf, u64::from(eh.e_entry), segments.map(|segment| Elf64Phdr {
+        p_type: segment.p_type,
+        p_flags: segment.p_flags,
+        p_offset: u64::from(segment.p_offset),
+        p_vaddr: u64::from(segment.p_vaddr),
+        p_paddr: u64::from(segment.p_paddr),
+        p_filesz: u64::from(segment.p_filesz),
+        p_memsz: u64::from(segment.p_memsz),
+        p_align: u64::from(segment.p_align),
+    }))
+}
 
-    let segments = || {
-        (0..phnum)
-            .map(|index| {
-                core::ptr::read_unaligned(
-                    elf.as_ptr().add(phdr_off + index * phentsize).cast::<Elf64Phdr>(),
-                )
-            })
-            .filter(|p| p.p_type == PT_LOAD && p.p_memsz != 0)
-    };
+unsafe fn program_headers<Header: 'static>(
+    elf: &[u8], offset: usize, count: u16, entry_size: u16,
+) -> Result<impl Iterator<Item = Header> + Clone + '_, usize> {
+    let entry_size = usize::from(entry_size);
+    if entry_size != size_of::<Header>() {
+        return Err(EFI_LOAD_ERROR);
+    }
+    let end = offset.checked_add(usize::from(count) * entry_size).ok_or(EFI_LOAD_ERROR)?;
+    let table = elf.get(offset..end).ok_or(EFI_LOAD_ERROR)?;
+    Ok(table.chunks_exact(entry_size).map(|header| core::ptr::read_unaligned(header.as_ptr().cast())))
+}
+
+unsafe fn load_segments(elf: &[u8], entry: u64, segments: impl Iterator<Item = Elf64Phdr> + Clone) -> Result<u64, usize> {
+    let segments = segments.filter(|segment| segment.p_type == PT_LOAD && segment.p_memsz != 0);
     const PAGE_SIZE: u64 = 4096;
     let mut start = u64::MAX;
     let mut end = 0;
-    let mut entry_loaded = false;
-    for p in segments() {
+    let mut entry_phys = None;
+    for p in segments.clone() {
         if p.p_filesz > p.p_memsz
             || p.p_offset.checked_add(p.p_filesz).is_none_or(|end| end > elf.len() as u64)
             || p.p_paddr < PAGE_SIZE
@@ -1124,9 +1255,12 @@ unsafe fn load_elf(elf: &[u8]) -> Result<u64, usize> {
         start = start.min(p.p_paddr & !(PAGE_SIZE - 1));
         end = end.max(segment_end);
         let vaddr_end = p.p_vaddr.checked_add(p.p_memsz).ok_or(EFI_LOAD_ERROR)?;
-        entry_loaded |= p.p_flags & 1 != 0 && (p.p_vaddr..vaddr_end).contains(&eh.e_entry);
+        if p.p_flags & 1 != 0 && (p.p_vaddr..vaddr_end).contains(&entry) {
+            entry_phys.get_or_insert(p.p_paddr + (entry - p.p_vaddr));
+        }
     }
-    if !entry_loaded || usize::try_from(end - 1).is_err() {
+    let entry_phys = entry_phys.ok_or(EFI_LOAD_ERROR)?;
+    if usize::try_from(end - 1).is_err() {
         return Err(EFI_LOAD_ERROR);
     }
     let pages = (end - start).div_ceil(PAGE_SIZE) as usize;
@@ -1139,7 +1273,7 @@ unsafe fn load_elf(elf: &[u8]) -> Result<u64, usize> {
         return Err(rc);
     }
 
-    for p in segments() {
+    for p in segments {
         #[cfg(target_arch = "mips64")]
         let dst = (0x9800_0000_0000_0000 | p.p_paddr) as *mut u8;
         #[cfg(not(target_arch = "mips64"))]
@@ -1150,13 +1284,7 @@ unsafe fn load_elf(elf: &[u8]) -> Result<u64, usize> {
             core::ptr::write_bytes(dst.add(filesz), 0, (p.p_memsz - p.p_filesz) as usize);
         }
     }
-    #[cfg(target_arch = "mips64")]
-    return Ok(eh.e_entry);
-    #[cfg(not(target_arch = "mips64"))]
-    segments().find_map(|p| {
-        let offset = eh.e_entry.checked_sub(p.p_vaddr)?;
-        (p.p_flags & 1 != 0 && offset < p.p_memsz).then(|| p.p_paddr + offset)
-    }).ok_or(EFI_LOAD_ERROR)
+    Ok(if cfg!(target_arch = "mips64") { entry } else { entry_phys })
 }
 
 // ===========================================================================
@@ -1318,7 +1446,7 @@ fn read_file(fs: &SimpleFileSystemProtocol, path: &str) -> Result<&'static mut [
     let file_size = file_size as usize;
     let pages = file_size.div_ceil(4096);
     let mut buf = 0;
-    let rc = allocate_pages(ALLOCATE_ANY_PAGES, MEM_TYPE_LOADER_DATA, pages, &mut buf);
+    let rc = allocate_boot_buffer(MEM_TYPE_LOADER_DATA, pages, &mut buf);
     if rc != EFI_SUCCESS {
         (file.close)(file as *const FileProto);
         return Err(rc);
@@ -1383,6 +1511,7 @@ unsafe fn build_mb2_info(
     fb: Option<LinearFramebuffer>,
     modules: &[(u64, u64, &str)],
     cpu_service: bool,
+    wallclock_ns: Option<i64>,
 ) -> u64 {
     let mut w = TagWriter { buf: scratch, len: 8, cap };
     core::ptr::write_bytes(scratch, 0, 8);
@@ -1484,6 +1613,12 @@ unsafe fn build_mb2_info(
         w.w32((8 + rsdp.len()) as u32);
         w.bytes(rsdp);
         w.align8();
+    }
+
+    if let Some(ns) = wallclock_ns {
+        w.w32(plan9_bootfs::handoff::RTC_UNIX_NS);
+        w.w32(16);
+        w.w64(ns as u64);
     }
 
     // END (type 0)
@@ -1781,12 +1916,6 @@ fn efi_main_impl(image_handle: EfiHandle, system_table: *const SystemTable) -> u
     set_color(ATTR_DEFAULT);
     outln("  Rust UEFI Boot Loader (GRUB-free)\n");
 
-    #[cfg(target_arch = "x86")]
-    if !ia32::supports_kernel() {
-        outln("!! The IA32 loader requires x86-64, NX, RDTSCP, and 1 GiB page support.");
-        return EFI_UNSUPPORTED;
-    }
-
     let gfx = gfx_init();
 
     let fs = match open_boot_volume() {
@@ -1845,25 +1974,19 @@ fn efi_main_impl(image_handle: EfiHandle, system_table: *const SystemTable) -> u
     };
     outln("ok");
 
-    if kernel_elf.len() < 20 || &kernel_elf[..4] != b"\x7fELF" {
-        outln("!! boot\\9kernel.elf is not an ELF image.");
-        let _ = wait_key();
-        return EFI_LOAD_ERROR;
-    }
-    let em = unsafe { core::ptr::read_unaligned(kernel_elf.as_ptr().add(18) as *const u16) };
-    if em != ELF_MACHINE {
-        out("!! kernel ELF machine mismatch: got ");
-        let mut nb = [0u8; 8];
-        out(utoa(em as usize, &mut nb));
-        out(", want ");
-        out(utoa(ELF_MACHINE as usize, &mut nb));
-        outln("");
-        outln("This ISO was built for a different architecture.");
-        let _ = wait_key();
+    #[cfg(target_arch = "x86")]
+    let elf32 = kernel_elf.starts_with(b"\x7fELF\x01");
+    #[cfg(target_arch = "x86")]
+    if !elf32 && !ia32::supports_kernel() {
+        outln("!! The AMD64 kernel requires long mode, NX, RDTSCP, and 1 GiB page support.");
         return EFI_UNSUPPORTED;
     }
 
-    let entry = match unsafe { load_elf(kernel_elf) } {
+    #[cfg(target_arch = "x86")]
+    let load = if elf32 { load_elf32 } else { load_elf };
+    #[cfg(not(target_arch = "x86"))]
+    let load = load_elf;
+    let entry = match unsafe { load(kernel_elf) } {
         Ok(v) => v,
         Err(e) => {
             out("!! ELF load failed: ");
@@ -1915,21 +2038,26 @@ fn efi_main_impl(image_handle: EfiHandle, system_table: *const SystemTable) -> u
         // GetMemoryMap, otherwise the returned map key goes stale and
         // ExitBootServices fails with EFI_INVALID_PARAMETER.
         #[cfg(target_arch = "x86")]
-        let page_tables = match ia32::allocate_page_tables() {
-            Ok(address) => address,
-            Err(status) => {
-                outln("!! Cannot allocate long-mode bootstrap page tables.");
-                return status;
+        let page_tables = if elf32 {
+            None
+        } else {
+            match ia32::allocate_page_tables() {
+                Ok(address) => Some(address),
+                Err(status) => {
+                    outln("!! Cannot allocate long-mode bootstrap page tables.");
+                    return status;
+                }
             }
         };
         let mut mb2_page = 0;
-        let rc = allocate_pages(ALLOCATE_ANY_PAGES, MEM_TYPE_BOOT_SERVICES_DATA, 8, &mut mb2_page);
+        let rc = allocate_boot_buffer(MEM_TYPE_BOOT_SERVICES_DATA, 8, &mut mb2_page);
         if rc != EFI_SUCCESS {
             outln("!! allocate_pages(MB2) failed.");
             let _ = wait_key();
             return rc;
         }
 
+        let wallclock_ns = firmware_time();
         let (_, mmap) = match get_memmap() {
             Ok(v) => v,
             Err(e) => {
@@ -1946,6 +2074,7 @@ fn efi_main_impl(image_handle: EfiHandle, system_table: *const SystemTable) -> u
             framebuffer,
             &mods[..nmods],
             choice == CPU_SERVER_MENU_ENTRY,
+            wallclock_ns,
         );
 
         // Re-fetch the memory map QUIETLY right before ExitBootServices:
@@ -1978,7 +2107,10 @@ fn efi_main_impl(image_handle: EfiHandle, system_table: *const SystemTable) -> u
         }
 
         #[cfg(target_arch = "x86")]
-        ia32::handoff(entry as u32, info as u32, page_tables);
+        match page_tables {
+            Some(tables) => ia32::handoff(entry as u32, info as u32, tables),
+            None => ia32::handoff_native(entry as u32, info as u32),
+        }
         #[cfg(not(target_arch = "x86"))]
         handoff(entry, info);
     }

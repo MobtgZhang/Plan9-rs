@@ -518,7 +518,7 @@ fn handle_swap_in(
     
     // Read the page from swap
     // Convert swap offset to byte offset
-    let swap_byte_offset = (swap_offset as usize) * 4096;
+    let swap_byte_offset = (swap_offset as usize) * crate::swap::BY2PG;
     
     // Perform the actual swap I/O
     if let Err(_) = crate::swap::read_page_from_swap(frame.addr, swap_byte_offset) {

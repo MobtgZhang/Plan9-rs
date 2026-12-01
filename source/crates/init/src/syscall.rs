@@ -8,8 +8,12 @@
 //!
 //! Extra prototype syscalls (LIST/PUTS/GETPID/WAIT) occupy numbers 48-51.
 
-#[cfg(not(target_arch = "mips64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
 use core::arch::asm;
+#[cfg(target_arch = "x86")]
+include!("../../i386-syscall.rs");
+#[cfg(any(target_arch = "sparc64", target_arch = "powerpc64"))]
+include!("../../of-syscall.rs");
 
 pub const SYS_EXITS: usize = 2;
 pub const SYS_OPEN: usize = 3;
@@ -38,6 +42,10 @@ pub const DMDIR: u32 = 0x8000_0000;
 
 #[inline(always)]
 pub unsafe fn syscall0(n: usize) -> i64 {
+    #[cfg(any(target_arch = "sparc64", target_arch = "powerpc64"))]
+    return __plan9_of_syscall(n, 0, 0, 0, 0, 0);
+    #[cfg(target_arch = "x86")]
+    return i386_syscall(n, [0; 6]);
     #[cfg(target_arch = "mips64")]
     return mips_syscall(n, [0; 5]);
     #[cfg(target_arch = "x86_64")]
@@ -93,6 +101,10 @@ pub unsafe fn syscall0(n: usize) -> i64 {
 
 #[inline(always)]
 pub unsafe fn syscall1(n: usize, a0: u64) -> i64 {
+    #[cfg(any(target_arch = "sparc64", target_arch = "powerpc64"))]
+    return __plan9_of_syscall(n, a0, 0, 0, 0, 0);
+    #[cfg(target_arch = "x86")]
+    return i386_syscall(n, [a0, 0, 0, 0, 0, 0]);
     #[cfg(target_arch = "mips64")]
     return mips_syscall(n, [a0, 0, 0, 0, 0]);
     #[cfg(target_arch = "x86_64")]
@@ -149,6 +161,10 @@ pub unsafe fn syscall1(n: usize, a0: u64) -> i64 {
 
 #[inline(always)]
 pub unsafe fn syscall2(n: usize, a0: u64, a1: u64) -> i64 {
+    #[cfg(any(target_arch = "sparc64", target_arch = "powerpc64"))]
+    return __plan9_of_syscall(n, a0, a1, 0, 0, 0);
+    #[cfg(target_arch = "x86")]
+    return i386_syscall(n, [a0, a1, 0, 0, 0, 0]);
     #[cfg(target_arch = "mips64")]
     return mips_syscall(n, [a0, a1, 0, 0, 0]);
     #[cfg(target_arch = "x86_64")]
@@ -209,6 +225,10 @@ pub unsafe fn syscall2(n: usize, a0: u64, a1: u64) -> i64 {
 
 #[inline(always)]
 pub unsafe fn syscall3(n: usize, a0: u64, a1: u64, a2: u64) -> i64 {
+    #[cfg(any(target_arch = "sparc64", target_arch = "powerpc64"))]
+    return __plan9_of_syscall(n, a0, a1, a2, 0, 0);
+    #[cfg(target_arch = "x86")]
+    return i386_syscall(n, [a0, a1, a2, 0, 0, 0]);
     #[cfg(target_arch = "mips64")]
     return mips_syscall(n, [a0, a1, a2, 0, 0]);
     #[cfg(target_arch = "x86_64")]

@@ -55,8 +55,12 @@ pub unsafe fn frame_init_from_bootinfo(boot: &BootInfo) {
             serial::put_hex_u32(r.region_type);
             serial::put_bytes(b"\n");
             if r.is_available() {
-                if best.map_or(true, |(_, sz)| r.length > sz) {
-                    best = Some((r.base, r.length));
+                #[cfg(target_arch = "x86")]
+                let length = r.length.min(crate::USER_BASE.saturating_sub(r.base));
+                #[cfg(not(target_arch = "x86"))]
+                let length = r.length;
+                if length != 0 && best.map_or(true, |(_, sz)| length > sz) {
+                    best = Some((r.base, length));
                     serial::put_bytes(b"[kernel] frame_init: new best region\n");
                 }
             }
@@ -90,8 +94,7 @@ pub unsafe fn frame_init_from_bootinfo(boot: &BootInfo) {
     // largest region starting at ~23.5 MiB).  Trim the pool so it starts
     // above the heap end; the allocator's metadata then lives in real
     // free RAM.
-    let heap_start = crate::heap::BOOT_HEAP_START;
-    let heap_end = crate::heap::BOOT_HEAP_END;
+    let (heap_start, heap_end) = crate::heap::boot_heap_range();
     {
         let end = base + size;
         if base < heap_end && end > heap_start {
@@ -110,6 +113,12 @@ pub unsafe fn frame_init_from_bootinfo(boot: &BootInfo) {
             serial::put_hex_u64(size);
             serial::put_bytes(b"\n");
         }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if base < crate::plan9native::IMAGE_LIMIT {
+        size = size.saturating_sub(crate::plan9native::IMAGE_LIMIT - base);
+        base = crate::plan9native::IMAGE_LIMIT;
     }
 
     // Align the pool so the FrameAllocator's metadata lives at a page
@@ -133,10 +142,6 @@ pub unsafe fn frame_init_from_bootinfo(boot: &BootInfo) {
 
     // Reserve the kernel image + boot stack + page-table pool.
     reserve_kernel_image();
-
-    // Reserve the boot heap region so the frame allocator never hands out
-    // frames that the global bump allocator is using.
-    reserve_range(crate::heap::BOOT_HEAP_START, crate::heap::BOOT_HEAP_END);
 
     // Reserve any GRUB-loaded modules so we never hand out their pages.
     for i in 0..boot.modules.count as usize {
@@ -193,7 +198,8 @@ unsafe fn reserve_kernel_image() {
     // The boot heap is live kernel memory; frames inside it must never
     // be handed out.  (Ranges outside the pool are ignored by the
     // marker, so this is safe even if the pool was trimmed away.)
-    reserve_range(crate::heap::BOOT_HEAP_START, crate::heap::BOOT_HEAP_END);
+    let (heap_start, heap_end) = crate::heap::boot_heap_range();
+    reserve_range(heap_start, heap_end);
 }
 
 fn reserve_range(start: u64, end: u64) {

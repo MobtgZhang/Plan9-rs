@@ -1,9 +1,12 @@
 use crate::proc::Proc;
 
+#[cfg(target_arch = "sparc64")]
+pub(crate) use plan9_arch::sparc64::context::{FpuState as State, FPU_STATE_SIZE as SIZE};
+
 #[cfg(target_arch = "riscv64")]
 use core::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(any(target_arch = "x86_64", target_arch = "riscv64", target_arch = "mips64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv64", target_arch = "mips64", target_arch = "powerpc64"))]
 pub(crate) use plan9_arch::hal::context::FpuState as State;
 
 #[cfg(target_arch = "loongarch64")]
@@ -16,7 +19,7 @@ pub(crate) struct State {
 pub(crate) const SIZE: usize = 528;
 #[cfg(target_arch = "loongarch64")]
 pub(crate) const SIZE: usize = 272;
-#[cfg(any(target_arch = "x86_64", target_arch = "riscv64", target_arch = "mips64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv64", target_arch = "mips64", target_arch = "powerpc64"))]
 pub(crate) const SIZE: usize = plan9_arch::hal::context::FPU_STATE_SIZE;
 
 #[cfg(target_arch = "loongarch64")]
@@ -31,7 +34,9 @@ static HAS_DOUBLE: AtomicBool = AtomicBool::new(false);
 pub(crate) fn initial_state() -> State {
     #[allow(unused_mut)]
     let mut state = State { data: [0; SIZE] };
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "sparc64")]
+    state.data[264..272].copy_from_slice(&4u64.to_ne_bytes());
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         state.data[..2].copy_from_slice(&0x037fu16.to_le_bytes());
         state.data[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
@@ -45,14 +50,30 @@ pub(crate) unsafe fn capture() {
         return;
     }
     if let Some(proc) = crate::proc::curproc_mut() {
-        #[cfg(any(target_arch = "x86_64", target_arch = "riscv64", target_arch = "mips64"))]
+        #[cfg(target_arch = "powerpc64")]
+        plan9_arch::power64::switch_to_user::trapped_fp().copy_to_nonoverlapping(&mut proc.user_fp, 1);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv64", target_arch = "mips64"))]
         plan9_arch::hal::context::fpsave(&mut proc.user_fp);
         #[cfg(target_arch = "loongarch64")]
         (&raw const _user_fpregs).copy_to_nonoverlapping(&mut proc.user_fp.data, 1);
+        #[cfg(target_arch = "sparc64")]
+        plan9_arch::sparc64::context::fpsave(&mut proc.user_fp);
     }
 }
 
 pub(crate) unsafe fn resume(proc: &Proc) -> ! {
+    #[cfg(target_arch = "powerpc64")]
+    plan9_arch::power64::switch_to_user::kernel_resume_user(
+        proc.user_frame.as_ref().expect("missing user frame") as *const _ as u64,
+        proc.mmupdb.as_u64(), &proc.user_fp,
+    );
+    #[cfg(target_arch = "x86")]
+    {
+        restore(&proc.user_fp);
+        crate::ia32::resume(proc.user_frame.as_ref().expect("missing user frame"), proc.mmupdb.as_u64());
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "powerpc64")))]
+    {
     #[cfg(target_arch = "mips64")]
     let local_frame = *proc.user_frame.as_ref().expect("missing user frame");
     #[cfg(target_arch = "mips64")]
@@ -71,20 +92,23 @@ pub(crate) unsafe fn resume(proc: &Proc) -> ! {
         crate::smp::mips::leave_kernel();
     }
     plan9_arch::hal::switch_to_user::kernel_resume_user(frame, root)
+    }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "powerpc64")))]
 unsafe fn restore(state: &State) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     plan9_arch::hal::context::fprestore(state);
     #[cfg(any(target_arch = "riscv64", target_arch = "mips64"))]
     plan9_arch::hal::context::fprestore(state);
     #[cfg(target_arch = "loongarch64")]
     (&raw mut _user_fpregs).copy_from_nonoverlapping(&state.data, 1);
+    #[cfg(target_arch = "sparc64")]
+    plan9_arch::sparc64::context::fprestore(state);
 }
 
 pub(crate) unsafe fn init_boot() {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     core::arch::asm!(
         "mov {value}, cr0",
         "and {value}, -13",
@@ -148,7 +172,7 @@ pub(crate) fn read(proc: &Proc) -> Option<&[u8; SIZE]> {
 pub(crate) fn write(proc: &mut Proc, offset: usize, input: &[u8]) -> Option<()> {
     let mut next = *read(proc)?;
     next.get_mut(offset..offset.checked_add(input.len())?)?.copy_from_slice(input);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         let current = &proc.user_fp.data;
         let mask = u32::from_le_bytes(current[28..32].try_into().ok()?);

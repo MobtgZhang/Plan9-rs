@@ -86,11 +86,11 @@ pub fn read_cr2() -> u64 {
 /// Invalidate the translation for one virtual address.
 #[inline]
 pub fn invlpg(addr: VirtAddr) {
-    let va = addr.as_u64();
+    let va = (addr.as_u64() >> 12) & ((1 << 44) - 1);
     unsafe {
-        // TLBI VALE1IS: invalidate by VA, EL1&0, inner shareable.
         core::arch::asm!(
-            "tlbi vale1is, {va}",
+            "dsb ishst",
+            "tlbi vaae1is, {va}",
             "dsb ish",
             "isb",
             va = in(reg) va,
@@ -104,6 +104,7 @@ pub fn invlpg(addr: VirtAddr) {
 pub fn flush_tlb() {
     unsafe {
         core::arch::asm!(
+            "dsb ishst",
             "tlbi vmalle1is",
             "dsb ish",
             "isb",

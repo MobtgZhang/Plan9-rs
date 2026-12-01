@@ -11,6 +11,8 @@ use crate::proc::{
     EdfScheduler,
 };
 use crate::proc::rfork;
+#[cfg(plan9_aout)]
+use crate::proc::SegType;
 use crate::plan9_common::sync::{Spinlock, Mutex};
 use crate::plan9_arch::hal::context::Context;
 use crate::plan9_arch::hal::mmu::{ switch_page_table };
@@ -633,16 +635,28 @@ impl Scheduler {
                 // SAFETY: Save the current execution context into the process's sched field
                 unsafe {
                     let mut ctx = Context::default();
-                    crate::plan9_arch::hal::context::save_context(&mut ctx);
+                    let _resumed = crate::plan9_arch::hal::context::save_context(&mut ctx);
+                    #[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+                    if _resumed != 0 { return; }
                     prev_proc.sched = crate::proc::Label {
-                        sp: ctx.rsp,
-                        pc: ctx.ret,
-                        rbx: ctx.rbx,
-                        rbp: ctx.rbp,
-                        r12: ctx.r12,
-                        r13: ctx.r13,
-                        r14: ctx.r14,
-                        r15: ctx.r15,
+                        #[cfg(target_arch = "powerpc64")]
+                        power64: Some(ctx),
+                        #[cfg(target_arch = "sparc64")]
+                        sparc64: Some(ctx),
+                        sp: ctx.rsp as u64,
+                        pc: ctx.ret as u64,
+                        #[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
+                        rbx: ctx.rbx as u64,
+                        #[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
+                        rbp: ctx.rbp as u64,
+                        #[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
+                        r12: ctx.r12 as u64,
+                        #[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
+                        r13: ctx.r13 as u64,
+                        #[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
+                        r14: ctx.r14 as u64,
+                        #[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
+                        r15: ctx.r15 as u64,
                         #[cfg(target_arch = "aarch64")]
                         r25: ctx.r25,
                         #[cfg(target_arch = "aarch64")]
@@ -659,6 +673,7 @@ impl Scheduler {
                         r27: 0,
                         #[cfg(not(target_arch = "aarch64"))]
                         r28: 0,
+                        ..Default::default()
                     };
                 }
             }
@@ -683,15 +698,23 @@ impl Scheduler {
                 use crate::plan9_arch::hal::context::Label as ArchLabel;
                 use crate::proc::Label as ProcLabel;
                 let proc_label: &ProcLabel = &next.sched;
+                #[cfg(target_arch = "powerpc64")]
+                if let Some(context) = &proc_label.power64 {
+                    crate::plan9_arch::hal::context::goto_context(context);
+                }
+                #[cfg(target_arch = "sparc64")]
+                if let Some(context) = &proc_label.sparc64 {
+                    crate::plan9_arch::hal::context::goto_context(context);
+                }
                 let arch_label = ArchLabel {
-                    sp: proc_label.sp,
-                    pc: proc_label.pc,
-                    rbx: proc_label.rbx,
-                    rbp: proc_label.rbp,
-                    r12: proc_label.r12,
-                    r13: proc_label.r13,
-                    r14: proc_label.r14,
-                    r15: proc_label.r15,
+                    sp: proc_label.sp as _,
+                    pc: proc_label.pc as _,
+                    rbx: proc_label.rbx as _,
+                    rbp: proc_label.rbp as _,
+                    r12: proc_label.r12 as _,
+                    r13: proc_label.r13 as _,
+                    r14: proc_label.r14 as _,
+                    r15: proc_label.r15 as _,
                     #[cfg(target_arch = "aarch64")]
                     r25: proc_label.r25,
                     #[cfg(target_arch = "aarch64")]
@@ -836,7 +859,7 @@ impl Scheduler {
     /// Create a new process (fork)
     ///
     /// Creates a new process with its own address space.
-    /// The child will have a separate page table with COW mappings.
+    /// The child receives a separate page table.
     ///
     /// # Arguments
     /// * `parent` - The parent process to fork from
@@ -860,6 +883,7 @@ impl Scheduler {
         // Copy parent info
         proc.parent = parent.map(|p| p.pid);
         if let Some(p) = parent {
+            proc.text = p.text;
             proc.note_group = p.note_group;
             proc.notify = p.notify;
             proc.notified = p.notified;
@@ -878,43 +902,40 @@ impl Scheduler {
             // per-process; userland's `pwd` reads this through GETCWD).
             proc.cwd_path = p.cwd_path.clone();
             proc.exec_image = p.exec_image.as_ref().map(crate::dev::Chan::dup);
+            proc.native_plan9 = p.native_plan9;
+            #[cfg(plan9_aout)]
+            { proc.native_image = p.native_image.clone(); }
 
-            // Inherit the parent's segment table (metadata only: the child
-            // gets its own page-table copy or shares the parent's, depending
-            // on FLAGFMEM below, but /proc should report the same layout).
             for (i, seg) in p.seg.iter().enumerate() {
                 if let Some(s) = seg {
                     proc.set_segment_info(i, s.segtype, s.base, s.top);
+                    #[cfg(plan9_aout)]
+                    {
+                        let segment = proc.seg[i].as_mut()?;
+                        segment.fstart = s.fstart;
+                        segment.flen = s.flen;
+                        if let Some(attachment) = &s.attachment {
+                            let share = s.segtype == SegType::Shared || (flags & rfork::FLAGFMEM != 0
+                                && matches!(s.segtype, SegType::Data | SegType::Bss));
+                            segment.attachment = Some(attachment.fork(share)?);
+                        }
+                    }
                 }
             }
 
-            // Handle memory based on flags.  For ordinary fork we make a
-            // separate PML4 with copied kernel mappings and a deep copy of
-            // the parent's user pages, so exec/write in the child cannot
-            // overwrite the parent's image or stack.
-            if flags & rfork::FLAGFMEM == 0 {
-                if p.mmupdb.as_u64() != 0 {
-                    let child_pml4 = match crate::frame_alloc::frame_alloc_zeroed() {
-                        Some(f) => f,
-                        None => return None,
-                    };
-                    unsafe {
-                        if crate::init_loader::copy_kernel_pml4_into(child_pml4).is_none()
-                            || crate::init_loader::copy_user_mappings(p.mmupdb.as_u64(), child_pml4).is_none()
-                        {
-                            crate::init_loader::release_user_root(child_pml4);
-                            return None;
-                        }
-                    }
-                    proc.mmupdb = child_pml4;
-                } else {
-                    if !proc.setup_page_table() {
+            if p.mmupdb.as_u64() != 0 {
+                let child_root = crate::frame_alloc::frame_alloc_zeroed()?;
+                unsafe {
+                    if crate::init_loader::copy_kernel_pml4_into(child_root).is_none()
+                        || crate::init_loader::copy_user_mappings(p, child_root).is_none()
+                    {
+                        crate::init_loader::release_user_root(child_root);
                         return None;
                     }
                 }
-            } else {
-                // Share memory - use parent's page table.
-                proc.mmupdb = p.mmupdb;
+                proc.mmupdb = child_root;
+            } else if !proc.setup_page_table() {
+                return None;
             }
 
             // Copy the parent's ring-3 frame so the child resumes at the
@@ -942,7 +963,7 @@ impl Scheduler {
         // Allocate kernel stack for the new process
         use crate::vm::alloc_frames;
         if proc.user_frame.is_none() {
-            if let Some(kstack_phys) = alloc_frames(KSTACK_SIZE / 4096) {
+            if let Some(kstack_phys) = alloc_frames(KSTACK_SIZE.div_ceil(crate::segment::PAGE_SIZE as usize)) {
                 proc.kstack = crate::plan9_arch::hal::paging::phys_to_virt(kstack_phys).as_u64();
             } else {
                 return None;
@@ -969,6 +990,7 @@ impl Scheduler {
                 r26: 0,
                 r27: 0,
                 r28: 0,
+                ..Default::default()
             };
         }
 

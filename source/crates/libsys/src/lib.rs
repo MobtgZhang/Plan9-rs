@@ -65,6 +65,7 @@ pub const SYS_SEGATTACH: u32 = 33;
 pub const SYS_SEGDETACH: u32 = 34;
 pub const SYS_SEGFREE: u32 = 35;
 pub const SYS_SEGFLUSH: u32 = 36;
+pub const SYS_ERRSTR: u32 = 39;
 
 // ============================================================================
 // System Call Wrapper (x86_64)
@@ -222,15 +223,19 @@ pub unsafe fn syscall6(num: u32, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg
 // ============================================================================
 
 /// Fork flags
-pub const RFPROC: u32 = 0x0001;
-pub const RFMEM: u32 = 0x0002;
-pub const RFNOWAIT: u32 = 0x0004;
-pub const RFFDG: u32 = 0x0080;
-pub const RFCFDG: u32 = 0x0100;
-pub const RFNOMNT: u32 = 0x0008;
-pub const RFENV: u32 = 0x0200;
-pub const RFREND: u32 = 0x0400;
-pub const RFNOTEG: u32 = 0x0800;
+pub const RFNAMEG: u32 = 1 << 0;
+pub const RFENVG: u32 = 1 << 1;
+pub const RFENV: u32 = RFENVG;
+pub const RFFDG: u32 = 1 << 2;
+pub const RFNOTEG: u32 = 1 << 3;
+pub const RFPROC: u32 = 1 << 4;
+pub const RFMEM: u32 = 1 << 5;
+pub const RFNOWAIT: u32 = 1 << 6;
+pub const RFCNAMEG: u32 = 1 << 10;
+pub const RFCENVG: u32 = 1 << 11;
+pub const RFCFDG: u32 = 1 << 12;
+pub const RFREND: u32 = 1 << 13;
+pub const RFNOMNT: u32 = 1 << 14;
 
 /// Create a new process
 pub unsafe fn rfork(flags: u32) -> i32 {
@@ -448,14 +453,21 @@ pub unsafe fn dup2(oldfd: i32, newfd: i32) -> i32 {
     }
 }
 
-/// Create a pipe
+/// Create a pipe with two bidirectional endpoints.
+///
+/// # Safety
+/// A non-null `fds` must be writable for two `i32` values.
 pub unsafe fn pipe(fds: *mut i32) -> i32 {
-    let ret = syscall1(SYS_PIPE, fds as u64);
-    if ret > 0xFFFFFFFF {
-        -1
-    } else {
-        ret as i32
+    if fds.is_null() {
+        return -1;
     }
+    let mut descriptors = [0i64; 2];
+    if syscall1(SYS_PIPE, descriptors.as_mut_ptr() as u64) != 0 {
+        return -1;
+    }
+    fds.write(descriptors[0] as i32);
+    fds.add(1).write(descriptors[1] as i32);
+    0
 }
 
 /// Read at offset
@@ -665,8 +677,7 @@ pub const EISDIR: i32 = 27;
 pub const EINVAL: i32 = 29;
 pub const ENFILE_MAX: i32 = 65535;
 
-/// Get last error string
+/// Exchange the process error string with the supplied buffer.
 pub unsafe fn errstr(buf: *mut u8, len: usize) {
-    let ret = syscall2(38, buf as u64, len as u64); // SYS_errstr = 39 in kernel
-    let _ = ret;
+    let _ = syscall2(SYS_ERRSTR, buf as u64, len as u64);
 }

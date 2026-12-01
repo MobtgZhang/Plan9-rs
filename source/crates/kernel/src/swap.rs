@@ -13,7 +13,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 /// Page size in bytes (4KB)
-pub const BY2PG: usize = 4096;
+pub const BY2PG: usize = crate::segment::PAGE_SIZE as usize;
 
 /// Segment types (matches Plan 9 definitions)
 pub const SG_TYPE: u8 = 0x0F;

@@ -1614,6 +1614,11 @@ pub unsafe fn map_phys_range(phys: u64, size: u64) -> *mut u8 {
     };
     let end = end & !(page_size - 1);
 
+    #[cfg(target_arch = "x86")]
+    if phys_aligned < 0x8000_0000 && end > crate::USER_BASE {
+        return core::ptr::null_mut();
+    }
+
     #[cfg(target_arch = "x86_64")]
     {
         if phys_aligned >= MMIO_MAP_LIMIT || end > MMIO_MAP_LIMIT {

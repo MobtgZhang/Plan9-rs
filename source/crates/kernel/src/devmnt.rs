@@ -25,6 +25,7 @@ const NOTAG: u16 = u16::MAX;
 const NOFID: u32 = u32::MAX;
 const IOHDRSZ: u32 = 24;
 const MSIZE: u32 = 8192 + IOHDRSZ;
+const VERSION9P: &[u8] = b"9P2000";
 
 type Transport = dyn crate::proc::Chan;
 
@@ -33,7 +34,7 @@ static BACKGROUND: Spinlock<Vec<Arc<Session>>> = Spinlock::new(Vec::new());
 pub(crate) fn poll_background() {
     BACKGROUND.lock().retain(|session| {
         let mut mux = session.state.mux.lock();
-        mux.poll(session.tcp.expect("background 9P requires TCP"), session.msize);
+        session.poll_mux(&mut mux);
         mux.has_background()
     });
 }
@@ -43,6 +44,8 @@ pub struct MountState {
     connection: Spinlock<Connection>,
     mux: Spinlock<mux::Mux>,
     next_fid: AtomicU32,
+    version: Spinlock<Version>,
+    multiplexed: AtomicBool,
 }
 
 impl MountState {
@@ -51,8 +54,56 @@ impl MountState {
             connection: Spinlock::new(Connection { tag: 0, broken: false, msize: None }),
             mux: Spinlock::new(mux::Mux::default()),
             next_fid: AtomicU32::new(0),
+            version: Spinlock::new(Version::New),
+            multiplexed: AtomicBool::new(false),
         }
     }
+
+    pub(crate) fn is_multiplexed(&self) -> bool {
+        self.multiplexed.load(Ordering::Acquire)
+    }
+
+    fn negotiate_mux(&self, stream: mux::Stream<'_>, offer: VersionOffer<'_>) -> Result<Option<u32>, Error> {
+        let mut version = self.version.lock();
+        let mut mux = self.mux.lock();
+        let offered_size = match *version {
+            Version::Ready(msize) => return Ok(Some(msize)),
+            Version::Failed(error) => return Err(error),
+            Version::Pending(msize) => msize,
+            Version::New => {
+                mux.submit(TVERSION, &offer.request()?, MSIZE)?;
+                self.multiplexed.store(true, Ordering::Release);
+                *version = Version::Pending(offer.msize);
+                offer.msize
+            }
+        };
+        mux.poll(stream, MSIZE);
+        let Some(reply) = mux.take(NOTAG) else { return Ok(None) };
+        match reply.and_then(|reply| decode_version(&reply, offered_size)) {
+            Ok(msize) => {
+                *version = Version::Ready(msize);
+                Ok(Some(msize))
+            }
+            Err(error) => {
+                *version = Version::Failed(error);
+                Err(error)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum StreamType {
+    Tcp(u32),
+    Pipe,
+    Serial,
+}
+
+enum Version {
+    New,
+    Pending(u32),
+    Ready(u32),
+    Failed(Error),
 }
 
 struct Session {
@@ -60,7 +111,7 @@ struct Session {
     state: Arc<MountState>,
     msize: u32,
     open_id: usize,
-    tcp: Option<u32>,
+    stream: StreamType,
 }
 
 struct Connection {
@@ -70,23 +121,15 @@ struct Connection {
 }
 
 impl Connection {
-    fn negotiate(&mut self, file: &mut Transport) -> Result<u32, Error> {
+    fn negotiate(&mut self, file: &mut Transport, offer: VersionOffer<'_>) -> Result<u32, Error> {
         if self.broken {
             return Err(Error::Eio);
         }
         if let Some(msize) = self.msize {
             return Ok(msize);
         }
-        let mut request = MSIZE.to_le_bytes().to_vec();
-        string(&mut request, b"9P2000")?;
-        let result = self.exchange(file, TVERSION, &request, MSIZE).and_then(|reply| {
-            let mut reply = Decoder::new(&reply);
-            let msize = reply.u32()?;
-            if !(256..=MSIZE).contains(&msize) || reply.string()? != b"9P2000" || !reply.done() {
-                return Err(Error::Enotsup);
-            }
-            Ok(msize)
-        });
+        let result = self.exchange(file, TVERSION, &offer.request()?, MSIZE)
+            .and_then(|reply| decode_version(&reply, offer.msize));
         match result {
             Ok(msize) => self.msize = Some(msize),
             Err(_) => self.broken = true,
@@ -203,6 +246,31 @@ impl Connection {
     }
 }
 
+#[derive(Clone, Copy)]
+struct VersionOffer<'a> {
+    msize: u32,
+    version: &'a [u8],
+}
+
+impl VersionOffer<'_> {
+    const DEFAULT: Self = Self { msize: MSIZE, version: VERSION9P };
+
+    fn request(self) -> Result<Vec<u8>, Error> {
+        let mut request = self.msize.to_le_bytes().to_vec();
+        string(&mut request, self.version)?;
+        Ok(request)
+    }
+}
+
+fn decode_version(reply: &[u8], offered_size: u32) -> Result<u32, Error> {
+    let mut reply = Decoder::new(reply);
+    let msize = reply.u32()?;
+    if !(256..=offered_size).contains(&msize) || reply.string()? != VERSION9P || !reply.done() {
+        return Err(Error::Enotsup);
+    }
+    Ok(msize)
+}
+
 fn reply_result(kind: u8, reply_type: u8, reply: Vec<u8>) -> Result<Vec<u8>, Error> {
     if reply_type == kind + 1 {
         return Ok(reply);
@@ -224,6 +292,18 @@ fn reply_result(kind: u8, reply_type: u8, reply: Vec<u8>) -> Result<Vec<u8>, Err
 }
 
 impl Session {
+    fn uses_mux(&self) -> bool {
+        !matches!(self.stream, StreamType::Serial)
+    }
+
+    fn poll_mux(&self, mux: &mut mux::Mux) {
+        match self.stream {
+            StreamType::Tcp(id) => mux.poll(mux::Stream::Tcp(id), self.msize),
+            StreamType::Pipe => mux.poll(mux::Stream::Pipe(self.file.lock().as_mut()), self.msize),
+            StreamType::Serial => unreachable!(),
+        }
+    }
+
     fn schedule_background(self: &Arc<Self>) {
         let mut sessions = BACKGROUND.lock();
         if !sessions.iter().any(|session| Arc::ptr_eq(&session.state, &self.state)) {
@@ -237,9 +317,11 @@ impl Session {
     }
 
     fn call(&self, kind: u8, request: &[u8]) -> Result<Vec<u8>, Error> {
-        let Some(tcp) = self.tcp else {
-            return self.state.connection.lock().exchange(self.file.lock().as_mut(), kind, request, self.msize);
-        };
+        match self.stream {
+            StreamType::Serial => return self.state.connection.lock().exchange(self.file.lock().as_mut(), kind, request, self.msize),
+            StreamType::Pipe => return Err(Error::Enotsup),
+            StreamType::Tcp(_) => {}
+        }
         let interruptible = matches!(kind, TREAD | TWRITE);
         if interruptible && crate::syscall::user_io_interrupted() {
             return Err(Error::Eintr);
@@ -247,19 +329,19 @@ impl Session {
         let tag = self.state.mux.lock().submit(kind, request, self.msize)?;
         loop {
             let interrupted = interruptible && crate::syscall::user_io_interrupted();
-            if let Some(result) = self.poll_rpc(tcp, tag, interrupted) {
+            if let Some(result) = self.poll_rpc(tag, interrupted) {
                 return result;
             }
             core::hint::spin_loop();
         }
     }
 
-    fn poll_rpc(&self, tcp: u32, tag: u16, interrupted: bool) -> Option<Result<Vec<u8>, Error>> {
+    fn poll_rpc(&self, tag: u16, interrupted: bool) -> Option<Result<Vec<u8>, Error>> {
         let mut mux = self.state.mux.lock();
         if interrupted {
             mux.interrupt(tag);
         }
-        mux.poll(tcp, self.msize);
+        self.poll_mux(&mut mux);
         mux.take(tag)
     }
 }
@@ -460,11 +542,11 @@ impl Drop for Fid {
         if !self.valid.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(tcp) = self.session.tcp {
+        if self.session.uses_mux() {
             let queued = {
                 let mut mux = self.session.state.mux.lock();
                 let queued = mux.submit_background(TCLUNK, &self.number.to_le_bytes(), self.session.msize);
-                mux.poll(tcp, self.session.msize);
+                self.session.poll_mux(&mut mux);
                 queued && mux.has_background()
             };
             if queued {
@@ -537,6 +619,10 @@ fn fid(chan: &Chan) -> Result<&Fid, Error> {
     chan.aux.as_deref().and_then(|aux| aux.downcast_ref::<Fid>()).ok_or(Error::Ebadfd)
 }
 
+pub(crate) fn iounit(chan: &Chan) -> u32 {
+    fid(chan).map_or(0, |fid| fid.iounit)
+}
+
 fn read_payload(reply: &[u8], requested: usize) -> Result<&[u8], Error> {
     let mut reply = Decoder::new(reply);
     let count = reply.u32()? as usize;
@@ -557,7 +643,11 @@ fn write_count(reply: &[u8], requested: usize) -> Result<usize, Error> {
 }
 
 pub(crate) enum PendingIo {
+    Connect(Box<PendingConnect>),
+    #[cfg(plan9_aout)]
+    Version(Box<PendingVersion>),
     Data(PendingData),
+    Exec(Box<crate::syscall::PendingExec>),
     Metadata(PendingMetadata),
     Close(PendingClose),
     Path(Box<crate::vfs::PendingPath>),
@@ -565,51 +655,73 @@ pub(crate) enum PendingIo {
 }
 
 impl PendingIo {
-    pub(crate) fn start(channel: Box<Transport>, address: u64, size: usize, write: bool) -> core::result::Result<Self, Box<Transport>> {
+    pub(crate) fn start(channel: Box<Transport>, address: u64, size: usize, write: bool, position: Option<u64>) -> core::result::Result<Self, Box<Transport>> {
         if !write {
-            if let Some(pending) = channel.pending_union_read(address, size) {
+            if let Some(pending) = channel.pending_union_read(address, size, position) {
                 return Ok(Self::Union(Box::new(pending)));
             }
         }
-        PendingData::start(channel, address, size, write).map(Self::Data)
+        PendingData::start(channel, address, size, write, position).map(Self::Data)
     }
 
     pub(crate) fn list(chan: &Chan, address: u64, size: usize) -> Option<Self> {
-        let (fid, tcp) = tcp_fid(chan)?;
+        let fid = mux_fid(chan)?;
         let channel = Box::new(crate::vfs::DevChanAdapter::new(chan.clone()));
         Some(Self::Data(PendingData {
-            channel, fid, rpc: PendingRpc::new(tcp), address, size, offset: None, done: 0,
+            channel, fid, rpc: PendingRpc::default(), address, size, position: None, offset: None, done: 0,
             write: false, directory: Some(chan.dev), names: true, count: 0,
         }))
     }
 
-    pub(crate) fn stat(chan: &Chan, address: u64, size: usize, use_path_name: bool) -> Option<Self> {
-        let (fid, tcp) = tcp_fid(chan)?;
+    pub(crate) fn stat(chan: &Chan, output: crate::syscall::StatOutput, use_path_name: bool) -> Option<Self> {
+        let fid = mux_fid(chan)?;
         let name = if use_path_name {
             chan.namespace_path.as_deref().and_then(crate::vfs::file_name).map(<[u8]>::to_vec)
         } else {
             None
         };
         Some(Self::Metadata(PendingMetadata {
-            fid, rpc: PendingRpc::new(tcp), request: Some(Vec::new()),
-            operation: Metadata::Stat { device: chan.dev, address, size, name },
+            fid, rpc: PendingRpc::default(), request: Some(Vec::new()),
+            operation: Metadata::Stat { device: chan.dev, output, name },
+        }))
+    }
+
+    pub(crate) fn seek_end(channel: &Transport, offset: i64, result_address: Option<u64>) -> Option<Self> {
+        let chan = channel.io_device_chan()?;
+        if chan.qid.type_ & qidtype::DIR != 0 {
+            return None;
+        }
+        Some(Self::Metadata(PendingMetadata {
+            fid: mux_fid(&chan)?, rpc: PendingRpc::default(), request: Some(Vec::new()),
+            operation: Metadata::SeekEnd { channel: channel.dup(), offset, result_address },
         }))
     }
 
     pub(crate) fn wstat(chan: &Chan, stat: &[u8]) -> Result<Option<Self>, Error> {
-        let Some((fid, tcp)) = tcp_fid(chan) else { return Ok(None) };
+        let Some(fid) = mux_fid(chan) else { return Ok(None) };
         decode_wstat(stat, chan.dev)?;
         let mut args = Vec::new();
         counted_bytes(&mut args, stat)?;
         Ok(Some(Self::Metadata(PendingMetadata {
-            fid, rpc: PendingRpc::new(tcp), request: Some(args),
+            fid, rpc: PendingRpc::default(), request: Some(args),
             operation: Metadata::Wstat { size: stat.len() },
         })))
     }
 
+    pub(crate) fn permissions(chan: &Chan, change: crate::vfs::PermissionChange) -> Option<Self> {
+        Some(Self::Metadata(PendingMetadata {
+            fid: mux_fid(chan)?, rpc: PendingRpc::default(), request: Some(Vec::new()),
+            operation: Metadata::PermissionStat { device: chan.dev, change },
+        }))
+    }
+
     pub(crate) fn poll(&mut self, proc: &mut crate::proc::Proc) -> Option<crate::syscall::Result<usize>> {
         match self {
+            Self::Connect(pending) => pending.progress(proc).transpose(),
+            #[cfg(plan9_aout)]
+            Self::Version(pending) => pending.progress(proc).transpose(),
             Self::Data(pending) => pending.poll(proc),
+            Self::Exec(pending) => pending.poll(proc).transpose(),
             Self::Metadata(pending) => pending.progress(proc).transpose(),
             Self::Close(pending) => pending.poll(proc),
             Self::Path(pending) => pending.progress(proc).transpose(),
@@ -618,31 +730,26 @@ impl PendingIo {
     }
 }
 
-fn tcp_fid(chan: &Chan) -> Option<(Arc<Fid>, u32)> {
+fn mux_fid(chan: &Chan) -> Option<Arc<Fid>> {
     let fid = chan.aux.clone()?.downcast::<Fid>().ok()?;
-    let tcp = fid.session.tcp?;
-    Some((fid, tcp))
+    fid.session.uses_mux().then_some(fid)
 }
 
+#[derive(Default)]
 struct PendingRpc {
-    tcp: u32,
     tag: Option<u16>,
 }
 
 impl PendingRpc {
-    fn new(tcp: u32) -> Self {
-        Self { tcp, tag: None }
-    }
-
     fn submit(&mut self, session: &Session, kind: u8, body: &[u8]) -> Result<(), Error> {
         let mut mux = session.state.mux.lock();
         self.tag = Some(mux.submit(kind, body, session.msize)?);
-        mux.poll(self.tcp, session.msize);
+        session.poll_mux(&mut mux);
         Ok(())
     }
 
     fn poll(&mut self, session: &Session, interrupted: bool) -> Option<Result<Vec<u8>, Error>> {
-        let reply = session.poll_rpc(self.tcp, self.tag?, interrupted)?;
+        let reply = session.poll_rpc(self.tag?, interrupted)?;
         self.tag = None;
         Some(reply)
     }
@@ -651,12 +758,50 @@ impl PendingRpc {
         if let Some(tag) = self.tag.take() {
             let mut mux = session.state.mux.lock();
             mux.abandon(tag);
-            mux.poll(self.tcp, session.msize);
+            session.poll_mux(&mut mux);
             if mux.has_background() {
                 drop(mux);
                 session.schedule_background();
             }
         }
+    }
+}
+
+pub(crate) struct PendingKernelRead {
+    fid: Arc<Fid>,
+    rpc: PendingRpc,
+    count: usize,
+}
+
+impl PendingKernelRead {
+    pub(crate) fn new(chan: &Chan, count: usize) -> Option<Self> {
+        let fid = mux_fid(chan)?;
+        Some(Self { count: count.min(fid.max_io()), fid, rpc: PendingRpc::default() })
+    }
+
+    pub(crate) fn progress(&mut self, output: &mut Vec<u8>, interrupted: bool) -> crate::syscall::Result<Option<usize>> {
+        if self.rpc.tag.is_none() {
+            if interrupted {
+                return Err(Error::Eintr.into());
+            }
+            let mut body = [0; 16];
+            body[..4].copy_from_slice(&self.fid.number.to_le_bytes());
+            body[4..12].copy_from_slice(&(output.len() as u64).to_le_bytes());
+            body[12..].copy_from_slice(&(self.count as u32).to_le_bytes());
+            self.rpc.submit(&self.fid.session, TREAD, &body)?;
+        }
+        let Some(reply) = self.rpc.poll(&self.fid.session, interrupted) else { return Ok(None) };
+        let reply = reply?;
+        let bytes = read_payload(&reply, self.count)?;
+        output.try_reserve(bytes.len()).map_err(|_| crate::syscall::Error::Enomem)?;
+        output.extend_from_slice(bytes);
+        Ok(Some(bytes.len()))
+    }
+}
+
+impl Drop for PendingKernelRead {
+    fn drop(&mut self) {
+        self.rpc.abandon(&self.fid.session);
     }
 }
 
@@ -669,11 +814,10 @@ pub struct PendingClose {
 impl PendingClose {
     pub(crate) fn start(chan: &mut Chan) -> Option<Self> {
         let fid = unique_fid(chan)?;
-        let tcp = fid.session.tcp?;
-        if !*fid.valid.get_mut() {
+        if !fid.session.uses_mux() || !*fid.valid.get_mut() {
             return None;
         }
-        let mut rpc = PendingRpc::new(tcp);
+        let mut rpc = PendingRpc::default();
         rpc.submit(&fid.session, TCLUNK, &fid.number.to_le_bytes()).ok()?;
         *fid.valid.get_mut() = false;
         Some(Self { session: fid.session.clone(), rpc })
@@ -705,8 +849,8 @@ pub(crate) struct PendingWalk {
 
 impl PendingWalk {
     pub(crate) fn new(chan: &Chan) -> Option<Self> {
-        let (source, tcp) = tcp_fid(chan)?;
-        Some(Self { source, rpc: PendingRpc::new(tcp), number: None })
+        let source = mux_fid(chan)?;
+        Some(Self { source, rpc: PendingRpc::default(), number: None })
     }
 
     pub(crate) fn progress(&mut self, chan: &mut Chan, name: Option<&str>, interrupted: bool) -> Result<bool, Error> {
@@ -777,14 +921,14 @@ impl PendingOpen {
     }
 
     pub(crate) fn start_operation(mut chan: Chan, op: FidOperation) -> Result<Self, Chan> {
-        let (tcp, walk) = if let Some(fid) = unique_fid(&mut chan) {
-            let Some(tcp) = fid.session.tcp else { return Err(chan) };
-            (tcp, None)
+        let walk = if let Some(fid) = unique_fid(&mut chan) {
+            if !fid.session.uses_mux() { return Err(chan); }
+            None
         } else {
             let Some(walk) = PendingWalk::new(&chan) else { return Err(chan) };
-            (walk.rpc.tcp, Some(walk))
+            Some(walk)
         };
-        Ok(Self { chan: Some(chan), rpc: PendingRpc::new(tcp), walk, op })
+        Ok(Self { chan: Some(chan), rpc: PendingRpc::default(), walk, op })
     }
 
     pub(crate) fn open_channel(&mut self, interrupted: bool) -> Result<Option<Chan>, Error> {
@@ -863,7 +1007,9 @@ fn decode_open(reply: &[u8]) -> Result<(Qid, u32), Error> {
 }
 
 enum Metadata {
-    Stat { device: usize, address: u64, size: usize, name: Option<Vec<u8>> },
+    Stat { device: usize, output: crate::syscall::StatOutput, name: Option<Vec<u8>> },
+    SeekEnd { channel: Box<Transport>, offset: i64, result_address: Option<u64> },
+    PermissionStat { device: usize, change: crate::vfs::PermissionChange },
     Wstat { size: usize },
 }
 
@@ -877,31 +1023,52 @@ pub(crate) struct PendingMetadata {
 impl PendingMetadata {
     fn progress(&mut self, proc: &crate::proc::Proc) -> crate::syscall::Result<Option<usize>> {
         let interrupted = proc.has_pending_signals();
-        if let Some(args) = self.request.take() {
-            if interrupted {
-                return Err(crate::syscall::Error::Eintr);
+        loop {
+            if let Some(args) = self.request.take() {
+                if interrupted {
+                    return Err(crate::syscall::Error::Eintr);
+                }
+                if !self.fid.valid.load(Ordering::Acquire) {
+                    return Err(crate::syscall::Error::Ebadfd);
+                }
+                let kind = match self.operation {
+                    Metadata::Stat { .. } | Metadata::SeekEnd { .. } | Metadata::PermissionStat { .. } => TSTAT,
+                    Metadata::Wstat { .. } => TWSTAT,
+                };
+                let mut body = self.fid.number.to_le_bytes().to_vec();
+                body.extend_from_slice(&args);
+                self.rpc.submit(&self.fid.session, kind, &body)?;
             }
-            if !self.fid.valid.load(Ordering::Acquire) {
-                return Err(crate::syscall::Error::Ebadfd);
+            let Some(reply) = self.rpc.poll(&self.fid.session, interrupted) else { return Ok(None) };
+            let reply = reply?;
+            match &mut self.operation {
+                Metadata::Stat { device, output, name } => {
+                    let record = mount_stat_record(parse_remote_stat(&reply)?, *device)?;
+                    let record = rename_stat(record, name.as_deref())?;
+                    return output.write(proc, &record).map(Some);
+                }
+                Metadata::SeekEnd { channel, offset, result_address } => {
+                    let stat = decode_wstat(&parse_remote_stat(&reply)?, channel.dev())?;
+                    let position = stat.length.checked_add_signed(*offset)
+                        .and_then(|position| i64::try_from(position).ok())
+                        .ok_or(if proc.native_plan9 { crate::syscall::Error::Enegoff }
+                            else { crate::syscall::Error::Ebadfd })?;
+                    let result = crate::syscall::seek_result(proc, position, *result_address)?;
+                    channel.set_offset(position as u64);
+                    return Ok(Some(result));
+                }
+                Metadata::PermissionStat { device, change } => {
+                    let record = parse_remote_stat(&reply)?;
+                    let original = permission_stat(&record, *device)?;
+                    let entry = change.apply(proc, original.clone())?;
+                    let mut request = Vec::new();
+                    counted_bytes(&mut request, &stat_changes(&original, &entry)?)?;
+                    self.operation = Metadata::Wstat { size: 0 };
+                    self.request = Some(request);
+                }
+                Metadata::Wstat { size } if reply.is_empty() => return Ok(Some(*size)),
+                Metadata::Wstat { .. } => return Err(Error::Eio.into()),
             }
-            let kind = match self.operation {
-                Metadata::Stat { .. } => TSTAT,
-                Metadata::Wstat { .. } => TWSTAT,
-            };
-            let mut body = self.fid.number.to_le_bytes().to_vec();
-            body.extend_from_slice(&args);
-            self.rpc.submit(&self.fid.session, kind, &body)?;
-        }
-        let Some(reply) = self.rpc.poll(&self.fid.session, interrupted) else { return Ok(None) };
-        let reply = reply?;
-        match &self.operation {
-            Metadata::Stat { device, address, size, name } => {
-                let record = mount_stat_record(parse_remote_stat(&reply)?, *device)?;
-                let record = rename_stat(record, name.as_deref())?;
-                Ok(Some(crate::syscall::copy_stat_to_proc(proc, *address, *size, &record)?))
-            }
-            Metadata::Wstat { size } if reply.is_empty() => Ok(Some(*size)),
-            Metadata::Wstat { .. } => Err(Error::Eio.into()),
         }
     }
 }
@@ -918,6 +1085,7 @@ pub(crate) struct PendingData {
     rpc: PendingRpc,
     address: u64,
     size: usize,
+    position: Option<u64>,
     offset: Option<u64>,
     done: usize,
     write: bool,
@@ -927,17 +1095,16 @@ pub(crate) struct PendingData {
 }
 
 impl PendingData {
-    pub(crate) fn start(channel: Box<Transport>, address: u64, size: usize, write: bool) -> core::result::Result<Self, Box<Transport>> {
+    pub(crate) fn start(channel: Box<Transport>, address: u64, size: usize, write: bool, position: Option<u64>) -> core::result::Result<Self, Box<Transport>> {
         let prepared = channel.io_device_chan().and_then(|raw| {
             let directory = (raw.qid.type_ & qidtype::DIR != 0).then_some(raw.dev);
             if directory.is_some() && write {
                 return None;
             }
-            let (fid, tcp) = tcp_fid(&raw)?;
-            Some((fid, tcp, directory))
+            Some((mux_fid(&raw)?, directory))
         });
-        let Some((fid, tcp, directory)) = prepared else { return Err(channel) };
-        Ok(Self { channel, fid, rpc: PendingRpc::new(tcp), address, size, offset: None, done: 0, write,
+        let Some((fid, directory)) = prepared else { return Err(channel) };
+        Ok(Self { channel, fid, rpc: PendingRpc::default(), address, size, position, offset: None, done: 0, write,
             directory, names: false, count: 0 })
     }
 
@@ -968,8 +1135,10 @@ impl PendingData {
                 data.len()
             };
             self.done += transferred;
-            let offset = self.channel.offset().saturating_add(transferred as u64);
-            self.channel.set_offset(offset);
+            if self.position.is_none() {
+                let offset = self.channel.offset().saturating_add(transferred as u64);
+                self.channel.set_offset(offset);
+            }
             if transferred < count || self.done == self.size || interrupted {
                 return Ok(true);
             }
@@ -1038,7 +1207,7 @@ impl PendingData {
             return Err(crate::syscall::Error::Ebadfd);
         }
         if self.offset.is_none() && !self.fid.io_active.swap(true, Ordering::Acquire) {
-            self.offset = Some(self.channel.offset());
+            self.offset = Some(self.position.unwrap_or_else(|| self.channel.offset()));
         }
         Ok(self.offset)
     }
@@ -1080,6 +1249,32 @@ fn stat_fields(body: &[u8]) -> Result<[&[u8]; 4], Error> {
         return Err(Error::Eio);
     }
     Ok(strings)
+}
+
+#[cfg(plan9_aout)]
+pub(crate) const OLD_STAT_SIZE: usize = 116;
+
+#[cfg(plan9_aout)]
+pub(crate) fn pack_old_stat(record: &[u8]) -> Result<[u8; OLD_STAT_SIZE], Error> {
+    let body = record.get(2..).ok_or(Error::Eio)?;
+    let names = stat_fields(body)?;
+    let mut fields = Decoder::new(body);
+    let kind = fields.u16()?;
+    let dev = fields.u32()? as u16;
+    let qid = fields.qid()?;
+    let mut output = [0; OLD_STAT_SIZE];
+    for (field, name) in output[..84].chunks_exact_mut(28).zip(names) {
+        let count = field.len().min(name.len());
+        field[..count].copy_from_slice(&name[..count]);
+    }
+    let directory = u32::from(qid.type_ & qidtype::DIR != 0) << 31;
+    let path = (qid.path as u32 & 0x7fff_ffff) | directory;
+    output[84..88].copy_from_slice(&path.to_le_bytes());
+    output[88..92].copy_from_slice(&qid.vers.to_le_bytes());
+    output[92..112].copy_from_slice(fields.take(20)?);
+    output[112..114].copy_from_slice(&kind.to_le_bytes());
+    output[114..116].copy_from_slice(&dev.to_le_bytes());
+    Ok(output)
 }
 
 pub(crate) fn read_names(chan: &mut Chan, output: &mut [u8], offset: u64) -> Result<usize, Error> {
@@ -1161,8 +1356,56 @@ fn decode_wstat(stat: &[u8], device: usize) -> Result<DirEntry, Error> {
     decode_stat(&mut fields, device)
 }
 
+fn permission_stat(record: &[u8], device: usize) -> Result<DirEntry, Error> {
+    let mut entry = decode_wstat(record, device)?;
+    let [_, owner, group, _] = stat_fields(&record[2..])?;
+    if entry.uid == u32::MAX {
+        let owner = core::str::from_utf8(owner).map_err(|_| Error::Eio)?;
+        if let Some(user) = crate::upasswd::user_by_name(owner) {
+            entry.uid = user.uid;
+        }
+    }
+    if entry.gid == u32::MAX {
+        let group = core::str::from_utf8(group).map_err(|_| Error::Eio)?;
+        if let Some(group) = crate::upasswd::group_by_name(group) {
+            entry.gid = group.gid;
+        }
+    }
+    Ok(entry)
+}
+
+fn stat_changes(original: &DirEntry, entry: &DirEntry) -> Result<Vec<u8>, Error> {
+    let mut stat = vec![0xff; 41];
+    if entry.mode != original.mode {
+        stat[21..25].copy_from_slice(&entry.mode.to_le_bytes());
+    }
+    if entry.atime != original.atime {
+        stat[25..29].copy_from_slice(&entry.atime.to_le_bytes());
+    }
+    if entry.mtime != original.mtime {
+        stat[29..33].copy_from_slice(&entry.mtime.to_le_bytes());
+    }
+    if entry.length != original.length {
+        stat[33..41].copy_from_slice(&entry.length.to_le_bytes());
+    }
+    string(&mut stat, if entry.name == original.name { &[] } else { &entry.name })?;
+    let owner = if entry.uid == original.uid { None } else { crate::upasswd::user_by_uid(entry.uid) };
+    let group = if entry.gid == original.gid { None } else { crate::upasswd::group_by_gid(entry.gid) };
+    if (entry.uid != original.uid && owner.is_none()) || (entry.gid != original.gid && group.is_none()) {
+        return Err(Error::Einval);
+    }
+    string(&mut stat, owner.as_ref().map_or(&[], |user| user.name.as_bytes()))?;
+    string(&mut stat, group.as_ref().map_or(&[], |group| group.name.as_bytes()))?;
+    string(&mut stat, &[])?;
+    set_stat_size(&mut stat)?;
+    Ok(stat)
+}
+
 pub(crate) fn wstat(chan: &mut Chan, stat: &[u8]) -> Result<(), Error> {
     let changes = decode_wstat(stat, chan.dev)?;
+    if dev::devs().find_by_char('|') == Some(chan.dev) {
+        return dev::dev_wstat(chan, &changes);
+    }
     if chan.dev != dev::devs().find_by_char('M').ok_or(Error::Enoent)? {
         let mut entry = dev::dev_stat(chan)?;
         if changes.mode != u32::MAX { entry.mode = changes.mode; }
@@ -1196,16 +1439,87 @@ pub(crate) fn transport_id(chan: &Chan) -> Option<usize> {
     fid(chan).ok().map(|fid| fid.session.open_id)
 }
 
-fn session_for(mut file: Box<Transport>) -> Result<Arc<Session>, Error> {
+pub(crate) fn mux_stream(file: &Transport) -> Option<StreamType> {
+    if let Some(id) = file.dev_chan().as_ref().and_then(crate::netfs::tcp_data_channel) {
+        Some(StreamType::Tcp(id))
+    } else if file.io_device_chan().as_ref().is_some_and(crate::devpipe::is_open_end) {
+        Some(StreamType::Pipe)
+    } else {
+        None
+    }
+}
+
+fn connection_state(file: &Transport) -> Result<(usize, Arc<MountState>), Error> {
     let index = dev::devs().find_by_char('M').ok_or(Error::Enoent)?;
     if file.access_mode() != 2 || file.dev() == index {
         return Err(Error::Eperm);
     }
     let open_id = file.open_id().ok_or(Error::Ebadfd)?;
     let state = file.mount_state().ok_or(Error::Ebadfd)?;
-    let tcp = file.dev_chan().as_ref().and_then(crate::netfs::tcp_data_channel);
-    let msize = state.connection.lock().negotiate(file.as_mut())?;
-    Ok(Arc::new(Session { file: Spinlock::new(file), state, msize, open_id, tcp }))
+    Ok((open_id, state))
+}
+
+fn session_for(mut file: Box<Transport>) -> Result<Arc<Session>, Error> {
+    let (open_id, state) = connection_state(file.as_ref())?;
+    let msize = state.connection.lock().negotiate(file.as_mut(), VersionOffer::DEFAULT)?;
+    state.multiplexed.store(true, Ordering::Release);
+    Ok(Arc::new(Session { file: Spinlock::new(file), state, msize, open_id, stream: StreamType::Serial }))
+}
+
+#[cfg(plan9_aout)]
+pub(crate) struct PendingVersion {
+    file: Box<Transport>,
+    stream: StreamType,
+    state: Arc<MountState>,
+    msize: u32,
+    version: Vec<u8>,
+    address: u64,
+}
+
+#[cfg(plan9_aout)]
+impl PendingVersion {
+    pub(crate) fn start(file: Box<Transport>, msize: i32, mut version: Vec<u8>, address: u64, size: usize) -> crate::syscall::Result<PendingIo> {
+        if version.is_empty() {
+            version = VERSION9P.to_vec();
+        }
+        if !version.starts_with(VERSION9P) || msize < 0 {
+            return Err(Error::Einval.into());
+        }
+        if size != 0 && size < VERSION9P.len() {
+            return Err(crate::syscall::Error::Eshort);
+        }
+        let (_, state) = connection_state(file.as_ref())?;
+        let stream = mux_stream(file.as_ref()).unwrap_or(StreamType::Serial);
+        let msize = if msize == 0 { MSIZE } else { (msize as u32).min(MSIZE) };
+        Ok(PendingIo::Version(Box::new(Self { file, stream, state, msize, version, address })))
+    }
+
+    fn progress(&mut self, proc: &crate::proc::Proc) -> crate::syscall::Result<Option<usize>> {
+        if proc.has_pending_signals() {
+            return Err(crate::syscall::Error::Eintr);
+        }
+        let offer = VersionOffer { msize: self.msize, version: &self.version };
+        let stream = match self.stream {
+            StreamType::Tcp(id) => mux::Stream::Tcp(id),
+            StreamType::Pipe => mux::Stream::Pipe(self.file.as_mut()),
+            StreamType::Serial => {
+                self.state.connection.lock().negotiate(self.file.as_mut(), offer)?;
+                self.state.multiplexed.store(true, Ordering::Release);
+                return self.finish(proc);
+            }
+        };
+        if self.state.negotiate_mux(stream, offer)?.is_none() {
+            return Ok(None);
+        }
+        self.finish(proc)
+    }
+
+    fn finish(&self, proc: &crate::proc::Proc) -> crate::syscall::Result<Option<usize>> {
+        if self.address != 0 {
+            crate::syscall::put_user_bytes(proc, self.address, VERSION9P)?;
+        }
+        Ok(Some(VERSION9P.len()))
+    }
 }
 
 const QTAUTH: u8 = 0x08;
@@ -1213,51 +1527,148 @@ const QTAUTH: u8 = 0x08;
 pub(crate) fn auth_fd(file: Box<dyn crate::proc::Chan>, user: &[u8], aname: &[u8]) -> Result<Chan, Error> {
     let session = session_for(file)?;
     let number = session.fid()?;
+    let request = connect_request(number, None, user, aname)?;
+    let reply = session.call(TAUTH, &request)?;
+    connected_channel(session, number, TAUTH, &reply)
+}
+
+pub(crate) fn attach_fd(file: Box<dyn crate::proc::Chan>, auth: Option<&Chan>, user: &[u8], aname: &[u8]) -> Result<Chan, Error> {
+    let afid = attach_auth_number(file.as_ref(), auth)?;
+    let session = session_for(file)?;
+    let number = session.fid()?;
+    let request = connect_request(number, Some(afid), user, aname)?;
+    let reply = session.call(TATTACH, &request)?;
+    connected_channel(session, number, TATTACH, &reply)
+}
+
+fn attach_auth_number(file: &Transport, auth: Option<&Chan>) -> Result<u32, Error> {
+    let Some(chan) = auth else { return Ok(NOFID) };
+    let index = dev::devs().find_by_char('M').ok_or(Error::Enoent)?;
+    if chan.dev != index || chan.qid.type_ & QTAUTH == 0 {
+        return Err(Error::Ebadfd);
+    }
+    let auth = fid(chan)?;
+    if file.open_id() != Some(auth.session.open_id) || !auth.valid.load(Ordering::Acquire) {
+        return Err(Error::Ebadfd);
+    }
+    Ok(auth.number)
+}
+
+fn connect_request(number: u32, auth: Option<u32>, user: &[u8], aname: &[u8]) -> Result<Vec<u8>, Error> {
     let mut request = number.to_le_bytes().to_vec();
+    if let Some(afid) = auth {
+        request.extend_from_slice(&afid.to_le_bytes());
+    }
     string(&mut request, user)?;
     string(&mut request, aname)?;
-    let reply = session.call(TAUTH, &request)?;
+    Ok(request)
+}
+
+fn connected_channel(session: Arc<Session>, number: u32, kind: u8, reply: &[u8]) -> Result<Chan, Error> {
     let fid = Fid::new(session, number);
-    let mut reply = Decoder::new(&reply);
+    let mut reply = Decoder::new(reply);
     let mut qid = reply.qid()?;
-    if !reply.done() || (qid.type_ != QTAUTH && qid != Qid::empty()) {
+    if !reply.done() {
         return Err(Error::Eio);
     }
-    qid.type_ = QTAUTH;
+    let mode = if kind == TAUTH {
+        if qid.type_ != QTAUTH && qid != Qid::empty() {
+            return Err(Error::Eio);
+        }
+        qid.type_ = QTAUTH;
+        2
+    } else {
+        0
+    };
     let index = dev::devs().find_by_char('M').ok_or(Error::Enoent)?;
-    let mut chan = Chan::new(index, qid, 2);
+    let mut chan = Chan::new(index, qid, mode);
     chan.aux = Some(Arc::new(fid));
     Ok(chan)
 }
 
-pub(crate) fn attach_fd(file: Box<dyn crate::proc::Chan>, auth: Option<&Chan>, user: &[u8], aname: &[u8]) -> Result<Chan, Error> {
-    let index = dev::devs().find_by_char('M').ok_or(Error::Enoent)?;
-    let auth = auth.map(|chan| {
-        if chan.dev != index || chan.qid.type_ & QTAUTH == 0 {
-            return Err(Error::Ebadfd);
-        }
-        let auth = fid(chan)?;
-        if file.open_id() != Some(auth.session.open_id) || !auth.valid.load(Ordering::Acquire) {
-            return Err(Error::Ebadfd);
-        }
-        Ok(auth)
-    }).transpose()?;
-    let session = session_for(file)?;
-    let number = session.fid()?;
-    let mut request = number.to_le_bytes().to_vec();
-    request.extend_from_slice(&auth.map_or(NOFID, |fid| fid.number).to_le_bytes());
-    string(&mut request, user)?;
-    string(&mut request, aname)?;
-    let reply = session.call(TATTACH, &request)?;
-    let fid = Fid::new(session, number);
-    let mut reply = Decoder::new(&reply);
-    let qid = reply.qid()?;
-    if !reply.done() {
-        return Err(Error::Eio);
+pub(crate) enum ConnectOperation {
+    Auth,
+    Mount { target: Chan, flags: u32, auth: Option<Chan> },
+}
+
+pub(crate) struct PendingConnect {
+    file: Option<Box<Transport>>,
+    stream: StreamType,
+    state: Arc<MountState>,
+    open_id: usize,
+    session: Option<Arc<Session>>,
+    operation: Option<ConnectOperation>,
+    request: Vec<u8>,
+    kind: u8,
+    number: u32,
+    rpc: PendingRpc,
+}
+
+impl PendingConnect {
+    pub(crate) fn start(file: Box<Transport>, stream: StreamType, operation: ConnectOperation, user: &[u8], spec: &[u8]) -> Result<PendingIo, Error> {
+        let (open_id, state) = connection_state(file.as_ref())?;
+        let (kind, auth) = match &operation {
+            ConnectOperation::Auth => (TAUTH, None),
+            ConnectOperation::Mount { auth, .. } => (TATTACH, Some(attach_auth_number(file.as_ref(), auth.as_ref())?)),
+        };
+        let request = connect_request(0, auth, user, spec)?;
+        Ok(PendingIo::Connect(Box::new(Self {
+            file: Some(file), stream, state, open_id, session: None, operation: Some(operation),
+            request, kind, number: 0, rpc: PendingRpc::default(),
+        })))
     }
-    let mut chan = Chan::new(index, qid, 0);
-    chan.aux = Some(Arc::new(fid));
-    Ok(chan)
+
+    fn negotiate(&mut self) -> Result<Option<u32>, Error> {
+        let stream = match self.stream {
+            StreamType::Tcp(id) => mux::Stream::Tcp(id),
+            StreamType::Pipe => mux::Stream::Pipe(self.file.as_mut().ok_or(Error::Ebadfd)?.as_mut()),
+            StreamType::Serial => return Err(Error::Enotsup),
+        };
+        self.state.negotiate_mux(stream, VersionOffer::DEFAULT)
+    }
+
+    fn progress(&mut self, proc: &crate::proc::Proc) -> crate::syscall::Result<Option<usize>> {
+        let interrupted = proc.has_pending_signals();
+        if self.session.is_none() {
+            if interrupted {
+                return Err(crate::syscall::Error::Eintr);
+            }
+            let Some(msize) = self.negotiate()? else { return Ok(None) };
+            let session = Arc::new(Session {
+                file: Spinlock::new(self.file.take().ok_or(Error::Ebadfd)?), state: self.state.clone(),
+                msize, open_id: self.open_id, stream: self.stream,
+            });
+            self.number = session.fid()?;
+            self.request[..4].copy_from_slice(&self.number.to_le_bytes());
+            self.rpc.submit(&session, self.kind, &self.request)?;
+            self.session = Some(session);
+        }
+        let session = self.session.as_ref().ok_or(Error::Ebadfd)?;
+        let Some(reply) = self.rpc.poll(session, interrupted) else { return Ok(None) };
+        if matches!(reply, Err(Error::Eintr)) {
+            if session.state.mux.lock().submit_background(TCLUNK, &self.number.to_le_bytes(), session.msize) {
+                session.schedule_background();
+            }
+        }
+        let channel = connected_channel(session.clone(), self.number, self.kind, &reply?)?;
+        let value = match self.operation.take().ok_or(Error::Ebadfd)? {
+            ConnectOperation::Auth => crate::vfs::alloc_fd(channel)? as usize,
+            ConnectOperation::Mount { target, flags, auth: _auth } => {
+                crate::vfs::replace_mount(channel, target, flags)?;
+                0
+            }
+        };
+        Ok(Some(value))
+    }
+}
+
+impl Drop for PendingConnect {
+    fn drop(&mut self) {
+        if let Some((tag, session)) = self.rpc.tag.take().zip(self.session.as_ref()) {
+            session.state.mux.lock().abandon_and_clunk(tag, self.number, session.msize);
+            session.schedule_background();
+        }
+    }
 }
 
 pub struct MntDev;
@@ -1326,31 +1737,7 @@ impl Dev for MntDev {
 
     fn wstat(&mut self, chan: &mut Chan, entry: &DirEntry) -> Result<(), Error> {
         let original = self.stat(chan)?;
-        let mut stat = vec![0xff; 41];
-        if entry.mode != original.mode {
-            stat[21..25].copy_from_slice(&entry.mode.to_le_bytes());
-        }
-        if entry.atime != original.atime {
-            stat[25..29].copy_from_slice(&entry.atime.to_le_bytes());
-        }
-        if entry.mtime != original.mtime {
-            stat[29..33].copy_from_slice(&entry.mtime.to_le_bytes());
-        }
-        if entry.length != original.length {
-            stat[33..41].copy_from_slice(&entry.length.to_le_bytes());
-        }
-        string(&mut stat, if entry.name == original.name { &[] } else { &entry.name })?;
-        let owner = if entry.uid == original.uid { None } else { crate::upasswd::user_by_uid(entry.uid) };
-        let group = if entry.gid == original.gid { None } else { crate::upasswd::group_by_gid(entry.gid) };
-        if (entry.uid != original.uid && owner.is_none()) || (entry.gid != original.gid && group.is_none()) {
-            return Err(Error::Einval);
-        }
-        string(&mut stat, owner.as_ref().map_or(&[], |user| user.name.as_bytes()))?;
-        string(&mut stat, group.as_ref().map_or(&[], |group| group.name.as_bytes()))?;
-        string(&mut stat, &[])?;
-        let length = u16::try_from(stat.len() - 2).map_err(|_| Error::Einval)?;
-        stat[..2].copy_from_slice(&length.to_le_bytes());
-        wstat(chan, &stat)
+        wstat(chan, &stat_changes(&original, entry)?)
     }
 
     fn truncate(&mut self, chan: &mut Chan) -> Result<(), Error> {

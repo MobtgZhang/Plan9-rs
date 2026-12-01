@@ -166,7 +166,9 @@ pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
     target_arch = "aarch64",
     target_arch = "riscv64",
     target_arch = "loongarch64",
-    target_arch = "mips64"
+    target_arch = "mips64",
+    target_arch = "powerpc64",
+    target_arch = "sparc64"
 )))]
 pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
     // Write address to config address port
@@ -206,12 +208,23 @@ pub fn pci_config_write(addr: PciConfigAddr, val: u32) {
     target_arch = "aarch64",
     target_arch = "riscv64",
     target_arch = "loongarch64",
-    target_arch = "mips64"
+    target_arch = "mips64",
+    target_arch = "powerpc64",
+    target_arch = "sparc64"
 )))]
 pub fn pci_config_write(addr: PciConfigAddr, val: u32) {
     crate::plan9_arch::hal::outl(PCI_CONFIG_ADDR, addr.0);
     crate::plan9_arch::hal::outl(PCI_CONFIG_DATA, val);
 }
+
+#[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
+    let _ = addr.0;
+    u32::MAX
+}
+
+#[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+pub fn pci_config_write(_addr: PciConfigAddr, _val: u32) {}
 
 /// Read PCI vendor/device ID
 pub fn pci_vendor_id(bus: u8, dev: u8, func: u8) -> u32 {

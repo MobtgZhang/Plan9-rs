@@ -60,6 +60,7 @@ pub enum ProcQid {
 const PROC_FILES: &[(&str, ProcQid, u32)] = &[
     ("args", ProcQid::Args, 0o444),
     ("ctl", ProcQid::Ctl, 0o200),
+    ("fd", ProcQid::Fd, 0o444),
     ("fpregs", ProcQid::Fpregs, 0o600),
     ("kregs", ProcQid::Kregs, 0o400),
     ("mem", ProcQid::Memory, 0o600),
@@ -88,6 +89,44 @@ pub(crate) fn wait_target(channel: &Chan) -> Option<crate::proc::Pid> {
     (crate::dev::devs().find_by_char('p') == Some(channel.dev)
         && ProcFsDev::get_ftype(channel) == ProcQid::Wait)
         .then_some((channel.qid.path >> 8) as crate::proc::Pid)
+}
+
+pub(crate) fn fd_target(channel: &Chan) -> Option<i32> {
+    if crate::dev::devs().find_by_char('p') == Some(channel.dev)
+        && ProcFsDev::get_ftype(channel) == ProcQid::Fd
+    {
+        ProcFsDev::get_pid(channel)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn read_descriptors(pid: i32, buf: &mut [u8], mut offset: u64) -> Result<usize, DevError> {
+    const RECORD_LIMIT: usize = 1023;
+    let target = ProcFsDev::real_proc(pid).ok_or(DevError::Enoent)?;
+    let Some(group) = target.fgrp.as_deref() else { return Ok(0) };
+    let mut cwd = if target.cwd_path.is_empty() {
+        b"/".to_vec()
+    } else {
+        target.cwd_path[..target.cwd_path.len().min(RECORD_LIMIT)].to_vec()
+    };
+    if cwd.len() < RECORD_LIMIT {
+        cwd.push(b'\n');
+    }
+    if offset < cwd.len() as u64 {
+        return Ok(crate::dev::read_bytes(&cwd, buf, offset));
+    }
+    offset -= cwd.len() as u64;
+    for fd in 0..crate::proc::NFD as i32 {
+        if let Some(file) = group.get_channel(fd) {
+            let line = crate::devfd::describe(fd, file.as_ref(), RECORD_LIMIT);
+            if offset < line.len() as u64 {
+                return Ok(crate::dev::read_bytes(&line, buf, offset));
+            }
+            offset -= line.len() as u64;
+        }
+    }
+    Ok(0)
 }
 
 pub(crate) fn open_exec_image(channel: &Chan, mode: u32) -> Option<Result<Chan, DevError>> {
@@ -636,6 +675,12 @@ impl Dev for ProcFsDev {
         let pid = Self::get_pid(ch).ok_or(DevError::Enoent)?;
         let target = Self::real_proc(pid).ok_or(DevError::Enoent)?;
         let ftype = Self::get_ftype(ch);
+        if ftype == ProcQid::Fd {
+            let caller = crate::proc::curproc().ok_or(DevError::Eperm)?;
+            if caller.pid != target.pid && caller.uid != 0 && caller.uname.starts_with(b"none\0") {
+                return Err(DevError::Eperm);
+            }
+        }
         if matches!(ftype, ProcQid::Ctl | ProcQid::Note | ProcQid::Notepg | ProcQid::Noteid) {
             Self::check_owner(target)?;
         }
@@ -654,6 +699,7 @@ impl Dev for ProcFsDev {
                 Ok(())
             }
             (ProcQid::Ctl, 1) | (ProcQid::Note | ProcQid::Noteid | ProcQid::Memory | ProcQid::Regs | ProcQid::Fpregs, 0..=2) => Ok(()),
+            (ProcQid::Fd, 0 | 3) => Ok(()),
             (ProcQid::None | ProcQid::Status | ProcQid::Profile | ProcQid::Segment | ProcQid::Args | ProcQid::Wait | ProcQid::Kregs, 0) => Ok(()),
             _ => Err(DevError::Eperm),
         }
@@ -717,6 +763,7 @@ impl Dev for ProcFsDev {
                 Ok(count)
             }
             ProcQid::Memory => Self::read_memory(pid, buf, offset),
+            ProcQid::Fd => read_descriptors(pid, buf, offset),
             ProcQid::Segment => Self::read_segments(pid, buf, offset),
             ProcQid::Args => {
                 let proc = Self::real_proc(pid).ok_or(DevError::Enoent)?;

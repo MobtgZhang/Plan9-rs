@@ -166,12 +166,29 @@ __isr_stub_num_stubs:
  * ----------------------------------------------------------------------- */
     .section .text.syscall_stub, "ax", @progbits
     .code64
+    .global plan9_amd64_syscall_entry
+    .type   plan9_amd64_syscall_entry, @function
+plan9_amd64_syscall_entry:
+    movq    %rsp, .Luser_syscall_rsp(%rip)
+    movq    X86_TSS+4(%rip), %rsp
+    pushq   $0x2b
+    pushq   .Luser_syscall_rsp(%rip)
+    pushq   %r11
+    pushq   $0x23
+    pushq   %rcx
+    SAVE_USER_REGISTERS
+    movl    $1, %r9d
+    jmp     .Lsyscall_dispatch
+    .size   plan9_amd64_syscall_entry, . - plan9_amd64_syscall_entry
+
     .global syscall_stub_entry
     .type   syscall_stub_entry, @function
 
 syscall_stub_entry:
     SAVE_USER_REGISTERS
+    xorl    %r9d, %r9d
 
+.Lsyscall_dispatch:
     /* Load the handler's four arguments from the saved slots. */
     movq    112(%rsp), %rdi
     movq    72(%rsp), %rsi
@@ -210,3 +227,8 @@ syscall_stub_entry:
 
     iretq
     .size syscall_stub_entry, . - syscall_stub_entry
+
+    .section .bss, "aw", @nobits
+    .p2align 3
+.Luser_syscall_rsp:
+    .quad 0

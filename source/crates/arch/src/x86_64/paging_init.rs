@@ -1,7 +1,7 @@
 //! Early paging setup for x86_64.
 //!
 //! At boot GRUB leaves us with paging disabled. The kernel itself lives in
-//! low memory (linker base = 0x200000), so before enabling paging we build
+//! low memory (linker base = 0x04000000), so before enabling paging we build
 //! a minimal 4-level page table that:
 //!
 //!   1. Identity-maps the low 8 MiB so GRUB's loaded modules, the
@@ -35,7 +35,7 @@ pub const PTE_GLOBAL:     u64 = 1 << 8;
 pub const PTE_NX:         u64 = 1 << 63;
 
 /// Bottom-of-RAM kernel image start (from kernel-x86_64.ld).
-pub const KERNEL_PHYS_BASE: u64 = 0x200_000;
+pub const KERNEL_PHYS_BASE: u64 = 0x0400_0000;
 
 /// Total mapped region. The kernel BSS extends to roughly 0x480000, and we
 /// want our static page-table pool, the kernel stack, and any heap
@@ -177,7 +177,7 @@ pub unsafe fn early_paging_init() {
     asm!("mov dx, 0x3F8; mov al, '4'; out dx, al", options(nostack, preserves_flags));
     for i in 0..n_huge {
         pool.pd_low.0[i] = (i as u64) * 2u64 * 1024 * 1024
-            | PTE_PRESENT | PTE_WRITABLE | PTE_PS | PTE_GLOBAL;
+            | PTE_PRESENT | PTE_WRITABLE | PTE_PS;
     }
     asm!("mov dx, 0x3F8; mov al, 'F'; out dx, al", options(nostack, preserves_flags));
 

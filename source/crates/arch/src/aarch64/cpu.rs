@@ -85,6 +85,23 @@ pub fn dmb_sy() {
     unsafe { core::arch::asm!("dmb sy", options(nostack)) };
 }
 
+pub fn sync_text(address: u64, size: usize) {
+    if size == 0 {
+        return;
+    }
+    unsafe {
+        let ctr: u64;
+        core::arch::asm!("mrs {ctr}, ctr_el0", ctr = out(reg) ctr, options(nomem, nostack));
+        let line_size = 4 << ((ctr >> 16) & 15);
+        let mut line = address & !(line_size - 1);
+        while line < address + size as u64 {
+            core::arch::asm!("dc cvau, {line}", line = in(reg) line, options(nostack));
+            line += line_size;
+        }
+        core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack));
+    }
+}
+
 // ============================================================================
 // System register helpers (used by mmu.rs / timer.rs)
 // ============================================================================

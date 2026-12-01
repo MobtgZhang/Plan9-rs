@@ -462,7 +462,7 @@ impl dyn Dev {
 // ============================================================================
 
 /// Device error
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum Error {
     /// Operation succeeded
     Ok,
@@ -491,6 +491,7 @@ pub enum Error {
     /// I/O error
     Eio,
     Eintr,
+    Eagain,
     /// Invalid argument
     Einval,
     /// Operation not supported
@@ -521,6 +522,7 @@ impl Error {
             Error::Ebadfd => -4,
             Error::Eio => -3,
             Error::Eintr => -13,
+            Error::Eagain => -14,
             Error::Einval => -10,
             Error::Enotsup => -1,
             Error::Eclosed => -1,
@@ -631,6 +633,33 @@ impl Dev for ZeroDev {
 // Console Device
 // ============================================================================
 
+const CONS_ROOT: u64 = 0;
+const CONS_IO: u64 = 1;
+const CONS_TIME: u64 = 2;
+const CONS_BINTIME: u64 = 3;
+
+fn clock_adjustment(path: u64, data: &[u8]) -> Result<crate::rtc::Adjustment, Error> {
+    use crate::rtc::Adjustment;
+
+    if path == CONS_TIME {
+        let text = core::str::from_utf8(data).map_err(|_| Error::Einval)?;
+        let seconds = text.trim().parse::<i64>().map_err(|_| Error::Einval)?;
+        let unix_ns = seconds.checked_mul(1_000_000_000).filter(|&ns| ns > 0).ok_or(Error::Einval)?;
+        return Ok(Adjustment::Set(unix_ns));
+    }
+    let (&command, fields) = data.split_first().ok_or(Error::Einval)?;
+    let value = i64::from_be_bytes(*fields.first_chunk().ok_or(Error::Einval)?);
+    match command {
+        b'n' if value >= 0 => Ok(Adjustment::Set(value)),
+        b'd' => {
+            let period = i32::from_be_bytes(*fields[8..].first_chunk().ok_or(Error::Einval)?);
+            Ok(Adjustment::Trim { delta_ns: value, seconds: period.max(1) as u32 })
+        }
+        b'f' if value > 0 => Ok(Adjustment::Frequency(value as u64)),
+        _ => Err(Error::Einval),
+    }
+}
+
 /// Console device - handles keyboard input and screen output
 /// This is the #c device that provides the main terminal interface
 pub struct ConsDev {
@@ -647,6 +676,16 @@ pub struct ConsDev {
 }
 
 impl ConsDev {
+    fn qid(name: &str) -> Result<Qid, Error> {
+        Ok(match name {
+            "" | "." | ".." => Qid::new(CONS_ROOT, 0, qidtype::DIR),
+            "cons" => Qid::new(CONS_IO, 0, qidtype::FILE),
+            "time" => Qid::new(CONS_TIME, 0, qidtype::FILE),
+            "bintime" => Qid::new(CONS_BINTIME, 0, qidtype::FILE),
+            _ => return Err(Error::Enoent),
+        })
+    }
+
     /// Create new console device
     pub fn new() -> Self {
         Self {
@@ -822,30 +861,71 @@ impl ConsDev {
 }
 
 impl Dev for ConsDev {
-    fn attach(&mut self, _spec: Option<&str>) -> Result<Chan, Error> {
-        Ok(Chan::new(devtype::CONS, Qid::new(0, 0, qidtype::FILE), 0))
+    fn attach(&mut self, spec: Option<&str>) -> Result<Chan, Error> {
+        Ok(Chan::new(devtype::CONS, Self::qid(spec.unwrap_or_default())?, 0))
     }
 
     fn stat(&mut self, ch: &mut Chan) -> Result<DirEntry, Error> {
-        Ok(device_file_stat(ch, b"cons"))
+        let (name, mode, length): (&[u8], _, _) = match ch.qid.path {
+            CONS_ROOT => (b".", 0x8000_0000 | 0o555, 0),
+            CONS_IO => (b"cons", 0o666, 0),
+            CONS_TIME => (b"time", 0o664, 12 + 3 * 22),
+            CONS_BINTIME => (b"bintime", 0o664, 24),
+            _ => return Err(Error::Enoent),
+        };
+        Ok(DirEntry { mode, length, ..device_file_stat(ch, name) })
     }
 
     fn walk(&mut self, ch: &mut Chan, name: &str) -> Result<Option<Qid>, Error> {
-        // Console is a flat namespace - only allow empty name for root
-        if name.is_empty() {
-            return Ok(Some(ch.qid));
+        if !name.is_empty() {
+            if ch.qid.path != CONS_ROOT {
+                return Err(Error::Enotdir);
+            }
+            ch.qid = Self::qid(name)?;
         }
-        Err(Error::Enoent)
+        Ok(Some(ch.qid))
     }
 
     fn open(&mut self, ch: &mut Chan, mode: u8) -> Result<(), Error> {
-        // Store mode in channel
+        let access = mode & 3;
+        if ch.qid.path == CONS_ROOT && access != 0 {
+            return Err(Error::Eperm);
+        }
+        if matches!(ch.qid.path, CONS_TIME | CONS_BINTIME) && (access == 3
+            || (access != 0 && !crate::proc::curproc().is_some_and(|proc| proc.uid == 0)))
+        {
+            return Err(Error::Eperm);
+        }
         ch.mode = mode;
         Ok(())
     }
 
-    fn read(&mut self, _ch: &mut Chan, buf: &mut [u8], offset: u64) -> Result<usize, Error> {
-        let _ = offset; // Offset not used for console
+    fn read(&mut self, ch: &mut Chan, buf: &mut [u8], offset: u64) -> Result<usize, Error> {
+        if matches!(ch.qid.path, CONS_TIME | CONS_BINTIME) && ch.mode & 3 == 1 {
+            return Err(Error::Eperm);
+        }
+        match ch.qid.path {
+            CONS_ROOT => return Ok(read_bytes(b"cons\ntime\nbintime\n", buf, offset)),
+            CONS_TIME => {
+                let clock = crate::rtc::read_clock().ok_or(Error::Eio)?;
+                let text = alloc::format!("{:>11} {:>21} {:>21} {:>21} {:>21} ",
+                    clock.unix_ns / 1_000_000_000, clock.unix_ns, clock.tick,
+                    clock.frequency, clock.monotonic_ns);
+                return Ok(read_bytes(text.as_bytes(), buf, offset));
+            }
+            CONS_BINTIME => {
+                let clock = crate::rtc::read_clock().ok_or(Error::Eio)?;
+                let fields = [clock.unix_ns as u64, clock.tick, clock.frequency, clock.monotonic_ns];
+                let mut count = 0;
+                for (field, bytes) in fields.into_iter().zip(buf.chunks_exact_mut(8)) {
+                    bytes.copy_from_slice(&field.to_be_bytes());
+                    count += bytes.len();
+                }
+                return Ok(count);
+            }
+            CONS_IO => {}
+            _ => return Err(Error::Enoent),
+        }
         let mut count = 0;
 
         for byte in buf.iter_mut() {
@@ -870,8 +950,19 @@ impl Dev for ConsDev {
         }
     }
 
-    fn write(&mut self, _ch: &mut Chan, buf: &[u8], _offset: u64) -> Result<usize, Error> {
-        self.put_chars(buf);
+    fn write(&mut self, ch: &mut Chan, buf: &[u8], _offset: u64) -> Result<usize, Error> {
+        match ch.qid.path {
+            CONS_IO => self.put_chars(buf),
+            CONS_TIME | CONS_BINTIME => {
+                if ch.mode & 3 == 0 || !crate::proc::curproc().is_some_and(|proc| proc.uid == 0) {
+                    return Err(Error::Eperm);
+                }
+                let change = clock_adjustment(ch.qid.path, buf)?;
+                crate::rtc::adjust_clock(change).ok_or(Error::Eio)?;
+            }
+            CONS_ROOT => return Err(Error::Eisdir),
+            _ => return Err(Error::Enoent),
+        }
         Ok(buf.len())
     }
 

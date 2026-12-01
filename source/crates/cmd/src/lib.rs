@@ -12,7 +12,7 @@
 //! `plan9/sys/src/cmd/*` as closely as the kernel allows.
 
 #![no_std]
-#![cfg_attr(target_arch = "mips64", feature(asm_experimental_arch))]
+#![cfg_attr(any(target_arch = "mips64", target_arch = "sparc64"), feature(asm_experimental_arch))]
 use core::arch::global_asm;
 
 pub mod syscall;
@@ -112,6 +112,31 @@ _start:
 "#
 );
 
+#[cfg(target_arch = "x86")]
+global_asm!(
+    ".section .text.start,\"ax\",@progbits",
+    ".global _start",
+    ".type _start,@function",
+    "_start:",
+    "mov eax, [esp]",
+    "lea edx, [esp + 4]",
+    "and esp, -16",
+    "push 0",
+    "push edx",
+    "push 0",
+    "push eax",
+    "call cmd_main",
+    "cdq",
+    "sub esp, 48",
+    "mov [esp], eax",
+    "mov [esp + 4], edx",
+    "mov eax, 2",
+    "mov edx, esp",
+    "int 0x40",
+    "ud2",
+    ".size _start, . - _start",
+);
+
 #[cfg(target_arch = "aarch64")]
 global_asm!(
     r#"
@@ -196,6 +221,47 @@ _start:
     .size _start, . - _start
     .set pop
 "#
+);
+
+#[cfg(target_arch = "powerpc64")]
+global_asm!(
+    ".abiversion 2",
+    ".section .text.start,\"ax\",@progbits",
+    ".globl _start",
+    ".type _start,@function",
+    "_start:",
+    "lis 2,.TOC.@ha",
+    "addi 2,2,.TOC.@l",
+    "ld 3,0(1)",
+    "addi 4,1,8",
+    "li 0,0",
+    "stdu 0,-32(1)",
+    "bl cmd_main",
+    "nop",
+    "extsw 3,3",
+    "li 0,2",
+    "sc",
+    "1: b 1b",
+    ".size _start, .-_start",
+);
+
+#[cfg(target_arch = "sparc64")]
+global_asm!(
+    ".section .text.start,\"ax\",@progbits",
+    ".globl _start",
+    ".type _start,@function",
+    "_start:",
+    "ldx [%sp + 2047], %o0",
+    "add %sp, 2047 + 8, %o1",
+    "sub %sp, 176, %sp",
+    "call cmd_main",
+    " nop",
+    "sra %o0, 0, %o0",
+    "mov 2, %g1",
+    "ta 0x6d",
+    "1: ba 1b",
+    " nop",
+    ".size _start, .-_start",
 );
 
 #[panic_handler]

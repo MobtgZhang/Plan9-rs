@@ -623,10 +623,12 @@ impl DisplayHw for X86VgaHw {
 
 /// Base MMIO address for a generic ARM PL011 UART framebuffer.
 /// Adjust this for specific hardware (e.g. Raspberry Pi UART at 0x3F215040).
+#[cfg(target_arch = "aarch64")]
 const AARCH64_FRAMEBUFFER_BASE: usize = 0x1C1B0_0000;
 
 /// Base MMIO address for the ARM PrimeCell System PL111 or equivalent
 /// VGA-compatible framebuffer.
+#[cfg(target_arch = "aarch64")]
 const AARCH64_VGA_FRAMEBUFFER: usize = 0x1C1B0_0000;
 
 /// Base address for an ARM PrimeCell PL011 UART (used as a text console).
@@ -897,22 +899,8 @@ pub fn vga_set_text_mode(_mode: VgaTextMode) {
     }
 }
 
-#[cfg(target_arch = "x86")]
-pub fn vga_set_text_mode(mode: VgaTextMode) {
-    unsafe {
-        let ax = 0x0003u16;
-        core::arch::asm!(
-            "int 0x10",
-            in("ax") ax,
-            options(nostack)
-        );
-    }
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-pub fn vga_set_text_mode(_mode: VgaTextMode) {
-    // Not supported on non-x86 architectures
-}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn vga_set_text_mode(_mode: VgaTextMode) {}
 
 /// Set the VGA cursor shape and visibility
 ///
@@ -1159,41 +1147,8 @@ pub fn vga_scroll(lines: i8) {
     }
 }
 
-#[cfg(target_arch = "x86")]
-pub fn vga_scroll(lines: i8) {
-    if lines == 0 {
-        return;
-    }
-
-    let ah: u8;
-    let al: u8;
-
-    if lines > 0 {
-        ah = 0x06;
-        al = lines as u8;
-    } else {
-        ah = 0x07;
-        al = (-lines) as u8;
-    }
-
-    unsafe {
-        core::arch::asm!(
-            "mov ah, {ah}",
-            "mov al, {al}",
-            "mov bh, 0x07",
-            "mov cx, 0x0000",
-            "mov dx, 0x184F",
-            "int 0x10",
-            ah = in(reg) ah,
-            al = in(reg) al,
-            options(nostack)
-        );
-    }
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+#[cfg(not(target_arch = "x86_64"))]
 pub fn vga_scroll(_lines: i8) {
-    // Not supported on non-x86 architectures
 }
 
 // ============================================================================

@@ -10,7 +10,7 @@
  * is enabled by the paging module):
  *
  *   0x0010_0000 (1 MB)    — GRUB typically starts loading here, leave room.
- *   0x0020_0000 (2 MB)    — KERNEL_PHYS_BASE — kernel image begins.
+ *   0x0400_0000 (64 MiB)  — KERNEL_PHYS_BASE — kernel image begins.
  *   ...                   — .multiboot2, .text, .rodata, .data, .bss
  *   _kernel_end           — end of image; kernel heap / page-table storage
  *                           is allocated by FrameAllocator starting just
@@ -24,10 +24,7 @@ OUTPUT_FORMAT("elf64-x86-64")
 OUTPUT_ARCH(i386:x86-64)
 ENTRY(_start)
 
-/* Physical load address. The kernel has historically been linked at
- * 2 MiB; we keep that to preserve compatibility with the well-tested
- * boot path used by GRUB and the existing multiboot2 stack. */
-PROVIDE(KERNEL_PHYS_BASE = 0x200000);
+PROVIDE(KERNEL_PHYS_BASE = 0x4000000);
 
 /* Stack size — 64 KiB is plenty for early boot before per-process stacks
  * are set up. */

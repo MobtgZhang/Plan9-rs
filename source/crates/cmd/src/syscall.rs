@@ -9,8 +9,12 @@
 //! Prototype extensions (LIST/PUTS/GETPID/WAIT/TIME/GETCWD) occupy
 //! numbers 48-53.
 
-#[cfg(not(target_arch = "mips64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
 use core::arch::asm;
+#[cfg(target_arch = "x86")]
+include!("../../i386-syscall.rs");
+#[cfg(any(target_arch = "sparc64", target_arch = "powerpc64"))]
+include!("../../of-syscall.rs");
 
 pub const SYS_RFORK: usize = 0;
 pub const SYS_EXITS: usize = 2;
@@ -36,12 +40,17 @@ pub const SYS_UNMOUNT: usize = 23;
 pub const SYS_BIND: usize = 36;
 pub const SYS_CHDIR: usize = 37;
 pub const SYS_BRK: usize = 38;
+pub const SYS_ERRSTR: usize = 39;
 pub const SYS_FORK: usize = 40;
+pub const SYS_SEMACQUIRE: usize = 41;
+pub const SYS_SEMRELEASE: usize = 42;
+pub const SYS_TSEMACQUIRE: usize = 43;
 pub const SYS_EXEC: usize = 1;
 pub const SYS_YIELD: usize = 33;
 pub const SYS_ALARM: usize = 34;
 pub const SYS_AWAIT: usize = 35;
 pub const SYS_SLEEP: usize = 29;
+pub const SYS_RENDEZVOUS: usize = 28;
 
 pub const SYS_LIST: usize = 48;
 pub const SYS_PUTS: usize = 49;
@@ -80,6 +89,10 @@ pub const NO_CHANGE: u32 = u32::MAX;
 
 #[inline(always)]
 pub unsafe fn syscall0(n: usize) -> i64 {
+    #[cfg(any(target_arch = "sparc64", target_arch = "powerpc64"))]
+    return __plan9_of_syscall(n, 0, 0, 0, 0, 0);
+    #[cfg(target_arch = "x86")]
+    return i386_syscall(n, [0; 6]);
     #[cfg(target_arch = "mips64")]
     return mips_syscall(n, [0; 5]);
     #[cfg(target_arch = "x86_64")]
@@ -135,6 +148,10 @@ pub unsafe fn syscall0(n: usize) -> i64 {
 
 #[inline(always)]
 pub unsafe fn syscall1(n: usize, a0: u64) -> i64 {
+    #[cfg(any(target_arch = "sparc64", target_arch = "powerpc64"))]
+    return __plan9_of_syscall(n, a0, 0, 0, 0, 0);
+    #[cfg(target_arch = "x86")]
+    return i386_syscall(n, [a0, 0, 0, 0, 0, 0]);
     #[cfg(target_arch = "mips64")]
     return mips_syscall(n, [a0, 0, 0, 0, 0]);
     #[cfg(target_arch = "x86_64")]
@@ -191,6 +208,10 @@ pub unsafe fn syscall1(n: usize, a0: u64) -> i64 {
 
 #[inline(always)]
 pub unsafe fn syscall2(n: usize, a0: u64, a1: u64) -> i64 {
+    #[cfg(any(target_arch = "sparc64", target_arch = "powerpc64"))]
+    return __plan9_of_syscall(n, a0, a1, 0, 0, 0);
+    #[cfg(target_arch = "x86")]
+    return i386_syscall(n, [a0, a1, 0, 0, 0, 0]);
     #[cfg(target_arch = "mips64")]
     return mips_syscall(n, [a0, a1, 0, 0, 0]);
     #[cfg(target_arch = "x86_64")]
@@ -251,6 +272,10 @@ pub unsafe fn syscall2(n: usize, a0: u64, a1: u64) -> i64 {
 
 #[inline(always)]
 pub unsafe fn syscall3(n: usize, a0: u64, a1: u64, a2: u64) -> i64 {
+    #[cfg(any(target_arch = "sparc64", target_arch = "powerpc64"))]
+    return __plan9_of_syscall(n, a0, a1, a2, 0, 0);
+    #[cfg(target_arch = "x86")]
+    return i386_syscall(n, [a0, a1, a2, 0, 0, 0]);
     #[cfg(target_arch = "mips64")]
     return mips_syscall(n, [a0, a1, a2, 0, 0]);
     #[cfg(target_arch = "x86_64")]
@@ -320,6 +345,10 @@ pub unsafe fn syscall4(n: usize, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
 
 #[inline(always)]
 unsafe fn syscall5(n: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
+    #[cfg(any(target_arch = "sparc64", target_arch = "powerpc64"))]
+    return __plan9_of_syscall(n, a0, a1, a2, a3, a4);
+    #[cfg(target_arch = "x86")]
+    return i386_syscall(n, [a0, a1, a2, a3, a4, 0]);
     #[cfg(target_arch = "mips64")]
     return mips_syscall(n, [a0, a1, a2, a3, a4]);
     #[cfg(target_arch = "x86_64")]
@@ -452,7 +481,7 @@ pub fn remove(path: *const u8) -> i64 {
     unsafe { syscall1(SYS_REMOVE, path as u64) }
 }
 
-/// Create a pipe; `fds` receives [read_fd, write_fd].
+/// Create a pipe with two bidirectional endpoints.
 pub fn pipe(fds: &mut [i64; 2]) -> i64 {
     unsafe { syscall1(SYS_PIPE, fds.as_mut_ptr() as u64) }
 }
@@ -478,10 +507,27 @@ pub const RFNOWAIT: u32 = 1 << 6;
 pub const RFCNAMEG: u32 = 1 << 10;
 pub const RFCENVG: u32 = 1 << 11;
 pub const RFCFDG: u32 = 1 << 12;
+pub const RFREND: u32 = 1 << 13;
 pub const RFNOMNT: u32 = 1 << 14;
 
 pub fn rfork(flags: u32) -> i64 {
     unsafe { syscall1(SYS_RFORK, u64::from(flags)) }
+}
+
+pub fn rendezvous(tag: usize, value: usize) -> usize {
+    unsafe { syscall2(SYS_RENDEZVOUS, tag as u64, value as u64) as usize }
+}
+
+pub fn semacquire(count: &core::sync::atomic::AtomicI32, block: bool) -> i64 {
+    unsafe { syscall2(SYS_SEMACQUIRE, count.as_ptr() as u64, u64::from(block)) }
+}
+
+pub fn semrelease(count: &core::sync::atomic::AtomicI32, delta: i32) -> i64 {
+    unsafe { syscall2(SYS_SEMRELEASE, count.as_ptr() as u64, delta as u64) }
+}
+
+pub fn tsemacquire(count: &core::sync::atomic::AtomicI32, timeout_ms: u32) -> i64 {
+    unsafe { syscall2(SYS_TSEMACQUIRE, count.as_ptr() as u64, u64::from(timeout_ms)) }
 }
 
 pub fn wait(pid: i32) -> i64 {
@@ -494,6 +540,10 @@ pub fn wait_status(pid: i32, output: &mut [u8]) -> i64 {
 
 pub fn await_child(output: &mut [u8]) -> i64 {
     unsafe { syscall2(SYS_AWAIT, output.as_mut_ptr() as u64, output.len() as u64) }
+}
+
+pub fn errstr(buffer: &mut [u8]) -> i64 {
+    unsafe { syscall2(SYS_ERRSTR, buffer.as_mut_ptr() as u64, buffer.len() as u64) }
 }
 
 pub fn alarm(ms: u64) -> i64 {
@@ -615,7 +665,13 @@ pub fn getuser(buf: &mut [u8]) -> i64 {
 
 /// Supplementary group ids copied into `buf`; returns the group count.
 pub fn getgroups(buf: &mut [u32]) -> i64 {
-    unsafe { syscall2(SYS_GETGROUPS, buf.as_mut_ptr() as u64, buf.len() as u64) }
+    let count = unsafe { syscall2(SYS_GETGROUPS, buf.as_mut_ptr() as u64, core::mem::size_of_val(buf) as u64) };
+    if count > 0 {
+        for group in buf.iter_mut().take(count as usize) {
+            *group = u32::from_le(*group);
+        }
+    }
+    count
 }
 
 /// Change the caller's uid/gid. Root only, except for a no-op self-change.

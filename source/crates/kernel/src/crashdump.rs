@@ -9,7 +9,19 @@ const NOTE_OFFSET: usize = 3072;
 const NOTE_NAME: &[u8; 8] = b"Plan9rs\0";
 const NOTE_HEADER: usize = 12 + NOTE_NAME.len();
 pub(crate) const DIAGNOSTIC_LIMIT: usize = PAGE - NOTE_OFFSET - NOTE_HEADER;
-const MAX_RANGES: usize = (NOTE_OFFSET - 64) / 56 - 1;
+const ELF32: bool = cfg!(target_arch = "x86");
+const HEADER_SIZE: usize = if ELF32 { 52 } else { 64 };
+const PROGRAM_SIZE: usize = if ELF32 { 32 } else { 56 };
+const WORD_SIZE: usize = if ELF32 { 4 } else { 8 };
+const FLAGS: usize = if ELF32 { 24 } else { 4 };
+const OFFSET: usize = if ELF32 { 4 } else { 8 };
+const ADDRESS: usize = OFFSET + WORD_SIZE;
+const PHYSICAL: usize = ADDRESS + WORD_SIZE;
+const FILE_SIZE: usize = PHYSICAL + WORD_SIZE;
+const MEMORY_SIZE: usize = FILE_SIZE + WORD_SIZE;
+const ALIGNMENT: usize = PROGRAM_SIZE - WORD_SIZE;
+const PROGRAM_COUNT: usize = HEADER_SIZE - 8;
+const MAX_RANGES: usize = (NOTE_OFFSET - HEADER_SIZE) / PROGRAM_SIZE - 1;
 const MARKER: &[u8; 8] = b"P9DUMP1\0";
 
 struct Capture {
@@ -89,37 +101,54 @@ fn elf_header(boot: &BootInfo) -> Option<([u8; PAGE], u64)> {
 
     let mut elf = [0u8; PAGE];
     elf[..8].copy_from_slice(b"\x7fELF\x02\x01\x01\x00");
+    if ELF32 {
+        elf[4] = 1;
+    }
     elf[16..18].copy_from_slice(&4u16.to_le_bytes());
     elf[18..20].copy_from_slice(&crate::rootdisk::MACHINE.to_le_bytes());
     elf[20..24].copy_from_slice(&1u32.to_le_bytes());
-    elf[32..40].copy_from_slice(&64u64.to_le_bytes());
-    elf[52..54].copy_from_slice(&64u16.to_le_bytes());
-    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
-    elf[56..58].copy_from_slice(&(count as u16).to_le_bytes());
+    put_word(&mut elf, 24 + WORD_SIZE, HEADER_SIZE as u64);
+    elf[PROGRAM_COUNT - 4..PROGRAM_COUNT - 2].copy_from_slice(&(HEADER_SIZE as u16).to_le_bytes());
+    elf[PROGRAM_COUNT - 2..PROGRAM_COUNT].copy_from_slice(&(PROGRAM_SIZE as u16).to_le_bytes());
+    elf[PROGRAM_COUNT..PROGRAM_COUNT + 2].copy_from_slice(&(count as u16).to_le_bytes());
     let mut offset = PAGE as u64;
-    for (program, &(base, end)) in elf[64..].chunks_exact_mut(56).zip(&ranges[..count]) {
+    for (program, &(base, end)) in elf[HEADER_SIZE..].chunks_exact_mut(PROGRAM_SIZE).zip(&ranges[..count]) {
         let length = end - base;
+        let next = offset.checked_add(length)?;
+        if ELF32 && (end > 1 << 32 || next > 1 << 32) {
+            return None;
+        }
         program[..4].copy_from_slice(&1u32.to_le_bytes());
-        program[4..8].copy_from_slice(&7u32.to_le_bytes());
-        program[8..16].copy_from_slice(&offset.to_le_bytes());
-        program[16..24].copy_from_slice(&base.to_le_bytes());
-        program[24..32].copy_from_slice(&base.to_le_bytes());
-        program[32..40].copy_from_slice(&length.to_le_bytes());
-        program[40..48].copy_from_slice(&length.to_le_bytes());
-        program[48..56].copy_from_slice(&(PAGE as u64).to_le_bytes());
-        offset = offset.checked_add(length)?;
+        program[FLAGS..FLAGS + 4].copy_from_slice(&7u32.to_le_bytes());
+        put_word(program, OFFSET, offset);
+        put_word(program, ADDRESS, base);
+        put_word(program, PHYSICAL, base);
+        put_word(program, FILE_SIZE, length);
+        put_word(program, MEMORY_SIZE, length);
+        put_word(program, ALIGNMENT, PAGE as u64);
+        offset = next;
     }
     Some((elf, offset))
+}
+
+fn put_word(bytes: &mut [u8], offset: usize, value: u64) {
+    bytes[offset..offset + WORD_SIZE].copy_from_slice(&value.to_le_bytes()[..WORD_SIZE]);
+}
+
+fn word(bytes: &[u8], offset: usize) -> u64 {
+    let mut value = [0; 8];
+    value[..WORD_SIZE].copy_from_slice(&bytes[offset..offset + WORD_SIZE]);
+    u64::from_le_bytes(value)
 }
 
 pub(crate) fn capture(diagnostic: &[u8]) -> SdResult<bool> {
     let mut config = CAPTURE.try_lock().ok_or(SdError::NotOnline)?;
     let Some(config) = config.as_mut() else { return Ok(false) };
-    let count = u16::from_le_bytes(config.elf[56..58].try_into().unwrap()) as usize;
-    for program in config.elf[64..].chunks_exact(56).take(count) {
-        let offset = u64::from_le_bytes(program[8..16].try_into().unwrap());
-        let base = u64::from_le_bytes(program[24..32].try_into().unwrap());
-        let length = u64::from_le_bytes(program[32..40].try_into().unwrap());
+    let count = u16::from_le_bytes(config.elf[PROGRAM_COUNT..PROGRAM_COUNT + 2].try_into().unwrap()) as usize;
+    for program in config.elf[HEADER_SIZE..].chunks_exact(PROGRAM_SIZE).take(count) {
+        let offset = word(program, OFFSET);
+        let base = word(program, PHYSICAL);
+        let length = word(program, FILE_SIZE);
         for page in (0..length).step_by(PAGE) {
             let lba = (1 + (offset + page) / PAGE as u64) * config.sectors_per_page;
             unsafe { config.storage.panic_write_page(lba, base + page)? };
@@ -134,12 +163,12 @@ pub(crate) fn capture(diagnostic: &[u8]) -> SdResult<bool> {
     note[8..12].copy_from_slice(&1u32.to_le_bytes());
     note[12..NOTE_HEADER].copy_from_slice(NOTE_NAME);
     note[NOTE_HEADER..NOTE_HEADER + diagnostic.len()].copy_from_slice(diagnostic);
-    let program = &mut config.elf[64 + count * 56..][..56];
+    let program = &mut config.elf[HEADER_SIZE + count * PROGRAM_SIZE..][..PROGRAM_SIZE];
     program[..4].copy_from_slice(&4u32.to_le_bytes());
-    program[8..16].copy_from_slice(&(NOTE_OFFSET as u64).to_le_bytes());
-    program[32..40].copy_from_slice(&(note_size as u64).to_le_bytes());
-    program[48..56].copy_from_slice(&4u64.to_le_bytes());
-    config.elf[56..58].copy_from_slice(&((count + 1) as u16).to_le_bytes());
+    put_word(program, OFFSET, NOTE_OFFSET as u64);
+    put_word(program, FILE_SIZE, note_size as u64);
+    put_word(program, ALIGNMENT, 4);
+    config.elf[PROGRAM_COUNT..PROGRAM_COUNT + 2].copy_from_slice(&((count + 1) as u16).to_le_bytes());
     config.storage.panic_write(config.sectors_per_page, &config.elf)?;
     config.storage.panic_flush()?;
     Ok(true)

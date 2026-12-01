@@ -11,6 +11,8 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::chan::chanflag::CRCLOSE;
+
 use crate::dev::{Chan, Dev, DirEntry, Error as DevError, devtype, qidtype};
 use crate::plan9_common::sync::{Mutex, Spinlock};
 
@@ -199,11 +201,15 @@ impl RootFsDev {
     }
 
     fn insert(&self, parent: u64, name: &str, is_dir: bool, perm: u32, data: Vec<u8>) -> u64 {
-        let id = self.new_id();
-        let owner = Caller::current();
-        let mut nodes = self.nodes.lock();
-        nodes.push(RamNode {
-            id,
+        let node = self.new_node(parent, name, is_dir, perm, data, &Caller::current());
+        let id = node.id;
+        self.nodes.lock().push(node);
+        id
+    }
+
+    fn new_node(&self, parent: u64, name: &str, is_dir: bool, perm: u32, data: Vec<u8>, owner: &Caller) -> RamNode {
+        RamNode {
+            id: self.new_id(),
             name: name.to_string(),
             parent: Some(parent),
             is_dir,
@@ -214,8 +220,7 @@ impl RootFsDev {
             mtime: 0,
             acl: Vec::new(),
             data,
-        });
-        id
+        }
     }
 
     /// Create every directory component of `path`.
@@ -296,29 +301,21 @@ impl RootFsDev {
         self.insert(parent, comp, true, 0o755 | 0o40000, Vec::new())
     }
 
-    fn remove_recursive(&self, id: u64) -> bool {
-        if id == 0 {
-            return false;
-        }
+    fn remove_node(&self, id: u64, caller: Option<&Caller>) -> Result<(), DevError> {
         let mut nodes = self.nodes.lock();
-        // Collect the subtree rooted at `id`.  `work` is the traversal
-        // queue; `to_remove` accumulates the ids that must be deleted
-        // (the work queue itself is drained by the loop, so using it as
-        // the result set would leave every node in place).
-        let mut work = Vec::new();
-        let mut to_remove = Vec::new();
-        work.push(id);
-        to_remove.push(id);
-        while let Some(cur) = work.pop() {
-            for n in nodes.iter() {
-                if n.parent == Some(cur) {
-                    work.push(n.id);
-                    to_remove.push(n.id);
-                }
+        let index = nodes.iter().position(|node| node.id == id).ok_or(DevError::Enoent)?;
+        let parent = nodes[index].parent.ok_or(DevError::Eperm)?;
+        if let Some(caller) = caller {
+            let parent = nodes.iter().find(|node| node.id == parent).ok_or(DevError::Enoent)?;
+            if !permitted(parent, caller, want::WRITE | want::EXEC) {
+                return Err(DevError::Eperm);
             }
         }
-        nodes.retain(|n| !to_remove.contains(&n.id));
-        true
+        if nodes.iter().any(|node| node.parent == Some(id)) {
+            return Err(DevError::Enotdir);
+        }
+        nodes.remove(index);
+        Ok(())
     }
 
     /// Owner (uid, gid) of a node.
@@ -469,8 +466,10 @@ impl Dev for RootFsDev {
     }
 
     fn open(&mut self, ch: &mut Chan, mode: u8) -> Result<(), DevError> {
-        let node = self.node(ch.qid.path).ok_or(DevError::Enoent)?;
         let who = Caller::current();
+        let mut nodes = self.nodes.lock();
+        let index = nodes.iter().position(|node| node.id == ch.qid.path).ok_or(DevError::Enoent)?;
+        let node = &nodes[index];
         // Plan 9 omode: 0 = OREAD, 1 = OWRITE, 2 = ORDWR, 3 = OEXEC.
         let bits = match mode & 3 {
             0 => want::READ,
@@ -478,43 +477,67 @@ impl Dev for RootFsDev {
             2 => want::READ | want::WRITE,
             _ => want::EXEC,
         };
+        if ch.flag & CRCLOSE != 0 {
+            let parent = node.parent.and_then(|id| nodes.iter().find(|node| node.id == id))
+                .ok_or(DevError::Eperm)?;
+            if !permitted(parent, &who, want::WRITE | want::EXEC) {
+                return Err(DevError::Eperm);
+            }
+        }
+        let truncate = mode & 0x10 != 0;
+        if truncate && node.is_dir {
+            return Err(DevError::Eisdir);
+        }
         // Directories may always be opened for reading (listing); the
         // listing itself is filtered by read permission on the directory.
         if node.is_dir && bits & want::WRITE == 0 {
             return Ok(());
         }
-        if !permitted(&node, &who, bits) {
+        if !permitted(node, &who, bits | if truncate { want::WRITE } else { 0 }) {
             return Err(DevError::Eperm);
+        }
+        if truncate {
+            nodes[index].data.clear();
         }
         Ok(())
     }
 
+    fn close(&mut self, ch: &mut Chan) {
+        if ch.flag & CRCLOSE != 0 {
+            ch.flag &= !CRCLOSE;
+            let _ = self.remove_node(ch.qid.path, None);
+        }
+    }
+
     fn create(&mut self, ch: &mut Chan, name: &str, _mode: u8, perm: u32) -> Result<(), DevError> {
-        let node = self.node(ch.qid.path).ok_or(DevError::Enoent)?;
+        let who = Caller::current();
+        let mut nodes = self.nodes.lock();
+        let node = nodes.iter().find(|node| node.id == ch.qid.path).ok_or(DevError::Enoent)?;
         if !node.is_dir {
             return Err(DevError::Enotdir);
         }
         // Creating an entry modifies the directory.
-        let who = Caller::current();
-        if !permitted(&node, &who, want::WRITE | want::EXEC) {
+        if !permitted(node, &who, want::WRITE | want::EXEC) {
             return Err(DevError::Eperm);
         }
-        if self.find_child(node.id, name).is_some() {
+        if nodes.iter().any(|child| child.parent == Some(node.id) && child.name == name) {
             return Err(DevError::Eexists);
         }
         // Plan 9 DMDIR (0x80000000) in the permission bits requests a
         // directory; strip it before storing the mode.
         let is_dir = perm & 0x8000_0000 != 0;
         let mode = (perm & 0x7FF) | 0o100000;
-        let id = self.insert(node.id, name, is_dir, mode, Vec::new());
-        ch.qid = crate::chan::Qid::new(id, 0, if is_dir { qidtype::DIR } else { qidtype::FILE });
+        let child = self.new_node(node.id, name, is_dir, mode, Vec::new(), &who);
+        ch.qid = crate::chan::Qid::new(child.id, 0, if is_dir { qidtype::DIR } else { qidtype::FILE });
+        nodes.push(child);
         Ok(())
     }
 
     fn read(&mut self, ch: &mut Chan, buf: &mut [u8], offset: u64) -> Result<usize, DevError> {
         let node = self.node(ch.qid.path).ok_or(DevError::Enoent)?;
         let who = Caller::current();
-        if !permitted(&node, &who, want::READ) {
+        let access = if ch.mode & 3 == 3 { want::EXEC } else { want::READ };
+        if !permitted(&node, &who, access) {
             return Err(DevError::Eperm);
         }
 
@@ -571,12 +594,16 @@ impl Dev for RootFsDev {
         }
         let mut nodes = self.nodes.lock();
         let n = nodes.iter_mut().find(|n| n.id == node.id).ok_or(DevError::Enoent)?;
-        let start = offset as usize;
-        if start > n.data.len() {
-            n.data.resize(start, 0);
+        if buf.is_empty() {
+            return Ok(0);
         }
-        n.data.resize(start + buf.len(), 0);
-        n.data[start..start + buf.len()].copy_from_slice(buf);
+        let start = usize::try_from(offset).map_err(|_| DevError::Einval)?;
+        let end = start.checked_add(buf.len()).ok_or(DevError::Einval)?;
+        if end > n.data.len() {
+            n.data.try_reserve(end - n.data.len()).map_err(|_| DevError::Enomem)?;
+            n.data.resize(end, 0);
+        }
+        n.data[start..end].copy_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -656,26 +683,7 @@ impl Dev for RootFsDev {
     }
 
     fn remove(&mut self, ch: &mut Chan) -> Result<(), DevError> {
-        let node = self.node(ch.qid.path).ok_or(DevError::Enoent)?;
-        if node.is_dir {
-            let has_children = self.nodes.lock().iter().any(|n| n.parent == Some(node.id));
-            if has_children {
-                return Err(DevError::Enotdir);
-            }
-        }
-        // Removing an entry modifies the parent directory; do the check
-        // against the parent so the usual write+search bits apply.
-        let who = Caller::current();
-        let parent = node.parent.and_then(|p| self.node(p));
-        if let Some(parent) = parent {
-            if !permitted(&parent, &who, want::WRITE | want::EXEC) {
-                return Err(DevError::Eperm);
-            }
-        } else if !permitted(&node, &who, want::WRITE) {
-            return Err(DevError::Eperm);
-        }
-        self.remove_recursive(node.id);
-        Ok(())
+        self.remove_node(ch.qid.path, Some(&Caller::current()))
     }
 
     fn dev_char(&self) -> char {

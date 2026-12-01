@@ -226,12 +226,16 @@ impl Tss {
 }
 
 /// Static TSS. Lives in the kernel image's low (identity-mapped) region.
-static mut TSS: Tss = Tss::new();
+#[no_mangle]
+static mut X86_TSS: Tss = Tss::new();
+
+const _: () = assert!(core::mem::offset_of!(Tss, rsp0) == 4);
 
 /// Kernel stack used by interrupts that enter from ring 3. The CPU loads
 /// RSP0 from the TSS whenever it switches from user mode to kernel mode.
 const INTERRUPT_STACK_SIZE: usize = 16384;
 static mut INTERRUPT_STACK: [u8; INTERRUPT_STACK_SIZE] = [0; INTERRUPT_STACK_SIZE];
+static mut EMERGENCY_STACKS: [[u8; INTERRUPT_STACK_SIZE]; 3] = [[0; INTERRUPT_STACK_SIZE]; 3];
 
 pub fn interrupt_stack_range() -> core::ops::Range<usize> {
     let base = &raw const INTERRUPT_STACK as usize;
@@ -270,11 +274,18 @@ unsafe fn set_tss_descriptor(base: u64) {
 /// causes an invalid-TSS fault because the CPU cannot switch stacks.
 pub unsafe fn tss_init() {
     let stack_top = (&raw mut INTERRUPT_STACK) as u64 + INTERRUPT_STACK_SIZE as u64 - 16;
-    TSS.rsp0 = stack_top;
-    TSS.rsp1 = stack_top;
-    TSS.rsp2 = stack_top;
+    X86_TSS.rsp0 = stack_top;
+    X86_TSS.rsp1 = stack_top;
+    X86_TSS.rsp2 = stack_top;
+    let emergency = &raw mut EMERGENCY_STACKS as u64;
+    X86_TSS.ist = [
+        emergency + INTERRUPT_STACK_SIZE as u64,
+        emergency + 2 * INTERRUPT_STACK_SIZE as u64,
+        emergency + 3 * INTERRUPT_STACK_SIZE as u64,
+        0, 0, 0, 0,
+    ];
 
-    let base = &raw mut TSS as u64;
+    let base = &raw mut X86_TSS as u64;
     set_tss_descriptor(base);
     ltr(SEL_TSS);
 }

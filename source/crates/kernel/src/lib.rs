@@ -4,12 +4,27 @@
 
 #![no_std]
 #![allow(dead_code)]
-#![cfg_attr(target_arch = "mips64", feature(asm_experimental_arch))]
+#![cfg_attr(any(target_arch = "mips64", target_arch = "sparc64"), feature(asm_experimental_arch))]
 
 extern crate alloc;
 
+#[cfg(target_arch = "x86")]
+core::arch::global_asm!(include_str!("arch/x86/boot.S"));
+#[cfg(target_arch = "x86")]
+#[path = "arch/x86/mod.rs"]
+mod ia32;
 #[cfg(target_arch = "mips64")]
 core::arch::global_asm!(include_str!("arch/mips64/boot.S"));
+#[cfg(target_arch = "powerpc64")]
+core::arch::global_asm!(include_str!("arch/power64/boot.S"));
+#[cfg(target_arch = "powerpc64")]
+#[path = "arch/power64/mod.rs"]
+mod power64;
+#[cfg(target_arch = "sparc64")]
+core::arch::global_asm!(include_str!("arch/sparc64/boot.S"));
+#[cfg(target_arch = "sparc64")]
+#[path = "arch/sparc64/mod.rs"]
+mod sparc64;
 extern crate plan9_common;
 extern crate plan9_arch;
 extern crate plan9_drivers;
@@ -37,6 +52,9 @@ pub mod serial;
 
 // Process management
 pub mod init_loader;
+mod userelf;
+#[cfg(plan9_aout)]
+mod plan9native;
 
 // System calls
 pub mod syscall;
@@ -95,6 +113,7 @@ mod esp;
 
 // Graphics
 pub mod vga;
+#[cfg(not(target_arch = "x86"))]
 pub mod vga_vesa;
 pub mod vga_ega;
 pub mod gpu;
@@ -143,9 +162,9 @@ pub const USER_BASE: u64 = 0xFFFF_8000_4000_0000;
 pub const USER_BASE: u64 = 0x0000_0080_0000_0000;
 #[cfg(not(any(target_arch = "aarch64", target_arch = "loongarch64")))]
 pub const USER_BASE: u64 = 0x0000_0000_4000_0000;
-#[cfg(target_arch = "mips64")]
+#[cfg(any(target_arch = "mips64", target_arch = "x86", target_arch = "powerpc64", target_arch = "sparc64"))]
 pub const USER_ELF_BIAS: u64 = 0;
-#[cfg(not(target_arch = "mips64"))]
+#[cfg(not(any(target_arch = "mips64", target_arch = "x86", target_arch = "powerpc64", target_arch = "sparc64")))]
 pub const USER_ELF_BIAS: u64 = USER_BASE;
 pub const KERNEL_BASE: u64 = 0xFFFF_8000_0000_0000;
 

@@ -10,7 +10,13 @@ pub const KERNEL_ARCH: &str = "riscv64";
 pub const KERNEL_ARCH: &str = "loongarch64";
 #[cfg(target_arch = "mips64")]
 pub const KERNEL_ARCH: &str = "mips64el";
-#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64")))]
+#[cfg(target_arch = "x86")]
+pub const KERNEL_ARCH: &str = "x86";
+#[cfg(target_arch = "sparc64")]
+pub const KERNEL_ARCH: &str = "sparc64";
+#[cfg(target_arch = "powerpc64")]
+pub const KERNEL_ARCH: &str = "power64";
+#[cfg(target_arch = "x86_64")]
 pub const KERNEL_ARCH: &str = "x86_64";
 
 fn reported_arch() -> &'static str {

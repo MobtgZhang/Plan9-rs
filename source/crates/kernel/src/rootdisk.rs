@@ -13,6 +13,7 @@ const MAX_NODES: u64 = 16_384;
 const HASH_SEED: u64 = 0xcbf29ce484222325;
 
 pub(crate) const MACHINE: u16 = if cfg!(target_arch = "x86_64") { 62 }
+    else if cfg!(target_arch = "x86") { 3 }
     else if cfg!(target_arch = "aarch64") { 183 }
     else if cfg!(target_arch = "riscv64") { 243 }
     else if cfg!(target_arch = "mips64") { 8 }

@@ -3,7 +3,36 @@ use alloc::{collections::{BTreeMap, VecDeque}, vec::Vec};
 use crate::dev::Error;
 use crate::netstack::{self, Protocol};
 
-use super::{NOTAG, RERROR, RFLUSH, TCLUNK, TFLUSH, TREMOVE, reply_result};
+use super::{NOTAG, RERROR, RFLUSH, TCLUNK, TFLUSH, TREMOVE, TVERSION, Transport, reply_result};
+
+pub(super) enum Stream<'a> {
+    Tcp(u32),
+    Pipe(&'a mut Transport),
+}
+
+impl Stream<'_> {
+    fn write(&mut self, data: &[u8]) -> Result<Option<usize>, Error> {
+        match self {
+            Self::Tcp(id) => netstack::with_network(|network| network.write(Protocol::Tcp, *id, data)),
+            Self::Pipe(file) => pipe_result(file.write(data)),
+        }
+    }
+
+    fn read(&mut self, data: &mut [u8]) -> Result<Option<usize>, Error> {
+        match self {
+            Self::Tcp(id) => netstack::with_network(|network| network.read(Protocol::Tcp, *id, data)),
+            Self::Pipe(file) => pipe_result(file.read(data)),
+        }
+    }
+}
+
+fn pipe_result(result: crate::proc::Result<usize>) -> Result<Option<usize>, Error> {
+    match result {
+        Ok(count) => Ok(Some(count)),
+        Err(crate::proc::Error::Eagain) => Ok(None),
+        Err(_) => Err(Error::Eio),
+    }
+}
 
 struct Frame {
     bytes: Vec<u8>,
@@ -69,7 +98,10 @@ impl Mux {
         if body.len() > msize as usize - 7 {
             return Err(Error::Einval);
         }
-        let tag = self.tag()?;
+        let tag = if kind == TVERSION { NOTAG } else { self.tag()? };
+        if self.requests.contains_key(&tag) {
+            return Err(Error::Eagain);
+        }
         self.requests.insert(tag, Request { kind, result: None, flush: None, abandoned, cleanup_fid: None,
             deadline: netstack::now().saturating_add(netstack::IO_TIMEOUT) });
         self.send(kind, tag, body);
@@ -195,23 +227,23 @@ impl Mux {
         Ok(())
     }
 
-    pub(super) fn poll(&mut self, tcp: u32, msize: u32) {
+    pub(super) fn poll(&mut self, mut stream: Stream<'_>, msize: u32) {
         if self.broken {
             return;
         }
         let now = netstack::now();
-        if self.progress(tcp, msize).is_err() || self.requests.values().any(|request|
+        if self.progress(&mut stream, msize).is_err() || self.requests.values().any(|request|
             now >= request.deadline && (request.flush.is_some() || request.result.is_none()))
         {
             self.fail();
         }
     }
 
-    fn progress(&mut self, tcp: u32, msize: u32) -> Result<(), Error> {
+    fn progress(&mut self, stream: &mut Stream<'_>, msize: u32) -> Result<(), Error> {
         for _ in 0..8 {
             let Some(frame) = self.outgoing.front_mut() else { break };
             let pending = &frame.bytes[frame.written..];
-            let Some(count) = netstack::with_network(|network| network.write(Protocol::Tcp, tcp, pending))? else { break };
+            let Some(count) = stream.write(pending)? else { break };
             if count == 0 || count > pending.len() {
                 return Err(Error::Eio);
             }
@@ -225,7 +257,7 @@ impl Mux {
                 self.incoming.resize(7, 0);
             }
             let pending = &mut self.incoming[self.received..];
-            let Some(count) = netstack::with_network(|network| network.read(Protocol::Tcp, tcp, pending))? else { break };
+            let Some(count) = stream.read(pending)? else { break };
             if count == 0 || count > pending.len() {
                 return Err(Error::Eio);
             }

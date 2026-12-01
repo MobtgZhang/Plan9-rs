@@ -9,9 +9,10 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use alloc::vec;
-use core::sync::atomic::{AtomicBool, Ordering};
 use crate::plan9_common::sync::Spinlock;
 use crate::plan9_common::types::{PhysAddr, VirtAddr};
 use crate::user_regs::{UserRegs, Note, Timer};
@@ -97,6 +98,8 @@ pub struct ProcSegment {
     pub flen: u64,
     /// Memory mapped flag
     pub mmap: bool,
+    #[cfg(plan9_aout)]
+    pub(crate) attachment: Option<crate::plan9native::segment::Attachment>,
     /// Page table for this segment (indices for 4KB pages)
     /// Each entry is the PTE value or 0 if not present
     page_table: [u64; 512],
@@ -118,6 +121,8 @@ impl ProcSegment {
             fstart: 0,
             flen: 0,
             mmap: false,
+            #[cfg(plan9_aout)]
+            attachment: None,
             page_table: [0; 512],
             profile: None,
             refcount: 1,
@@ -148,7 +153,7 @@ impl ProcSegment {
 
     /// Get the number of pages in this segment
     pub fn page_count(&self) -> usize {
-        ((self.top - self.base) / 4096) as usize
+        ((self.top - self.base) / crate::segment::PAGE_SIZE) as usize
     }
 
     /// Increment reference count
@@ -184,6 +189,18 @@ impl ProcSegment {
 // ============================================================================
 
 impl Proc {
+    pub(crate) fn reset_rendezvous_group(&mut self) {
+        self.rgrp = Arc::new(Spinlock::new(BTreeMap::new()));
+    }
+
+    pub(crate) fn cancel_rendezvous(&mut self) -> bool {
+        if let Some(tag) = self.waiting_rendezvous.take() {
+            self.rgrp.lock().remove(&tag);
+            return true;
+        }
+        false
+    }
+
     /// Update the current state of this process.
     pub fn set_state(&mut self, state: State) {
         self.state = state;
@@ -282,161 +299,6 @@ impl Rendez {
         }
 
         Some(proc_ref)
-    }
-}
-
-/// Global rendezvous table for process synchronization
-/// 
-/// This is used by the rendezvous syscall to pair up processes
-/// that want to synchronize using a shared tag.
-pub struct RendezvousTable {
-    /// Hash table of waiting processes
-    table: alloc::vec::Vec<RendezvousEntry>,
-    /// Lock protecting the table
-    lock: Spinlock<()>,
-}
-
-/// Entry in the rendezvous hash table
-struct RendezvousEntry {
-    /// Tag (key for hashing)
-    tag: usize,
-    /// Process waiting with this tag
-    proc: Option<&'static Proc>,
-    /// Value to exchange
-    val: usize,
-    /// Next entry in hash chain
-    next: Option<usize>,
-}
-
-// SAFETY: RendezvousEntry contains references to Proc but is only accessed through
-// the RendezvousTable which handles synchronization properly.
-unsafe impl Send for RendezvousEntry {}
-unsafe impl Sync for RendezvousEntry {}
-
-impl RendezvousTable {
-    /// Create a new rendezvous table
-    pub fn new() -> Self {
-        // Initialize with a reasonable number of hash buckets
-        let size = 256;
-        let table = (0..size)
-            .map(|_| RendezvousEntry {
-                tag: 0,
-                proc: None,
-                val: 0,
-                next: None,
-            })
-            .collect();
-        
-        Self {
-            table,
-            lock: Spinlock::new(()),
-        }
-    }
-    
-    /// Hash function for tags
-    fn hash(&self, tag: usize) -> usize {
-        tag % self.table.len()
-    }
-    
-    /// Perform a rendezvous operation
-    /// 
-    /// If another process is already waiting with the same tag,
-    /// we pair up and exchange values. Otherwise, we wait.
-    /// 
-    /// # Arguments
-    /// * `tag` - Rendezvous tag
-    /// * `val` - Value to exchange
-    /// * `proc` - Current process
-    /// 
-    /// # Returns
-    /// * `Ok(exchanged_val)` - Value from the other process
-    /// * `Err(())` - Should sleep waiting for partner
-    pub fn rendezvous(&mut self, tag: usize, val: usize, proc: &'static Proc) -> core::result::Result<usize, ()> {
-        let _guard = self.lock.lock();
-        
-        let idx = self.hash(tag);
-        
-        // Search for a matching entry
-        let mut curr = idx;
-        while self.table[curr].next.is_some() || (self.table[curr].tag == tag && self.table[curr].proc.is_some()) {
-            if self.table[curr].tag == tag {
-                if let Some(_other) = self.table[curr].proc {
-                    // Found a match!
-                    let partner_val = self.table[curr].val;
-                    let partner_idx = curr;
-                    
-                    // Clear this entry
-                    self.table[partner_idx].proc = None;
-                    self.table[partner_idx].tag = 0;
-                    self.table[partner_idx].val = 0;
-                    
-                    // Return partner's value
-                    return Ok(partner_val);
-                }
-            }
-            
-            if let Some(next) = self.table[curr].next {
-                curr = next;
-            } else {
-                break;
-            }
-        }
-        
-        // No match found - we're the first. Store our info and sleep.
-        // Find an empty slot
-        for i in 0..self.table.len() {
-            if self.table[i].proc.is_none() {
-                self.table[i].tag = tag;
-                self.table[i].val = val;
-                self.table[i].proc = Some(proc);
-                self.table[i].next = None;
-                
-                // Add to hash chain if not at hash position
-                if curr != i {
-                    self.table[curr].next = Some(i);
-                }
-                
-                return Err(()); // Signal to caller that we should sleep
-            }
-        }
-        
-        // Table full
-        Err(())
-    }
-    
-    /// Remove a process from the table (when it exits or is killed)
-    pub fn remove(&mut self, proc: &'static Proc) {
-        let _guard = self.lock.lock();
-        let proc_ptr = core::ptr::addr_of!(*proc);
-
-        for entry in &mut self.table {
-            if let Some(p) = entry.proc {
-                if core::ptr::addr_of!(*p) == proc_ptr {
-                    entry.proc = None;
-                    entry.tag = 0;
-                    entry.val = 0;
-                }
-            }
-        }
-    }
-
-    /// Remove a process from the table by tag (when it exits or is killed)
-    pub fn remove_by_tag(&mut self, tag: usize) {
-        let _guard = self.lock.lock();
-        
-        for entry in &mut self.table {
-            if entry.tag == tag {
-                entry.proc = None;
-                entry.tag = 0;
-                entry.val = 0;
-            }
-        }
-    }
-}
-
-impl Default for RendezvousTable {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -630,7 +492,7 @@ pub type Pid = u32;
 /// points at the first saved register (R15); the IRET fields start at
 /// +120 bytes.
 ///
-/// aarch64: the vector table saves an 800-byte trap frame — x0..x30 at
+/// aarch64: the vector table saves an 816-byte trap frame — x0..x30 at
 /// [8*i], PC at [248], PSTATE at [256], user SP at [264]; the syscall
 /// number travels in x8 and the return value in x0.  This struct is
 /// byte-for-byte that frame, so `kernel_resume_user` can ERET from it.
@@ -638,7 +500,9 @@ pub type Pid = u32;
     target_arch = "aarch64",
     target_arch = "riscv64",
     target_arch = "loongarch64",
-    target_arch = "mips64"
+    target_arch = "mips64",
+    target_arch = "powerpc64",
+    target_arch = "sparc64"
 )))]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -681,10 +545,14 @@ pub struct SavedUserFrame {
     pub simd: [u128; 32],
     pub fpsr: u64,
     pub fpcr: u64,
+    pub exception: u64,
 }
 
 #[cfg(target_arch = "aarch64")]
-const _: () = assert!(core::mem::size_of::<SavedUserFrame>() == 800);
+const _: () = {
+    assert!(core::mem::offset_of!(SavedUserFrame, exception) == 800);
+    assert!(core::mem::size_of::<SavedUserFrame>() == 816);
+};
 
 #[cfg(target_arch = "riscv64")]
 #[repr(C)]
@@ -748,7 +616,95 @@ impl SavedUserFrame {
     pub fn restore_mode_from(&mut self, original: &Self) { self.status = original.status; }
 }
 
-#[cfg(not(target_arch = "mips64"))]
+#[cfg(target_arch = "powerpc64")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SavedUserFrame {
+    pub gpr: [u64; 32],
+    pub pc: u64,
+    pub status: u64,
+    pub link: u64,
+    pub ctr: u64,
+    pub xer: u64,
+    pub cr: u64,
+}
+
+#[cfg(target_arch = "powerpc64")]
+const _: () = assert!(core::mem::size_of::<SavedUserFrame>() == 304);
+
+#[cfg(target_arch = "powerpc64")]
+impl SavedUserFrame {
+    pub fn entry(&self) -> u64 { self.pc }
+    pub fn stack(&self) -> u64 { self.gpr[1] }
+    pub fn cause(&self) -> u64 { self.cr >> 32 }
+    pub fn set_cause(&mut self, vector: u64) { self.cr = (vector << 32) | (self.cr & u64::from(u32::MAX)); }
+    pub fn set_entry(&mut self, value: u64) {
+        self.pc = value;
+        self.gpr[12] = value;
+    }
+    pub fn set_stack(&mut self, value: u64) { self.gpr[1] = value; }
+    pub fn set_ret(&mut self, value: u64) { self.gpr[3] = value; }
+    pub fn set_note_args(&mut self, registers: u64, message: u64) {
+        self.gpr[3] = registers;
+        self.gpr[4] = message;
+        self.link = 0;
+    }
+    pub fn restore_mode_from(&mut self, original: &Self) { self.status = original.status; }
+}
+
+#[cfg(target_arch = "sparc64")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SavedUserFrame {
+    pub globals: [u64; 8],
+    pub out: [u64; 8],
+    pub locals: [u64; 8],
+    pub ins: [u64; 8],
+    pub pc: u64,
+    pub npc: u64,
+    pub status: u64,
+    pub trap: u64,
+    pub y: u64,
+    pub window_address: u64,
+}
+
+#[cfg(target_arch = "sparc64")]
+const _: () = assert!(core::mem::size_of::<SavedUserFrame>() == 304);
+
+#[cfg(target_arch = "sparc64")]
+impl SavedUserFrame {
+    const NATIVE_ABI: u64 = 1 << 63;
+
+    pub fn set_native_abi(&mut self) { self.status |= Self::NATIVE_ABI; }
+    pub fn entry(&self) -> u64 { self.pc }
+    pub fn stack(&self) -> u64 {
+        if self.status & Self::NATIVE_ABI != 0 { self.globals[1] }
+        else { self.out[6].wrapping_add(plan9_arch::sparc64::cpu::STACK_BIAS) }
+    }
+    pub fn set_entry(&mut self, value: u64) {
+        self.pc = value;
+        self.npc = value.wrapping_add(4);
+    }
+    pub fn set_stack(&mut self, value: u64) {
+        if self.status & Self::NATIVE_ABI != 0 { self.globals[1] = value; }
+        else { self.out[6] = value.wrapping_sub(plan9_arch::sparc64::cpu::STACK_BIAS); }
+    }
+    pub fn set_ret(&mut self, value: u64) {
+        if self.status & Self::NATIVE_ABI != 0 { self.globals[7] = value as u32 as u64; }
+        else { self.out[0] = value; }
+    }
+    pub fn set_note_args(&mut self, registers: u64, message: u64) {
+        self.out[0] = registers;
+        self.out[1] = message;
+        self.out[7] = 0;
+    }
+    pub fn restore_mode_from(&mut self, original: &Self) {
+        const CCR: u64 = 0xff << 32;
+        self.status = (self.status & CCR) | (original.status & !CCR);
+    }
+}
+
+#[cfg(not(any(target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64")))]
 impl SavedUserFrame {
     /// User resume address (RIP / PC).
     #[inline]
@@ -796,7 +752,9 @@ impl SavedUserFrame {
     /// Set the syscall return value (RAX / x0 / a0).
     #[inline]
     pub fn set_ret(&mut self, v: u64) {
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")))]
+        #[cfg(target_arch = "x86")]
+        { self.rax = v & u64::from(u32::MAX); self.rdx = v >> 32; }
+        #[cfg(target_arch = "x86_64")]
         { self.rax = v; }
         #[cfg(target_arch = "aarch64")]
         { self.x[0] = v; }
@@ -818,7 +776,7 @@ impl SavedUserFrame {
     }
 
     pub fn restore_mode_from(&mut self, original: &Self) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
             const USER_FLAGS: u64 = 0xCD5;
             self.cs = original.cs;
@@ -853,6 +811,10 @@ pub struct NoteFrame {
 /// Stores the minimal state needed to restore execution
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Label {
+    #[cfg(target_arch = "powerpc64")]
+    pub power64: Option<plan9_arch::power64::context::Context>,
+    #[cfg(target_arch = "sparc64")]
+    pub sparc64: Option<plan9_arch::sparc64::context::Context>,
     /// Stack pointer
     pub sp: u64,
     /// Program counter
@@ -876,6 +838,10 @@ impl Label {
     /// Create a new empty label
     pub const fn new() -> Self {
         Self {
+            #[cfg(target_arch = "powerpc64")]
+            power64: None,
+            #[cfg(target_arch = "sparc64")]
+            sparc64: None,
             sp: 0,
             pc: 0,
             rbx: 0,
@@ -905,7 +871,12 @@ impl Label {
 #[derive(Clone)]
 pub struct Fgrp {
     /// Array of open file channels (index = fd number)
-    channels: alloc::sync::Arc<Spinlock<[Option<Box<dyn Chan>>; NFD]>>,
+    channels: Arc<Spinlock<[Option<Descriptor>; NFD]>>,
+}
+
+struct Descriptor {
+    channel: Box<dyn Chan>,
+    close_on_exec: bool,
 }
 
 impl core::fmt::Debug for Fgrp {
@@ -940,10 +911,7 @@ impl Fgrp {
         let chan = SharedChan::wrap(chan);
         for (i, slot) in self.channels.lock().iter_mut().enumerate() {
             if slot.is_none() {
-                if close_on_exec {
-                    chan.mark_close_on_exec();
-                }
-                *slot = Some(chan);
+                *slot = Some(Descriptor { channel: chan, close_on_exec });
                 return i as i32;
             }
         }
@@ -952,12 +920,12 @@ impl Fgrp {
 
     /// Get channel by file descriptor
     pub fn get_channel(&self, fd: i32) -> Option<Box<dyn Chan>> {
-        self.channels.lock().get(fd as usize)?.as_ref().map(|chan| chan.dup())
+        self.channels.lock().get(fd as usize)?.as_ref().map(|entry| entry.channel.dup())
     }
 
     /// Close and free a file descriptor
     pub fn close_fd(&self, fd: i32) -> Option<Box<dyn Chan>> {
-        self.channels.lock().get_mut(fd as usize)?.take()
+        self.channels.lock().get_mut(fd as usize)?.take().map(|entry| entry.channel)
     }
 
     /// Install a channel at a specific file descriptor.  Returns false for an
@@ -967,7 +935,7 @@ impl Fgrp {
             return false;
         }
         let chan = SharedChan::wrap(chan);
-        let old = self.channels.lock()[fd as usize].replace(chan);
+        let old = self.channels.lock()[fd as usize].replace(Descriptor { channel: chan, close_on_exec: false });
         drop(old);
         true
     }
@@ -989,14 +957,13 @@ impl Fgrp {
     /// used; otherwise the first free descriptor is allocated.
     pub fn dup(&self, fd: i32, newfd: i32) -> Option<i32> {
         let mut channels = self.channels.lock();
-        let chan = channels.get(fd as usize)?.as_ref()?;
-        let duplicate = chan.dup();
-        let slot = if newfd >= 0 {
-            channels.get_mut(newfd as usize)?;
-            newfd as usize
-        } else {
-            channels.iter().position(Option::is_none)?
+        let source = channels.get(fd as usize)?.as_ref()?;
+        let slot = match newfd {
+            -1 => channels.iter().position(Option::is_none)?,
+            0.. if (newfd as usize) < channels.len() => newfd as usize,
+            _ => return None,
         };
+        let duplicate = Descriptor { channel: source.channel.dup(), close_on_exec: false };
         let old = channels[slot].replace(duplicate);
         drop(channels);
         drop(old);
@@ -1013,7 +980,7 @@ impl Fgrp {
         let mut channels = self.channels.lock();
         let closed: [_; NFD] = core::array::from_fn(|index| {
             let slot = &mut channels[index];
-            if slot.as_ref().is_some_and(|channel| channel.close_on_exec()) {
+            if slot.as_ref().is_some_and(|entry| entry.close_on_exec) {
                 slot.take()
             } else {
                 None
@@ -1026,7 +993,10 @@ impl Fgrp {
     /// Copy the descriptor table while keeping the same open channels.
     pub fn fork(&self) -> Self {
         let channels = self.channels.lock();
-        let copy = core::array::from_fn(|index| channels[index].as_ref().map(|chan| chan.dup()));
+        let copy = core::array::from_fn(|index| channels[index].as_ref().map(|entry| Descriptor {
+            channel: entry.channel.dup(),
+            close_on_exec: entry.close_on_exec,
+        }));
         Self {
             channels: alloc::sync::Arc::new(Spinlock::new(copy)),
         }
@@ -1044,8 +1014,14 @@ pub trait Chan: Send + Sync {
     fn read_interruptible(&mut self, buf: &mut [u8]) -> Result<usize> {
         self.read(buf)
     }
+    fn read_at(&mut self, _buf: &mut [u8], _offset: u64) -> Result<usize> {
+        Err(Error::Einval)
+    }
     /// Write to channel
     fn write(&mut self, buf: &[u8]) -> Result<usize>;
+    fn write_at(&mut self, _buf: &[u8], _offset: u64) -> Result<usize> {
+        Err(Error::Einval)
+    }
     /// Close channel
     fn close(&mut self);
     #[doc(hidden)]
@@ -1053,7 +1029,7 @@ pub trait Chan: Send + Sync {
         None
     }
     #[doc(hidden)]
-    fn pending_union_read(&self, _address: u64, _size: usize) -> Option<crate::vfs::PendingUnionRead> {
+    fn pending_union_read(&self, _address: u64, _size: usize, _position: Option<u64>) -> Option<crate::vfs::PendingUnionRead> {
         None
     }
     /// Get channel type
@@ -1101,10 +1077,6 @@ pub trait Chan: Send + Sync {
     fn is_shared(&self) -> bool {
         false
     }
-    fn close_on_exec(&self) -> bool {
-        false
-    }
-    fn mark_close_on_exec(&self) {}
     fn open_id(&self) -> Option<usize> {
         None
     }
@@ -1123,7 +1095,6 @@ struct SharedChan(alloc::sync::Arc<SharedChanState>, usize);
 
 struct SharedChanState {
     channel: Spinlock<OwnedChan>,
-    close_on_exec: AtomicBool,
     mount_state: Spinlock<Option<alloc::sync::Arc<crate::devmnt::MountState>>>,
 }
 
@@ -1143,7 +1114,6 @@ impl SharedChan {
             let dev = chan.dev();
             Box::new(Self(alloc::sync::Arc::new(SharedChanState {
                 channel: Spinlock::new(OwnedChan(chan)),
-                close_on_exec: AtomicBool::new(false),
                 mount_state: Spinlock::new(None),
             }), dev))
         }
@@ -1152,7 +1122,11 @@ impl SharedChan {
 
 impl Chan for SharedChan {
     fn io_device_chan(&self) -> Option<crate::dev::Chan> {
-        self.0.channel.lock().0.io_device_chan()
+        let mut chan = self.0.channel.lock().0.io_device_chan()?;
+        if self.0.mount_state.lock().as_ref().is_some_and(|state| state.is_multiplexed()) {
+            chan.flag |= crate::chan::chanflag::CMSG;
+        }
+        Some(chan)
     }
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         self.0.channel.lock().0.read(buf)
@@ -1160,15 +1134,21 @@ impl Chan for SharedChan {
     fn read_interruptible(&mut self, buf: &mut [u8]) -> Result<usize> {
         self.0.channel.lock().0.read_interruptible(buf)
     }
+    fn read_at(&mut self, buf: &mut [u8], offset: u64) -> Result<usize> {
+        self.0.channel.lock().0.read_at(buf, offset)
+    }
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
         self.0.channel.lock().0.write(buf)
+    }
+    fn write_at(&mut self, buf: &[u8], offset: u64) -> Result<usize> {
+        self.0.channel.lock().0.write_at(buf, offset)
     }
     fn close(&mut self) {}
     fn pending_close(&mut self) -> Option<crate::devmnt::PendingClose> {
         alloc::sync::Arc::get_mut(&mut self.0)?.channel.lock().0.pending_close()
     }
-    fn pending_union_read(&self, address: u64, size: usize) -> Option<crate::vfs::PendingUnionRead> {
-        self.0.channel.lock().0.pending_union_read(address, size)
+    fn pending_union_read(&self, address: u64, size: usize, position: Option<u64>) -> Option<crate::vfs::PendingUnionRead> {
+        self.0.channel.lock().0.pending_union_read(address, size, position)
     }
     fn dev(&self) -> usize {
         self.1
@@ -1194,12 +1174,6 @@ impl Chan for SharedChan {
     fn is_shared(&self) -> bool {
         true
     }
-    fn close_on_exec(&self) -> bool {
-        self.0.close_on_exec.load(Ordering::Relaxed)
-    }
-    fn mark_close_on_exec(&self) {
-        self.0.close_on_exec.store(true, Ordering::Relaxed);
-    }
     fn open_id(&self) -> Option<usize> {
         Some(alloc::sync::Arc::as_ptr(&self.0) as usize)
     }
@@ -1223,8 +1197,12 @@ pub enum Error {
     Einval,
     /// I/O error
     Eio,
+    Ebadfd,
     Eagain,
     Eintr,
+    Eisdir,
+    Enegoff,
+    Eisstream,
     /// Permission denied
     Eperm,
     /// General error
@@ -1669,77 +1647,7 @@ impl Egrp {
 // Rendezvous Group (Rgrp)
 // ============================================================================
 
-/// Rendezvous hash size (log2)
-pub const RENDLOG: usize = 5;
-/// Number of rendezvous hash buckets
-pub const RENDHASH: usize = 1 << RENDLOG;
-
-/// Rendezvous hash entry
-#[derive(Clone)]
-struct RendezHashEntry {
-    /// Tag (key)
-    tag: usize,
-    /// Process waiting with this tag
-    proc: Option<&'static Proc>,
-    /// Value to exchange
-    val: usize,
-    /// Next in chain
-    next: Option<usize>,
-}
-
-/// Rendezvous group - manages rendezvous synchronization
-/// 
-/// In Plan 9, the Rgrp maintains a hash table of processes waiting
-/// for rendezvous with specific tags.
-pub struct Rgrp {
-    /// Reference count
-    pub refcount: u32,
-    /// Rendezvous hash table
-    table: [Option<RendezHashEntry>; RENDHASH],
-}
-
-impl core::fmt::Debug for Rgrp {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Rgrp")
-            .field("refcount", &self.refcount)
-            .finish()
-    }
-}
-
-impl Rgrp {
-    /// Create a new rendezvous group
-    pub fn new() -> Self {
-        Self {
-            refcount: 1,
-            table: [const { None }; RENDHASH],
-        }
-    }
-
-    /// Fork rendezvous group (shares with parent)
-    pub fn fork(parent: &Rgrp) -> Self {
-        let mut table: [Option<RendezHashEntry>; RENDHASH] = [const { None }; RENDHASH];
-        for (i, slot) in parent.table.iter().enumerate() {
-            if i < RENDHASH {
-                table[i] = slot.clone();
-            }
-        }
-        Self {
-            refcount: 1,
-            table,
-        }
-    }
-
-    /// Increment reference count
-    pub fn incref(&mut self) {
-        self.refcount += 1;
-    }
-
-    /// Decrement reference count
-    pub fn decref(&mut self) -> u32 {
-        self.refcount = self.refcount.saturating_sub(1);
-        self.refcount
-    }
-}
+pub(crate) type RendezvousGroup = Arc<Spinlock<BTreeMap<usize, (Pid, usize)>>>;
 
 // ============================================================================
 // Wait Message
@@ -1821,6 +1729,7 @@ pub struct Waitq {
     /// Exit status
     pub status: i32,
     pub message: Option<alloc::string::String>,
+    pub text: [u8; 32],
     /// Time used
     pub time: u64,
     pub system_time: u64,
@@ -1845,6 +1754,7 @@ impl Waitq {
             pid,
             status,
             message: None,
+            text: [0; 32],
             time,
             system_time: 0,
             elapsed: time,
@@ -1918,10 +1828,14 @@ pub struct Proc {
     pub waitq: Option<Box<Waitq>>,
     /// Child pid this process is currently blocked waiting for
     pub waiting_child: Option<(Pid, Option<(u64, usize)>)>,
-    pub awaiting_message: Option<(u64, usize)>,
+    pub(crate) awaiting_message: Option<crate::syscall::AwaitOutput>,
     pub reading_proc_wait: Option<(Pid, u64, usize)>,
+    pub(crate) waiting_rendezvous: Option<usize>,
+    pub(crate) semaphore_wait: Option<crate::sema::Pending>,
     pub sleep_deadline: Option<u64>,
     pub(crate) mount_io: Option<crate::devmnt::PendingIo>,
+    pub(crate) ready_exec: Option<Box<crate::syscall::ExecImage>>,
+    pub(crate) pipe_io: Option<crate::devpipe::PendingIo>,
 
     // === Resources ===
     /// File descriptor group
@@ -1930,6 +1844,7 @@ pub struct Proc {
     pub pgrp: Option<Box<Pgrp>>,
     /// Environment group
     pub egrp: Option<Box<Egrp>>,
+    pub(crate) rgrp: RendezvousGroup,
 
     // === Synchronization ===
     /// Sleep/rendezvous point
@@ -1943,7 +1858,7 @@ pub struct Proc {
     /// Current error label depth
     pub nerrlab: i32,
     /// Last error string
-    pub errstr: [u8; 256],
+    pub errstr: [u8; crate::syscall::ERRMAX],
 
     // === Signal Handling ===
     /// Pending notes (signals)
@@ -1994,6 +1909,9 @@ pub struct Proc {
     // === System Call ===
     /// Currently in syscall flag
     pub insyscall: bool,
+    pub(crate) native_plan9: bool,
+    #[cfg(plan9_aout)]
+    pub(crate) native_image: Option<Arc<Vec<u8>>>,
     /// Number of syscalls made
     pub nsyscall: u64,
 
@@ -2087,16 +2005,21 @@ impl Proc {
             waiting_child: None,
             awaiting_message: None,
             reading_proc_wait: None,
+            waiting_rendezvous: None,
+            semaphore_wait: None,
             sleep_deadline: None,
             mount_io: None,
+            ready_exec: None,
+            pipe_io: None,
             fgrp: None,
             pgrp: None,
             egrp: None,
+            rgrp: Arc::new(Spinlock::new(BTreeMap::new())),
             sleep: Rendez::new(),
             nlocks: 0,
             errlab: [const { Label::new() }; NERR],
             nerrlab: 0,
-            errstr: [0; 256],
+            errstr: [0; crate::syscall::ERRMAX],
             note: [const { Note::empty() }; NNOTE],
             nnote: 0,
             notify: None,
@@ -2123,6 +2046,9 @@ impl Proc {
             child_system_time: 0,
             wtime: 0,
             insyscall: false,
+            native_plan9: false,
+            #[cfg(plan9_aout)]
+            native_image: None,
             nsyscall: 0,
             dot: None,
             cwd_path: Vec::new(),
@@ -2186,6 +2112,7 @@ impl Proc {
     /// - With FLAGFMEM: shares memory
     pub fn fork_groups(&mut self, parent: Option<&Proc>, flags: u32) {
         if let Some(p) = parent {
+            self.rgrp = Arc::clone(&p.rgrp);
             // Credentials are inherited by every child; `su`/`login` change
             // them explicitly through SYS_SETUID.
             self.uid = p.uid;
@@ -2319,7 +2246,7 @@ impl Proc {
     /// table for address spaces that were built directly through the
     /// page-table helpers (init) or inherited page by page (fork).
     pub fn set_segment_info(&mut self, idx: usize, segtype: SegType, base: u64, top: u64) {
-        if idx < NSEG && top > base {
+        if idx < NSEG && (top > base || (top == base && segtype == SegType::Bss)) {
             let size = (top - base) as usize;
             self.seg[idx] = Some(ProcSegment::new(segtype, base, size));
         }
@@ -2412,7 +2339,7 @@ impl Proc {
             // PNPROC - send to specific process
             0 => {
                 self.add_note(msg)?;
-                crate::syscall::interrupt_child_wait(self);
+                crate::syscall::interrupt_user_wait(self);
                 // Wake up process if it's sleeping
                 if self.state == State::Wakeme {
                     // Would wake up via scheduler
@@ -2864,8 +2791,7 @@ impl Page {
         let src_virt = self.phys_to_virt();
         let dst_virt = target.phys_to_virt();
 
-        // Copy 4KB page content
-        let page_size = 4096usize;
+        let page_size = crate::segment::PAGE_SIZE as usize;
         unsafe {
             core::ptr::copy_nonoverlapping(
                 src_virt as *const u8,
@@ -3147,7 +3073,7 @@ pub struct SwapManager {
 impl SwapManager {
     /// Create a new swap manager
     pub fn new(base: u64, size: u64) -> Self {
-        let num_bits = (size / 4096) as usize;
+        let num_bits = (size / crate::segment::PAGE_SIZE) as usize;
         let bitmap_words = (num_bits + 63) / 64;
 
         Self {
@@ -3168,7 +3094,7 @@ impl SwapManager {
             if *word != u64::MAX {
                 let bit = word.trailing_zeros() as usize;
                 *word |= 1 << bit;
-                let offset = (word_idx * 64 + bit) * 4096;
+                let offset = (word_idx * 64 + bit) * crate::segment::PAGE_SIZE as usize;
                 return self.base + offset as u64;
             }
         }
@@ -3184,7 +3110,7 @@ impl SwapManager {
             return;
         }
 
-        let bit_idx = offset / 4096;
+        let bit_idx = offset / crate::segment::PAGE_SIZE as usize;
         let word_idx = bit_idx / 64;
         let bit = bit_idx % 64;
 
@@ -3403,7 +3329,7 @@ pub fn duppage(page: &mut Page) -> bool {
 /// 1. If the page is only referenced by this process, make it writable
 /// 2. If the page is shared, allocate a new page, copy content, and use it
 pub fn cow_page_fault(va: u64, seg: &mut ProcSegment, writable: bool) -> bool {
-    let page_idx = ((va - seg.base) / 4096) as usize;
+    let page_idx = ((va - seg.base) / crate::segment::PAGE_SIZE) as usize;
 
     if page_idx >= 512 {
         return false;
@@ -4553,75 +4479,4 @@ pub fn proctable() -> &'static ProcTable {
 /// Get the scheduler's mutable global process table.
 pub fn proctable_mut() -> &'static mut ProcTable {
     &mut crate::sched::scheduler().procs
-}
-
-// ============================================================================
-// Global Rendezvous Table
-// ============================================================================
-
-/// Global rendezvous table for process synchronization
-/// This is used by the rendezvous syscall to pair up processes
-/// that want to synchronize using a shared tag.
-static RENDEZVOUS_TABLE: Spinlock<Option<RendezvousTable>> = Spinlock::new(None);
-
-/// Initialize the global rendezvous table
-pub fn init_rendezvous_table() {
-    let mut guard = RENDEZVOUS_TABLE.lock();
-    if guard.is_none() {
-        *guard = Some(RendezvousTable::new());
-    }
-}
-
-/// Get reference to the global rendezvous table
-pub fn global_rendezvous_table() -> &'static Spinlock<Option<RendezvousTable>> {
-    &RENDEZVOUS_TABLE
-}
-
-/// Perform a rendezvous operation using the global table
-///
-/// If another process is already waiting with the same tag,
-/// we pair up and exchange values. Otherwise, we wait.
-///
-/// # Arguments
-/// * `tag` - Rendezvous tag
-/// * `val` - Value to exchange
-/// * `proc` - Current process
-///
-/// # Returns
-/// * `Ok(exchanged_val)` - Value from the other process
-/// * `Err(())` - Should sleep waiting for partner
-pub fn rendezvous(tag: usize, val: usize, proc: &'static Proc) -> core::result::Result<usize, ()> {
-    let table = global_rendezvous_table();
-    let mut guard = table.lock();
-    if let Some(ref mut rt) = *guard {
-        rt.rendezvous(tag, val, proc)
-    } else {
-        Err(())
-    }
-}
-
-/// Wake up a process waiting on a rendezvous point
-pub fn wakeup_rendezvous(tag: usize) {
-    let table = global_rendezvous_table();
-    let mut guard = table.lock();
-
-// Find the process and wake it up
-        if let Some(ref mut rt) = *guard {
-            for entry in rt.table.iter_mut() {
-                if entry.tag == tag && entry.proc.is_some() {
-                    let proc_ref = entry.proc.take().unwrap();
-                    let proc_ptr: *mut Proc = core::ptr::addr_of!(*proc_ref) as *mut Proc;
-                    entry.tag = 0;
-                    entry.val = 0;
-
-                    // Wake up the process
-                    unsafe {
-                        let p = &mut *proc_ptr;
-                        p.state = State::Ready;
-                        crate::sched::ready(p);
-                    }
-                    break;
-            }
-        }
-    }
 }

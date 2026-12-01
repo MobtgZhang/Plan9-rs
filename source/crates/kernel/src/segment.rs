@@ -12,8 +12,7 @@ use crate::plan9_common::sync::{ Mutex };
 // Constants
 // ============================================================================
 
-/// Page size (4KB)
-pub const PAGE_SIZE: u64 = 4096;
+pub const PAGE_SIZE: u64 = plan9_arch::hal::paging::PAGESIZE as u64;
 
 /// Large page size (2MB)
 pub const LARGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
@@ -492,7 +491,7 @@ pub fn page_align_up(addr: u64) -> u64 {
 
 /// Get page number from address
 pub fn page_num(addr: u64) -> u64 {
-    addr >> 12
+    addr / PAGE_SIZE
 }
 
 /// Get offset within page

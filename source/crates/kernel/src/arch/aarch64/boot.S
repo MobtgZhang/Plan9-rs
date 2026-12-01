@@ -53,12 +53,13 @@ hang:
  * SVC from EL0 is a *synchronous* exception (EC=0x15) and vectors to the
  * 0x400 sync slot; the Rust dispatcher splits SVC from real faults.
  *
- * Trap frame layout (on the kernel stack, 800 bytes):
+ * Trap frame layout (on the kernel stack, 816 bytes):
  *   [8*i]  x0..x30    (i = 0..30; syscall number in x8, return in x0)
  *   [248]  PC         (ELR_EL1)
  *   [256]  PSTATE     (SPSR_EL1)
  *   [264]  user SP    (SP_EL0)
  *   [272]  q0..q31, FPSR and FPCR
+ *   [800]  exception type (ESR_EL1 for synchronous traps)
  * -------------------------------------------------------------------------- */
     .section .vectors, "ax"
     .balign 2048                    /* 2 KiB-aligned, 2 KiB total. */
@@ -200,7 +201,7 @@ _vectors_end:
     ldr     x29, [x28, #232]
     ldr     x30, [x28, #240]
     ldr     x28, [x28, #224]
-    add     sp, sp, #800
+    add     sp, sp, #816
     eret
 .endm
 
@@ -209,10 +210,11 @@ _vectors_end:
 vec_park:
     b       vec_park
 
-/* EL0 synchronous exception: the Rust dispatcher reads ESR_EL1. */
 vec_el0_sync:
-    sub     sp, sp, #800
+    sub     sp, sp, #816
     SAVE_FRAME_FROM_EL0
+    mrs     x20, esr_el1
+    str     x20, [sp, #800]
     add     x20, sp, #272
     SAVE_SIMD x20, x21, x22, x23
     mov     x0, sp
@@ -220,8 +222,10 @@ vec_el0_sync:
     RESTORE_AND_ERET
 
 vec_el0_irq:
-    sub     sp, sp, #800
+    sub     sp, sp, #816
     SAVE_FRAME_FROM_EL0
+    mov     x20, #(1 << 32)
+    str     x20, [sp, #800]
     add     x20, sp, #272
     SAVE_SIMD x20, x21, x22, x23
     mov     x0, sp
@@ -233,7 +237,7 @@ aarch64_resume_frame:
     msr     daifset, #0xf
     adrp    x1, _bootstack_top
     add     x1, x1, :lo12:_bootstack_top
-    sub     sp, x1, #800
+    sub     sp, x1, #816
     RESTORE_AND_ERET
 
 /* Kernel-mode IRQ (EL1): a light ack-and-return.  The stub must preserve

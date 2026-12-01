@@ -57,6 +57,52 @@ struct DescriptorTablePointer {
     base: u32,
 }
 
+pub unsafe fn handoff_native(entry: u32, info: u32) -> ! {
+    let gdt = [0u64, 0x00cf_9b00_0000_ffff, 0x00cf_9300_0000_ffff];
+    let gdtr = DescriptorTablePointer {
+        limit: (size_of_val(&gdt) - 1) as u16,
+        base: gdt.as_ptr() as u32,
+    };
+    asm!(
+        "cli",
+        "cld",
+        "lgdt [eax]",
+        "mov al, 0xff",
+        "out 0x21, al",
+        "out 0xa1, al",
+        "mov eax, cr0",
+        "and eax, 0x7ffffff3",
+        "or eax, 2",
+        "mov cr0, eax",
+        "mov eax, cr4",
+        "or eax, 0x600",
+        "mov cr4, eax",
+        "call 2f",
+        "2:",
+        "pop eax",
+        ".set protected_mode_offset, 3f - 2b",
+        "lea eax, [eax + protected_mode_offset]",
+        "push 8",
+        "push eax",
+        "retf",
+        "3:",
+        "mov ax, 0x10",
+        "mov ss, ax",
+        "mov ds, ax",
+        "mov es, ax",
+        "mov fs, ax",
+        "mov gs, ax",
+        "mov eax, {magic}",
+        "mov ebx, edi",
+        "jmp edx",
+        in("eax") &gdtr,
+        in("edx") entry,
+        in("edi") info,
+        magic = const MB2_BOOTLOADER_MAGIC,
+        options(noreturn),
+    );
+}
+
 /// Enter the regular x86_64 Multiboot2 entry with the IA32 firmware exited.
 pub unsafe fn handoff(entry: u32, info: u32, page_tables: u32) -> ! {
     let gdt = [0u64, 0x00af_9b00_0000_ffff, 0x00cf_9300_0000_ffff];
