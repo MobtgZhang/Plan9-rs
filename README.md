@@ -108,21 +108,23 @@ The serial log is written to `build/<arch>/smoke-serial.log`. The four framebuff
 
 `boot-smoke` also exercises `rc` expansion, functions, here-documents, redirection, pipeline scope, exit strings and executable `#!` scripts. Its process checks cover `/proc/<pid>/ctl` debugger stops, reads of the executable image, writes to stopped processes' private text, floating-point register inheritance and isolation, `hang`, `NSAVE` and `NRSTR`, `alarm`, and note-group delivery after the group leader exits. It checks shared exit records, orphan and `RFNOWAIT` cleanup, descriptor groups, and `ORCLOSE` cleanup of `/srv`. The single-CPU EDF tests cover admission, budget exhaustion, release, deadline ordering, `extra` and `deadlinenotes` at 10 ms resolution.
 
-### Native 9front executables
+### Native Plan 9 executables
 
 ```bash
 make ARCH=x86 native-abi-smoke
 make ARCH=x86_64 native-abi-smoke
 make ARCH=aarch64 native-abi-smoke
+make ARCH=riscv64 native-abi-smoke
+make ARCH=mips64el native-abi-smoke
 make ARCH=sparc64 native-abi-smoke
 make ARCH=power64 native-abi-smoke
 ```
 
-These tests assemble and link architecture-specific fixtures and exercise native `a.out` loading, invalid entry rejection, `argc`/`argv` and `Tos`, user fault notes, positional I/O, fork isolation, `RFMEM`, shared-semaphore wakeups, and exec back into a project ELF command. The UEFI tests serve the fixtures over 9P and write to `build/<arch>/native-abi-serial.log`. The Open Firmware tests add the fixtures to a temporary boot archive and write to `build/<arch>/ofboot-serial.log`. Project ELF checks cover rendezvous value exchange, `RFREND`, semaphore counters and timeouts, and note interruption.
+These tests assemble and link architecture-specific fixtures for native `a.out` loading, invalid image rejection, `argc`/`argv`, `Tos`, and exec back into a project ELF command. The exact syscall coverage varies by fixture. The UEFI tests serve the fixtures over 9P and write to `build/<arch>/native-abi-serial.log`. The Open Firmware tests add the fixtures to a temporary boot archive and write to `build/<arch>/ofboot-serial.log`. Project ELF checks cover rendezvous value exchange, `RFREND`, semaphore counters and timeouts, and note interruption.
 
-All five native fixtures check the legacy 112-byte `_WAIT` result. The AMD64 fixture also checks `_ERRSTR`, legacy stat records, descriptor names through a mounted alias, seek offsets and errors, and the recompile diagnostics from `_WSTAT` and `_FWSTAT`. It tests `#d` descriptor reopening and shared offsets, `#d/<fd>ctl` inspection after descriptor closure and reuse, invalid and overlong `exits` strings, named failure messages through legacy `_WAIT`, `await` and `/proc/<pid>/wait`, and the distinction between 32-bit arguments and 64-bit stack slots. The AArch64 fixture negotiates 9P with `FVERSION`, mounts the resulting session with legacy `_MOUNT`, and exposes a remote file through the shared namespace.
+The IA32, AMD64, AArch64, SPARC64 and POWER64 fixtures check the legacy 112-byte `_WAIT` result. The AMD64 fixture also checks `_ERRSTR`, legacy stat records, descriptor names through a mounted alias, seek offsets and errors, and the recompile diagnostics from `_WSTAT` and `_FWSTAT`. It tests `#d` descriptor reopening and shared offsets, `#d/<fd>ctl` inspection after descriptor closure and reuse, invalid and overlong `exits` strings, named failure messages through legacy `_WAIT`, `await` and `/proc/<pid>/wait`, and the distinction between 32-bit arguments and 64-bit stack slots. The AArch64 fixture negotiates 9P with `FVERSION`, mounts the resulting session with legacy `_MOUNT`, and exposes a remote file through the shared namespace.
 
-Add `NATIVE_PLAN9_ECHO=/absolute/path/to/echo` to run an unmodified binary for the selected architecture. The IA32, AMD64 and AArch64 `/bin/echo` binaries from the 9front 12180 release images have passed. The SPARC64 and POWER64 checks use the assembly fixtures under `scripts/`.
+Add `NATIVE_PLAN9_ECHO=/absolute/path/to/echo` to run an unmodified binary for the selected architecture. The IA32, AMD64 and AArch64 `/bin/echo` binaries from the 9front 12180 release images have passed. The RISC-V64, MIPS64EL, SPARC64 and POWER64 results use the assembly fixtures under `scripts/`; they do not establish compatibility with a full upstream userland.
 
 For AMD64, set `NATIVE_PLAN9_UTILITIES=/absolute/path/to/directory` with native `cat`, `ls`, `pwd`, and `rc` executables from the same release. The test exercises 9P file and directory reads, `/proc/1/fd`, the working directory, and native `rc` startup, pipes, redirection, script arguments, standard input, and textual exit status.
 
@@ -177,7 +179,7 @@ The kernel arms a blank dump disk at boot when capacity suffices. A kernel panic
 
 ## Networking
 
-The x86_64, AArch64, RISC-V 64 and LoongArch64 QEMU targets share two PCI drivers under `source/crates/drivers/src/network/`. `etherigbe.rs` drives Intel 82540EM and follows the device split of upstream Plan 9's `sys/src/9/pc/etherigbe.c`. `ethervirtio.rs` drives modern PCI VirtIO Ethernet. The kernel exposes Ethernet queues through `#l` and `/net/etherN`. Its `#I` device follows the conversation model in upstream `sys/src/9/ip/devip.c`.
+The x86_64, AArch64, RISC-V 64 and LoongArch64 QEMU targets share two PCI drivers under `source/crates/drivers/src/network/`. `etherigbe.rs` drives Intel 82540EM, 82544GC and 82545EM models and follows the device split of upstream Plan 9's `sys/src/9/pc/etherigbe.c`. `ethervirtio.rs` drives modern PCI VirtIO Ethernet. The kernel exposes Ethernet queues through `#l` and `/net/etherN`. Its `#I` device follows the conversation model in upstream `sys/src/9/ip/devip.c`.
 
 Each bound Ethernet interface supports DHCPv4, static addresses and IPv6 SLAAC. `/net/ipifc` configures interfaces, `/net/iproute` manages longest-prefix routing and `/net/arp` lists IPv4 and IPv6 neighbors and accepts manual IPv4 entries. `iprouting 1` on an interface's `ctl` enables IPv4 and IPv6 forwarding between Ethernet interfaces. Forwarding defaults to off.
 
@@ -256,9 +258,23 @@ All eight system builds reach user-space `init` and `rc` in QEMU. `init` starts 
 
 All eight targets run the project's ELF ABI. IA32, AMD64, AArch64, SPARC64 and POWER64 also accept native Plan 9 `a.out` binaries and translate a subset of their syscalls. SPARC64 uses the 32-bit user ABI described by the Plan 9 SPARC64 toolchain sources. POWER64 uses the big-endian 64-bit ABI. Native `RFMEM` shares writable segments across separate address spaces, and each process retains its own stack. On IA32, native images and their heap must fit below `0x000a_0000`. On AArch64, the native image and heap occupy the virtual window below `0x0800_0000`. Native stacks currently use the project's mapped stack size.
 
-RISC-V 64, LoongArch64 and MIPS64EL currently use the project ELF ABI. The reference trees do not supply native `a.out` formats for RISC-V 64 or LoongArch64, and their historical MIPS format targets MIPS32. Full 9front syscall and device semantics, cross-CPU TLB shootdown, AMD64 user scheduling on application processors, SPARC64 PCI support, and hardware boot verification remain open.
+RISC-V64 also loads the 9legacy `jc`/`jl` `Y_MAGIC` format. It uses `x8` for the syscall number and return value and accepts native images and heaps below `0x0010_0000`. MIPS64EL also loads 9legacy 64-bit `N_MAGIC` images below `0x0100_0000`. Use a `.mips64` suffix when executing one: the historical little-endian 32-bit MIPS format uses the same magic but is not supported. ELF detection takes precedence over the suffix. The native fixtures exercise syscall argument widths, time and seek returns, `brk`, notify/`noted`, child waits and exec into ELF, separately from the project's ELF ABI.
 
-Native `open` and `create` validate Plan 9 mode bits. The AMD64 fixture checks `OEXEC`, rejects executable directory opens, and verifies that `ORCLOSE` removes RAM filesystem entries, environment variables, and mounted 9P files at the final close of the shared channel. An open environment descriptor retains its original environment group across `rfork`.
+LoongArch64 remains ELF-only. No native LoongArch64 ABI has been identified in the reference trees. The UEFI boot tests cover rendezvous groups, semaphore wakeups, segment attachment, fork, `RFMEM` and close-on-exec. The LoongArch64 test also checks non-executable segment faults on QEMU 11 or newer. Older QEMU releases can loop while delivering the page-not-executable exception.
+
+AMD64 schedules user processes on application processors. AMD64 and MIPS64EL invalidate changed user mappings on other CPUs before reusing frames. The AMD64 boot and native ABI tests default to four virtual CPUs and check CPU affinity, per-CPU user execution, and TLB invalidation. The native ABI test also covers a native child running on another CPU. Set `SMP=1` for a single-CPU run.
+
+The AMD64 native fixture also checks descriptor exhaustion, including local and 9P opens, atomic pipe allocation and cleanup of a failed remove-on-close create. Native `wstat` and `fwstat` reject malformed stat records before resolving the path or descriptor. Native `remove`, `wstat` and `fwstat` protect mount points from deletion and renaming while allowing those operations on ordinary children of mounted directories.
+
+On QEMU `sun4u`, SPARC64 exposes Sabre PCI configuration through `#$/pci` and CMD646 ATA PIO disks through `#S`. The loader passes supported Open Firmware `interrupt-map` entries that point directly to the Sabre interrupt controller to the kernel. For routes not described by those entries, the kernel uses the Sabre/Simba wiring and PCI pin swizzling across downstream bridges. The E1000 and modern PCI VirtIO network drivers use non-identity DMA addresses backed by the Sabre IOMMU's 8 KiB page table. VirtIO requires `VIRTIO_F_ACCESS_PLATFORM`. Both drivers report the routed INO and interrupt count in `/net/etherN/ifstats` when available. The interrupt handler acknowledges the device; packet processing still polls the queues, including when no route is available.
+
+The SPARC64 Open Firmware smoke tests check interrupts on both ATA channels, 28-bit and 48-bit LBA I/O across three drives, and persistence of writes in the host disk images. They check DHCP, ICMP, and advancing INTx counters with the emulated Intel 82540EM, 82544GC, 82545EM and modern VirtIO adapters. The 82540EM uses a direct firmware route; the other adapters exercise bridge swizzling. The PCI layer can program one device-side MSI or MSI-X vector when a host route is already installed. MSI-X validates the table and pending-bit array against the BARs and leaves the other vectors masked. These PCI helpers have mock-register tests; SPARC64 still cannot allocate or deliver MSI/MSI-X. Firmware routing and DMA on other SPARC64 host bridges, further PCI devices, full 9front syscall and device compatibility, and physical hardware validation remain open.
+
+Native `open` and `create` validate Plan 9 mode bits. The AMD64 fixture checks `OEXEC`, rejects executable directory opens, and verifies that `ORCLOSE` removes RAM filesystem entries, environment variables, and mounted 9P files at the final close of the shared channel. An open environment descriptor retains its original environment group across `rfork`. Native `pipe` reserves both descriptor slots together and returns two `-1` values when the allocation fails. Native `dup` distinguishes a full descriptor group from an invalid descriptor. Native `pread` and `pwrite` report `negative i/o offset` for signed offsets below `-1`, and `-1` uses the channel's current offset.
+
+For a non-union directory, native `pread` accepts the current directory offset, rewinds at offset zero, and rejects other offsets with `seek in directory`. The AMD64 native fixture checks this on RAM filesystem and mounted 9P directories.
+
+The `#e` environment device reports current Qid versions in `stat` and `fstat`, supports sparse writes up to 512 KiB per value, and limits each ordinary environment group to a 1 MiB budget for values, names, and entry metadata. The AMD64 native smoke test checks that `#ec` reports mode `0664`, holes read as zeros, oversized writes and quota failures report distinct errors, and truncation makes the freed space available again.
 
 ## License
 
