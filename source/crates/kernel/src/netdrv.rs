@@ -80,6 +80,9 @@ impl Link {
 
     pub fn ethernet() -> Vec<([u8; 6], Self)> {
         let mut links = Vec::new();
+        if cfg!(target_arch = "sparc64") {
+            return links;
+        }
         for device in crate::dev::pci_iter() {
             if links.len() >= 4 { break; }
             let (bus, slot, func) = (device.bus, device.dev, device.func);

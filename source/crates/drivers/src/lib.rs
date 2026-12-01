@@ -1,6 +1,7 @@
 //! Device drivers
 
 #![no_std]
+#![cfg_attr(target_arch = "sparc64", feature(asm_experimental_arch))]
 
 extern crate alloc;
 extern crate plan9_common;

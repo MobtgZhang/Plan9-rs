@@ -877,6 +877,9 @@ pub fn probe_nvme(device: &PciDeviceInfo) -> Option<Arc<dyn StorageBackend>> {
 /// Probe all storage devices on the PCI bus and return the backends.
 pub fn probe_all() -> Vec<Arc<dyn StorageBackend>> {
     let mut out = Vec::new();
+    if cfg!(target_arch = "sparc64") {
+        return out;
+    }
     if let Some(be) = probe_ata() {
         out.push(be);
     }

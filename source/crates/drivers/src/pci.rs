@@ -65,6 +65,66 @@ pub struct PciDevice {
     pub revision: u8,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct PciBarResource {
+    pub raw: u64,
+    pub size: u64,
+}
+
+impl PciDevice {
+    pub fn probe_bars(&self) -> [PciBarResource; 6] {
+        let mut bars = [PciBarResource::default(); 6];
+        if (self.class_code, self.subclass) == (6, 0) {
+            return bars;
+        }
+        let count = match pci_config_read_byte(self.bus, self.dev, self.func, 0x0e) & 0x7f {
+            0 => 6,
+            1 => 2,
+            _ => return bars,
+        };
+        let address = |reg| PciConfigAddr::new(self.bus, self.dev, self.func, reg);
+        let command = pci_config_read_word(self.bus, self.dev, self.func, 4);
+        pci_config_write_word(self.bus, self.dev, self.func, 4, command & !7);
+        let mut index = 0;
+        while index < count {
+            let register = address(0x10 + 4 * index as u8);
+            let original = pci_config_read(register);
+            let io = original & 1 != 0;
+            let wide = !io && original & 6 == 4;
+            if wide && index + 1 == count {
+                break;
+            }
+            let high = address(0x14 + 4 * index as u8);
+            let original_high = if wide { pci_config_read(high) } else { 0 };
+            pci_config_write(register, u32::MAX);
+            if wide {
+                pci_config_write(high, u32::MAX);
+            }
+            let mask = pci_config_read(register);
+            let mask_high = if wide { pci_config_read(high) } else { 0 };
+            pci_config_write(register, original);
+            if wide {
+                pci_config_write(high, original_high);
+            }
+            let address_mask = if io { !3 } else { !15 };
+            let size = if wide {
+                (u64::from(mask_high) << 32 | u64::from(mask & address_mask)).wrapping_neg()
+            } else if io && mask & 0xffff_0000 == 0 {
+                u64::from(((mask & address_mask) as u16).wrapping_neg())
+            } else {
+                u64::from((mask & address_mask).wrapping_neg())
+            };
+            bars[index] = PciBarResource {
+                raw: u64::from(original_high) << 32 | u64::from(original),
+                size,
+            };
+            index += if wide { 2 } else { 1 };
+        }
+        pci_config_write_word(self.bus, self.dev, self.func, 4, command);
+        bars
+    }
+}
+
 /// PCI capability list structure
 #[derive(Debug, Clone)]
 pub struct PciCapability {
@@ -131,14 +191,13 @@ pub(crate) fn dma_address(physical: u64) -> u64 {
     physical
 }
 
-/// Read PCI configuration dword
 #[cfg(any(
     target_arch = "aarch64",
     target_arch = "riscv64",
     target_arch = "loongarch64",
     target_arch = "mips64"
 ))]
-pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
+fn ecam_config_addr(addr: PciConfigAddr) -> u64 {
     // aarch64/riscv64/loongarch64 have no port I/O: read through the MMIO
     // ECAM window.  QEMU aarch64 virt exposes the Enhanced Configuration
     // Access at VIRT_PCIE_ECAM = 0x40_1000_0000, QEMU riscv64 virt at
@@ -157,8 +216,12 @@ pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
     let dev  = ((a >> 11) & 0x1F) as u64;
     let func = ((a >> 8) & 0x07) as u64;
     let off  = (a & 0xFC) as u64;
-    let p = ECAM + (bus << 20) + (dev << 15) + (func << 12) + off;
-    unsafe { core::ptr::read_volatile(mmio_address(p) as *const u32) }
+    mmio_address(ECAM + (bus << 20) + (dev << 15) + (func << 12) + off)
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64"))]
+pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
+    unsafe { core::ptr::read_volatile(ecam_config_addr(addr) as *const u32) }
 }
 
 /// Read PCI configuration dword
@@ -186,21 +249,7 @@ pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
     target_arch = "mips64"
 ))]
 pub fn pci_config_write(addr: PciConfigAddr, val: u32) {
-    #[cfg(target_arch = "aarch64")]
-    const ECAM: u64 = 0x40_1000_0000;
-    #[cfg(target_arch = "riscv64")]
-    const ECAM: u64 = 0x3000_0000;
-    #[cfg(target_arch = "loongarch64")]
-    const ECAM: u64 = 0x2000_0000;
-    #[cfg(target_arch = "mips64")]
-    const ECAM: u64 = 0x1a00_0000;
-    let a = addr.0;
-    let bus  = ((a >> 16) & 0xFF) as u64;
-    let dev  = ((a >> 11) & 0x1F) as u64;
-    let func = ((a >> 8) & 0x07) as u64;
-    let off  = (a & 0xFC) as u64;
-    let p = ECAM + (bus << 20) + (dev << 15) + (func << 12) + off;
-    unsafe { core::ptr::write_volatile(mmio_address(p) as *mut u32, val) }
+    unsafe { core::ptr::write_volatile(ecam_config_addr(addr) as *mut u32, val) }
 }
 
 /// Write PCI configuration dword
@@ -217,13 +266,41 @@ pub fn pci_config_write(addr: PciConfigAddr, val: u32) {
     crate::plan9_arch::hal::outl(PCI_CONFIG_DATA, val);
 }
 
-#[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+#[cfg(target_arch = "sparc64")]
+const SABRE_CONFIG: u64 = 0x01fe_0100_0000;
+
+#[cfg(target_arch = "sparc64")]
+fn sabre_config_addr(addr: PciConfigAddr) -> u64 {
+    SABRE_CONFIG + u64::from(addr.0 & 0x00ff_ffff)
+}
+
+#[cfg(target_arch = "sparc64")]
+pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
+    let value: u64;
+    unsafe {
+        core::arch::asm!("lduwa [{addr}] 0x1d, {value}",
+            addr = in(reg) sabre_config_addr(addr), value = out(reg) value,
+            options(nostack, preserves_flags));
+    }
+    value as u32
+}
+
+#[cfg(target_arch = "sparc64")]
+pub fn pci_config_write(addr: PciConfigAddr, val: u32) {
+    unsafe {
+        core::arch::asm!("stwa {value}, [{addr}] 0x1d",
+            addr = in(reg) sabre_config_addr(addr), value = in(reg) u64::from(val),
+            options(nostack, preserves_flags));
+    }
+}
+
+#[cfg(target_arch = "powerpc64")]
 pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
     let _ = addr.0;
     u32::MAX
 }
 
-#[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+#[cfg(target_arch = "powerpc64")]
 pub fn pci_config_write(_addr: PciConfigAddr, _val: u32) {}
 
 /// Read PCI vendor/device ID
@@ -232,26 +309,58 @@ pub fn pci_vendor_id(bus: u8, dev: u8, func: u8) -> u32 {
     pci_config_read(addr)
 }
 
-/// Read PCI configuration word
-pub fn pci_config_read_word(bus: u8, dev: u8, func: u8, reg: u8) -> u16 {
-    let addr = PciConfigAddr::new(bus, dev, func, reg);
-    (pci_config_read(addr) >> ((reg & 2) * 8)) as u16
+macro_rules! config_access {
+    ($read:ident, $write:ident, $width:ty, $mask:literal, $in:ident, $out:ident, $load:literal, $store:literal) => {
+        pub fn $read(bus: u8, dev: u8, func: u8, reg: u8) -> $width {
+            let address = PciConfigAddr::new(bus, dev, func, reg);
+            let offset = reg & $mask;
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                use crate::plan9_arch::hal::{outl, $in};
+                outl(PCI_CONFIG_ADDR, address.0);
+                $in(PCI_CONFIG_DATA + u16::from(offset))
+            }
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64"))]
+            unsafe { core::ptr::read_volatile((ecam_config_addr(address) + u64::from(offset)) as *const $width) }
+            #[cfg(target_arch = "sparc64")]
+            {
+                let value: u64;
+                unsafe {
+                    core::arch::asm!($load, addr = in(reg) sabre_config_addr(address) + u64::from(offset),
+                        value = out(reg) value, options(nostack, preserves_flags));
+                }
+                value as $width
+            }
+            #[cfg(target_arch = "powerpc64")]
+            { let _ = (address, offset); <$width>::MAX }
+        }
+
+        pub fn $write(bus: u8, dev: u8, func: u8, reg: u8, value: $width) {
+            let address = PciConfigAddr::new(bus, dev, func, reg);
+            let offset = reg & $mask;
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                use crate::plan9_arch::hal::{outl, $out};
+                outl(PCI_CONFIG_ADDR, address.0);
+                $out(PCI_CONFIG_DATA + u16::from(offset), value);
+            }
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64"))]
+            unsafe { core::ptr::write_volatile((ecam_config_addr(address) + u64::from(offset)) as *mut $width, value) };
+            #[cfg(target_arch = "sparc64")]
+            unsafe {
+                core::arch::asm!($store, addr = in(reg) sabre_config_addr(address) + u64::from(offset),
+                    value = in(reg) u64::from(value), options(nostack, preserves_flags));
+            }
+            #[cfg(target_arch = "powerpc64")]
+            let _ = (address, offset, value);
+        }
+    };
 }
 
-/// Read PCI configuration byte
-pub fn pci_config_read_byte(bus: u8, dev: u8, func: u8, reg: u8) -> u8 {
-    let addr = PciConfigAddr::new(bus, dev, func, reg);
-    (pci_config_read(addr) >> ((reg & 3) * 8)) as u8
-}
-
-/// Write PCI configuration word
-pub fn pci_config_write_word(bus: u8, dev: u8, func: u8, reg: u8, val: u16) {
-    let addr = PciConfigAddr::new(bus, dev, func, reg);
-    let current = pci_config_read(addr);
-    let shift = (reg & 2) * 8;
-    let new_val = (current & !(0xFFFF << shift)) | ((val as u32) << shift);
-    pci_config_write(addr, new_val);
-}
+config_access!(pci_config_read_byte, pci_config_write_byte, u8, 3, inb, outb,
+    "lduba [{addr}] 0x1d, {value}", "stba {value}, [{addr}] 0x1d");
+config_access!(pci_config_read_word, pci_config_write_word, u16, 2, inw, outw,
+    "lduha [{addr}] 0x1d, {value}", "stha {value}, [{addr}] 0x1d");
 
 // ============================================================================
 // PCI Device Header
@@ -359,7 +468,10 @@ impl PciHeader {
 
 /// PCI device iterator
 pub struct PciDeviceIter {
-    current_bus: u8,
+    buses: [u8; 256],
+    seen: [bool; 256],
+    bus_count: usize,
+    current_bus: usize,
     current_dev: u8,
     current_func: u8,
     done: bool,
@@ -367,7 +479,12 @@ pub struct PciDeviceIter {
 
 impl PciDeviceIter {
     pub fn new() -> Self {
+        let mut seen = [false; 256];
+        seen[0] = true;
         Self {
+            buses: [0; 256],
+            seen,
+            bus_count: 1,
             current_bus: 0,
             current_dev: 0,
             current_func: 0,
@@ -381,15 +498,27 @@ impl PciDeviceIter {
     /// iterate all eight functions explicitly.
     fn next_internal(&mut self) -> Option<PciDevice> {
         while !self.done {
-            let vendor = pci_vendor_id(self.current_bus, self.current_dev, self.current_func);
+            let bus = self.buses[self.current_bus];
+            let vendor = pci_vendor_id(bus, self.current_dev, self.current_func) as u16;
 
-            if vendor != 0xFFFFFFFF && vendor != 0 {
-                let header = PciHeader::read(
-                    self.current_bus, self.current_dev, self.current_func
-                );
+            if vendor != u16::MAX && vendor != 0 {
+                let header = PciHeader::read(bus, self.current_dev, self.current_func);
+
+                if header.class_code == class::BRIDGE && header.subclass == 4 && header.header_type() == 1 {
+                    let numbers = pci_config_read(PciConfigAddr::new(bus, self.current_dev, self.current_func, 0x18));
+                    let secondary = (numbers >> 8) as u8;
+                    let subordinate = (numbers >> 16) as u8;
+                    if numbers as u8 == bus && secondary > bus && secondary <= subordinate
+                        && !self.seen[usize::from(secondary)]
+                    {
+                        self.seen[usize::from(secondary)] = true;
+                        self.buses[self.bus_count] = secondary;
+                        self.bus_count += 1;
+                    }
+                }
 
                 let device = PciDevice {
-                    bus: self.current_bus,
+                    bus,
                     dev: self.current_dev,
                     func: self.current_func,
                     vendor_id: header.vendor_id,
@@ -417,10 +546,9 @@ impl PciDeviceIter {
             if self.current_dev < 31 {
                 self.current_dev += 1;
             } else {
-                // QEMU q35 exposes all devices on bus 0.  Scan only bus 0 so
-                // the boot-time PCI walk is bounded and does not probe empty
-                // buses through the legacy CF8/CFC config mechanism.
-                self.done = true;
+                self.current_dev = 0;
+                self.current_bus += 1;
+                self.done = self.current_bus == self.bus_count;
             }
         }
     }
