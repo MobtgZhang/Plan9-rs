@@ -4,7 +4,9 @@ A reimplementation of the Plan 9 operating system in Rust.
 
 ## Supported Architectures
 
-Plan 9 Rust boots through UEFI into the graphical `rc` shell on x86_64, AArch64, RISC-V 64, LoongArch64, and little-endian MIPS64 (Loongson 3A4000 on QEMU `loongson3-virt`). The `x86` boot target starts the x86_64 system from 32-bit UEFI firmware. `i386`, `i486`, `i586`, and `i686` are aliases for that boot target.
+Plan 9 Rust boots through UEFI into `rc` on x86_64, IA32, AArch64, RISC-V 64, LoongArch64, and little-endian MIPS64 (Loongson 3A4000 on QEMU `loongson3-virt`). `x86` builds the 32-bit kernel and user programs. `x86-native`, `i386`, `i486`, `i586`, and `i686` select the same build. `x86-compat` uses IA32 firmware to start the AMD64 system.
+
+SPARC64 (`sparc64`) and big-endian POWER64 (`power64`) boot the shared Rust kernel through Open Firmware and run `init` and `rc` in QEMU. SPARC64 uses OpenBIOS on `sun4u` and 8 KiB user pages. POWER64 uses SLOF on `pseries` and 4 KiB user pages. The Open Firmware builds use a serial console and a RAM root filesystem.
 
 The boot menu uses UEFI Graphics Output Protocol (GOP). After exiting UEFI boot services, the kernel draws directly into the linear framebuffer handed over by the loader; it does not call GOP again. The x86_64, RISC-V, and LoongArch QEMU configurations use VGA devices. AArch64 uses `ramfb` and presents the same graphical console without relying on PC VGA text memory.
 
@@ -30,7 +32,7 @@ These screenshots show `uname` running in the graphical `rc` console after booti
 - The Rust toolchain in `source/rust-toolchain.toml` and the bare-metal targets `x86_64-unknown-none`, `aarch64-unknown-none`, `riscv64imac-unknown-none-elf`, and `loongarch64-unknown-none`.
 - The additional loader targets `i686-unknown-uefi`, `x86_64-unknown-uefi`, `aarch64-unknown-uefi`, and `riscv64gc-unknown-none-elf`. The RISC-V kernel and user programs use the soft-float `riscv64imac` target, and the loader uses `riscv64gc`. LoongArch uses `loongarch64-unknown-none` for both.
 - A host C toolchain and the cross compilers `aarch64-linux-gnu-gcc`, `riscv64-linux-gnu-gcc`, and `loongarch64-linux-gnu-gcc` for the corresponding kernel entry assembly.
-- MIPS64EL uses the in-tree `source/mips64el-plan9.json` target and the toolchain's `rust-src` component.
+- IA32 and MIPS64EL use the in-tree `source/i686-plan9.json` and `source/mips64el-plan9.json` targets and the toolchain's `rust-src` component.
 - GNU Make and the ISO packaging tools `xorriso`, `mkfs.vfat` (dosfstools), `mcopy` and `mmd` (mtools), and `cpio`.
 - The matching `qemu-system-<arch>` binary and OVMF or EDK2 firmware. Override the firmware path with `UEFI_FW_<arch>` when it is not at a default location in `Makefile`. For split firmware images, also set `UEFI_VARS_<arch>`; the RISC-V launcher requires both images.
 - Python 3 for the QEMU smoke test.
@@ -49,13 +51,14 @@ make ARCH=mips64el iso
 make check-all
 ```
 
-Each ISO is written to `build/<arch>/plan9.iso`. The MIPS64EL build also leaves the bootable FAT32 ESP at `build/mips64el/esp.img`. `make check-all` checks the kernel, init, and user commands for all five bare-metal targets and checks the IA32 UEFI loader.
+Each ISO is written to `build/<arch>/plan9.iso`. The MIPS64EL build also leaves the bootable FAT32 ESP at `build/mips64el/esp.img`. `make check-all` checks the kernel, init, and user commands for all eight system targets, plus the IA32 UEFI loader. `ofboot-smoke` builds and runs the corresponding Open Firmware loader.
 
 ### Boot in QEMU
 
 ```bash
 make ARCH=x86_64 run          # Graphical window
-make ARCH=x86 run             # 32-bit UEFI firmware with an x86_64 CPU
+make ARCH=x86 run            # Native 32-bit kernel and userspace
+make ARCH=x86-compat run     # IA32 firmware starts the AMD64 system
 make ARCH=aarch64 run-console # Interactive serial console
 make ARCH=riscv64 run-serial  # Serial output in build/riscv64/serial.log
 make ARCH=mips64el run-console SMP=4
@@ -63,17 +66,33 @@ make ARCH=mips64el run-console SMP=4
 
 The run targets rebuild and boot the selected image. At the `root@plan9:/usr/root>` prompt, run `help` to list the shell built-ins and available commands.
 
-For `ARCH=x86`, install the loader target with `rustup target add i686-unknown-uefi --toolchain nightly`. Make uses `curl`, `bzip2`, and `sha256sum` to fetch and verify the pinned IA32 OVMF code and variables images distributed with QEMU. Use `UEFI_FW_x86` and `UEFI_VARS_x86` to point to a local split firmware pair. The older `UEFI_FW_i386` and `UEFI_VARS_i386` names also work. QEMU uses `qemu-system-x86_64` with four CPUs by default. `BOOTIA32.EFI` runs in 32-bit firmware and switches to long mode before starting the x86_64 kernel. All aliases use the same CPU requirements: long mode, NX, RDTSCP, and 1 GiB pages. `uname` reports `x86` for this firmware boot path and `x86_64` for `ARCH=x86_64`. `$cputype` describes the user-space ABI and is `amd64` on both paths.
+For `ARCH=x86`, install the loader target with `rustup target add i686-unknown-uefi --toolchain nightly`. Make uses `curl`, `bzip2`, and `sha256sum` to fetch and verify the pinned IA32 OVMF code and variables images distributed with QEMU. Use `UEFI_FW_x86` and `UEFI_VARS_x86` to point to a local split firmware pair. The older `UEFI_FW_i386` and `UEFI_VARS_i386` names also work. The native target runs on `qemu-system-i386 -cpu qemu32`, and `$cputype` is `386`. The `x86-compat` launcher uses `qemu-system-x86_64`, requires long mode, NX, RDTSCP and 1 GiB pages, and sets `$cputype` to `amd64`.
 
 On MIPS64EL, QEMU attaches the ESP as a VirtIO block device and loads `EFI/BOOT/BOOTMIPS.EFI` through the [Loongson community UEFI firmware](https://github.com/loongson-community/firmware-nonfree/tree/main/uefi/loongson3-virt). Make downloads the pinned `bios_loongson3.bin` and verifies its SHA-256 digest. Set `UEFI_FW_mips64el=/path/to/bios_loongson3.bin` to use an existing image. The launcher defaults to four CPUs and multi-threaded TCG. Set `SMP=1` for single-CPU debugging. Use the serial menu keys `1` for Terminal, `2` for verbose Terminal, or `3` for CPU server. Both serial input and the VirtIO keyboard work at the kernel shell.
 
 The MIPS64EL kernel uses four-level software page tables to fill the CPU's TLB. Multiple CPUs run user processes in parallel and share a ticket lock for kernel entry. The hardware configuration documented here is the QEMU `loongson3-virt` machine.
 
+### IA32 boot probe and Open Firmware tests
+
+```bash
+make ARCH=x86-probe boot-smoke
+make ARCH=sparc64 ofboot-smoke
+make ARCH=power64 ofboot-smoke
+```
+
+The standalone IA32 probe boots an ELF32 image through `BOOTIA32.EFI` under `qemu-system-i386 -cpu qemu32`. After `ExitBootServices`, it reports conventional RAM below 4 GiB over COM1, enables non-PAE paging, and verifies repeated PIT interrupts. It then creates a separate address space and enters ring 3. The probe verifies a return from `int 0x40`, rejects access to supervisor memory and writes to read-only code, and faults on an unmapped stack guard page. The ISO is `build/x86-probe/plan9.iso`.
+
+The Rust Open Firmware loader aligns the usable RAM ranges, reserves the loader, stack and initial archive, and verifies the big-endian `init` and `rc` ELFs. The smoke test reads the boot-information block from guest physical memory and checks firmware page claim and release, the hardware clock, and the serial console. After handoff it checks `init`, `rc`, `uname`, redirection, a 3,000-line pipeline, user memory permissions, asynchronous notes and timer preemption, debugger writes to child executable pages, and floating-point state across fork and exec. SPARC64 also tests isolation of invalid user register-window spill addresses. `make ARCH=<arch> ofboot` builds `build/<arch>/plan9-ofboot.elf` and `build/<arch>/rootfs.cpio` with nightly `rust-src` and `rust-lld`. The tests require the corresponding QEMU binary and firmware files.
+
 ### Login environment
 
-`init` starts `rc -l`. The shell runs `/rc/lib/rcmain`, which sources `/rc/bin/termrc` and changes to the account's home. It then sources `$home/lib/profile` if present. The image includes profiles for `/usr/root` and `/usr/glenda`. Use `path=(. /bin)` to set the command search path and `env` or `ls /env` to view the current environment.
+`init` starts `rc -l`. The Rust shell runs `/rc/lib/login`, which sources `/rc/bin/termrc` and changes to the account's home. It then sources `$home/lib/profile` if present. Native Plan 9 `rc` starts with `/rc/lib/rcmain` and uses the same login script. The image includes profiles for `/usr/root` and `/usr/glenda`. Use `path=(. /bin)` to set the command search path and `env` or `ls /env` to view the current environment.
 
 Plan 9 environment variables are files in `/env`. `rc` stores lists as NUL-terminated words. A plain `fork` shares the environment group. In `rc`, `rfork e` copies the current group into a private one, and `rfork E` replaces it with an empty group. The machine-wide environment `#ec` is readable by all users and writable by the host owner.
+
+`rfork m` restricts new mounts and direct `#` device attachments in the namespace. The pipe, descriptor, environment, console and process devices remain available. Existing namespace bindings remain accessible, and the restriction is inherited when copying or replacing the namespace.
+
+The `#d` device lists a data entry and a `ctl` entry for each open descriptor. Opening a data entry shares the original channel and file offset. Reading a `ctl` entry reports the current descriptor's access mode, device, Qid, I/O unit, offset and path. For example, `cat '#d/7ctl' <[7]/dev/cons` inspects the descriptor created by the redirection. The read-only `/proc/<pid>/fd` file reports the target process's working directory followed by its open descriptors in the same format. Both UEFI and Open Firmware boot tests exercise these interfaces, including reading a process's own report.
 
 ## QEMU Smoke Tests
 
@@ -89,11 +108,31 @@ The serial log is written to `build/<arch>/smoke-serial.log`. The four framebuff
 
 `boot-smoke` also exercises `rc` expansion, functions, here-documents, redirection, pipeline scope, exit strings and executable `#!` scripts. Its process checks cover `/proc/<pid>/ctl` debugger stops, reads of the executable image, writes to stopped processes' private text, floating-point register inheritance and isolation, `hang`, `NSAVE` and `NRSTR`, `alarm`, and note-group delivery after the group leader exits. It checks shared exit records, orphan and `RFNOWAIT` cleanup, descriptor groups, and `ORCLOSE` cleanup of `/srv`. The single-CPU EDF tests cover admission, budget exhaustion, release, deadline ordering, `extra` and `deadlinenotes` at 10 ms resolution.
 
-`mount-smoke` publishes connected channels through `/srv`, closes the original descriptors, and mounts a 9P2000 test server. TCP multiplexes path walks for `open`, `create`, `remove`, `stat`, `wstat`, `list`, `chdir`, `bind` and `unmount`. It also multiplexes shared-fid clones for open, regular-file I/O, direct and union directory reads, `LIST` and descriptor metadata. The test server reorders `Rwalk`, `Ropen` and I/O replies, holds a union directory read until another process issues an independent request, delays `Rclunk` and checks fid cleanup after `Rflush`. Tests cover shared offsets, interrupted requests, partial reads and disconnect with outstanding readers. Session setup, mount negotiation, executable loading, and the legacy path-based permission calls still use synchronous device calls. Non-TCP transports use serial I/O. See `build/<arch>/mount-serial.log`.
+### Native 9front executables
+
+```bash
+make ARCH=x86 native-abi-smoke
+make ARCH=x86_64 native-abi-smoke
+make ARCH=aarch64 native-abi-smoke
+make ARCH=sparc64 native-abi-smoke
+make ARCH=power64 native-abi-smoke
+```
+
+These tests assemble and link architecture-specific fixtures and exercise native `a.out` loading, invalid entry rejection, `argc`/`argv` and `Tos`, user fault notes, positional I/O, fork isolation, `RFMEM`, shared-semaphore wakeups, and exec back into a project ELF command. The UEFI tests serve the fixtures over 9P and write to `build/<arch>/native-abi-serial.log`. The Open Firmware tests add the fixtures to a temporary boot archive and write to `build/<arch>/ofboot-serial.log`. Project ELF checks cover rendezvous value exchange, `RFREND`, semaphore counters and timeouts, and note interruption.
+
+All five native fixtures check the legacy 112-byte `_WAIT` result. The AMD64 fixture also checks `_ERRSTR`, legacy stat records, descriptor names through a mounted alias, seek offsets and errors, and the recompile diagnostics from `_WSTAT` and `_FWSTAT`. It tests `#d` descriptor reopening and shared offsets, `#d/<fd>ctl` inspection after descriptor closure and reuse, invalid and overlong `exits` strings, named failure messages through legacy `_WAIT`, `await` and `/proc/<pid>/wait`, and the distinction between 32-bit arguments and 64-bit stack slots. The AArch64 fixture negotiates 9P with `FVERSION`, mounts the resulting session with legacy `_MOUNT`, and exposes a remote file through the shared namespace.
+
+Add `NATIVE_PLAN9_ECHO=/absolute/path/to/echo` to run an unmodified binary for the selected architecture. The IA32, AMD64 and AArch64 `/bin/echo` binaries from the 9front 12180 release images have passed. The SPARC64 and POWER64 checks use the assembly fixtures under `scripts/`.
+
+For AMD64, set `NATIVE_PLAN9_UTILITIES=/absolute/path/to/directory` with native `cat`, `ls`, `pwd`, and `rc` executables from the same release. The test exercises 9P file and directory reads, `/proc/1/fd`, the working directory, and native `rc` startup, pipes, redirection, script arguments, standard input, and textual exit status.
+
+The pipe checks exercise full-duplex `pipe()` and `#|`, separate device attachments, duplicate descriptors, buffered reads after peer closure, EOF, reopening mounted endpoints, note interruption, and backpressure with 64 KiB atomic writes. `wstat` and `fwstat` on either endpoint set the flow control limit for both directions. The default is 256 KiB. The `errstr` check covers process-local error strings, UTF-8 truncation, blocking syscall failures, and preservation of the error string after a successful wait for a child with a negative exit status.
+
+`mount-smoke` publishes connected channels through `/srv`, closes the original descriptors, and mounts a 9P2000 test server. TCP and local pipe mounts share asynchronous version negotiation, authentication and attach. They multiplex path walks, fid clones, regular-file I/O, directory reads, metadata, and `chmod` and `chown`. `exec` reads an image or script from the mount and installs the new address space when its process resumes. The TCP test reorders replies, overlaps a union directory read with another request, and checks fid cleanup after `Rflush`. It also interrupts a remote mount target's `Twalk`, then retries the mount and opens a file through it. The pipe test reorders authentication and read replies, runs a script and interpreter from the same mount, and checks that an interrupted `exec` flushes its read before clunking the fid and returning to the old program. See `build/<arch>/mount-serial.log` and `build/<arch>/smoke-serial.log`.
 
 `make ARCH=<arch> rc-diff RC_REFERENCE=/path/to/plan9port/bin/rc` compares stdout and success/failure for 138 cases against plan9port `rc -Y`. Cases cover subscript and expansion order, word adjacency, control-flow syntax, globbing, quoting, redirection and explicit backquote separators, including empty and Unicode separators.
 
-Noninteractive `rc` executes complete commands as it reads them, preserving multiline constructs and here-documents without buffering the entire script. Script input files use `OCEXEC`; the smoke test checks that successful `exec` closes marked channels, including duplicates, without closing ordinary channels or affecting a parent's copied descriptor group. A failed `exec` leaves marked descriptors open.
+Noninteractive `rc` executes complete commands as it reads them, preserving multiline constructs and here-documents without buffering the entire script. Script input descriptors use `OCEXEC`. The smoke test checks that successful `exec` closes marked descriptors and preserves their unmarked duplicates, ordinary descriptors, and the parent's separate descriptor table. A failed `exec` leaves marked descriptors open.
 
 ### Authentication and Crash Recovery
 
@@ -176,10 +215,14 @@ Packet filters, RUDP and GRE currently support IPv4. IPv6 uses automatic Neighbo
 
 | Architecture | Kernel physical base | Boot and memory layout |
 | --- | --- | --- |
-| x86_64 | `0x0020_0000` | The loader passes Multiboot2 information; the kernel establishes PML4 paging. |
+| IA32 | `0x0400_0000` | IA32 UEFI loads ELF32. The kernel uses non-PAE page tables and a PIT timer. |
+| x86_64 | `0x0400_0000` | The loader passes Multiboot2 information; the kernel establishes PML4 paging. |
 | AArch64 | `0x4020_0000` | TTBR0/TTBR1 translation, with device mappings for low MMIO addresses. |
 | RISC-V 64 | `0x8100_0000` | The kernel starts in supervisor mode and uses Sv39 paging. |
 | LoongArch64 | `0x0020_0000` | Direct-mapped windows cover early kernel and device access; page tables support user processes. |
+| MIPS64EL | `0x0020_0000` | Kernel segment mapping and software-managed user TLB. |
+| SPARC64 | `0x0100_0000` | OpenBIOS starts the `sun4u` loader, which hands over to the kernel and its 8 KiB user pages. |
+| POWER64 | `0x0100_0000` | SLOF starts the `pseries` loader, which hands over to the big-endian ELFv2 kernel and its hashed MMU. |
 
 On x86_64, early boot installs the IDT and PIC with interrupts masked. The kernel enables timer and keyboard interrupts after scheduler and device initialization.
 
@@ -191,6 +234,8 @@ scripts/               Build launchers and QEMU smoke tests
 source/
   build_tool/          Build, root filesystem, and image orchestration
   uefiboot/            UEFI loader, GOP menu, and kernel handoff
+  ia32boot/            Native IA32 protected-mode entry
+  ofboot/              SPARC64 and POWER64 Open Firmware entries
   crates/
     arch/              Architecture-specific operations and the HAL
     common/            Shared types, errors, and synchronization primitives
@@ -207,9 +252,13 @@ build/                 Local build products and QEMU output
 
 ## Development Status
 
-All six UEFI boot targets reach user-space `init` and `rc` in QEMU. `init` starts `/rc/bin/rc` and respawns it when it exits. The shell supports command lists, pipelines, and input and output redirection. Commands are installed under `/bin`, with `rc` also available at `/rc/bin/rc`.
+All eight system builds reach user-space `init` and `rc` in QEMU. `init` starts `/rc/bin/rc` and respawns it when it exits. The shell supports command lists, pipelines, and input and output redirection. Commands are installed under `/bin`, with `rc` also available at `/rc/bin/rc`.
 
-The project includes synchronization primitives, a device filesystem, network and storage drivers, and host-side tests. The QEMU smoke test covers the boot-to-shell path; it does not imply that all drivers or commands are validated on physical hardware.
+All eight targets run the project's ELF ABI. IA32, AMD64, AArch64, SPARC64 and POWER64 also accept native Plan 9 `a.out` binaries and translate a subset of their syscalls. SPARC64 uses the 32-bit user ABI described by the Plan 9 SPARC64 toolchain sources. POWER64 uses the big-endian 64-bit ABI. Native `RFMEM` shares writable segments across separate address spaces, and each process retains its own stack. On IA32, native images and their heap must fit below `0x000a_0000`. On AArch64, the native image and heap occupy the virtual window below `0x0800_0000`. Native stacks currently use the project's mapped stack size.
+
+RISC-V 64, LoongArch64 and MIPS64EL currently use the project ELF ABI. The reference trees do not supply native `a.out` formats for RISC-V 64 or LoongArch64, and their historical MIPS format targets MIPS32. Full 9front syscall and device semantics, cross-CPU TLB shootdown, AMD64 user scheduling on application processors, SPARC64 PCI support, and hardware boot verification remain open.
+
+Native `open` and `create` validate Plan 9 mode bits. The AMD64 fixture checks `OEXEC`, rejects executable directory opens, and verifies that `ORCLOSE` removes RAM filesystem entries, environment variables, and mounted 9P files at the final close of the shared channel. An open environment descriptor retains its original environment group across `rfork`.
 
 ## License
 
