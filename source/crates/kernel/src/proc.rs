@@ -562,6 +562,9 @@ pub struct SavedUserFrame {
     pub pc: u64,
     pub sstatus: u64,
     pub sp: u64,
+    pub ie: u64,
+    pub cause: u64,
+    pub tval: u64,
 }
 
 /// LoongArch64 trap frame: `x[i]` = register $r(i+1), so x[2] = $r3 (the
@@ -591,10 +594,27 @@ pub struct SavedUserFrame {
     pub status: u64,
     pub hi: u64,
     pub lo: u64,
+    pub cause: u64,
+    pub badvaddr: u64,
+    pub tlbvirt: u64,
+}
+
+impl SavedUserFrame {
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) const ELF_NOTE_SIZE: usize = core::mem::offset_of!(Self, ie);
+    #[cfg(target_arch = "mips64")]
+    pub(crate) const ELF_NOTE_SIZE: usize = core::mem::offset_of!(Self, cause);
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "mips64")))]
+    pub(crate) const ELF_NOTE_SIZE: usize = core::mem::size_of::<Self>();
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) const PROC_REGS_SIZE: usize = core::mem::offset_of!(Self, simd);
+    #[cfg(not(target_arch = "aarch64"))]
+    pub(crate) const PROC_REGS_SIZE: usize = Self::ELF_NOTE_SIZE;
 }
 
 #[cfg(target_arch = "mips64")]
-const _: () = assert!(core::mem::size_of::<SavedUserFrame>() == 288);
+const _: () = assert!(core::mem::size_of::<SavedUserFrame>() == 312);
 
 #[cfg(target_arch = "mips64")]
 impl SavedUserFrame {
@@ -699,6 +719,22 @@ impl SavedUserFrame {
     pub fn restore_mode_from(&mut self, original: &Self) {
         const CCR: u64 = 0xff << 32;
         self.status = (self.status & CCR) | (original.status & !CCR);
+    }
+}
+
+impl SavedUserFrame {
+    pub(crate) fn set_abi_ret(&mut self, _native: bool, value: u64) {
+        #[cfg(target_arch = "mips64")]
+        if _native {
+            self.gpr[1] = value;
+            return;
+        }
+        #[cfg(target_arch = "riscv64")]
+        if _native {
+            self.x[8] = value;
+            return;
+        }
+        self.set_ret(value);
     }
 }
 
@@ -916,6 +952,17 @@ impl Fgrp {
         -1
     }
 
+    pub(crate) fn alloc_fd_pair(&self, pair: [Box<dyn Chan>; 2]) -> Option<[i32; 2]> {
+        let pair = pair.map(SharedChan::wrap);
+        let mut channels = self.channels.lock();
+        let mut free = channels.iter().enumerate().filter_map(|(index, entry)| entry.is_none().then_some(index));
+        let slots = [free.next()?, free.next()?];
+        for (slot, channel) in slots.into_iter().zip(pair) {
+            channels[slot] = Some(Descriptor { channel, close_on_exec: false });
+        }
+        Some(slots.map(|slot| slot as i32))
+    }
+
     /// Get channel by file descriptor
     pub fn get_channel(&self, fd: i32) -> Option<Box<dyn Chan>> {
         self.channels.lock().get(fd as usize)?.as_ref().map(|entry| entry.channel.dup())
@@ -950,22 +997,20 @@ impl Fgrp {
         true
     }
 
-    /// Duplicate a file descriptor.  Returns the new fd number, or -1 if the
-    /// source descriptor is invalid.  If `newfd` is supplied, that slot is
-    /// used; otherwise the first free descriptor is allocated.
-    pub fn dup(&self, fd: i32, newfd: i32) -> Option<i32> {
+    /// Duplicate a file descriptor into `newfd` or the first free slot.
+    pub fn dup(&self, fd: i32, newfd: i32) -> Result<i32> {
         let mut channels = self.channels.lock();
-        let source = channels.get(fd as usize)?.as_ref()?;
+        let source = channels.get(fd as usize).and_then(Option::as_ref).ok_or(Error::Ebadfd)?;
         let slot = match newfd {
-            -1 => channels.iter().position(Option::is_none)?,
+            -1 => channels.iter().position(Option::is_none).ok_or(Error::Enofd)?,
             0.. if (newfd as usize) < channels.len() => newfd as usize,
-            _ => return None,
+            _ => return Err(Error::Ebadfd),
         };
         let duplicate = Descriptor { channel: source.channel.dup(), close_on_exec: false };
         let old = channels[slot].replace(duplicate);
         drop(channels);
         drop(old);
-        Some(slot as i32)
+        Ok(slot as i32)
     }
 
     /// Close all file descriptors
@@ -1195,10 +1240,14 @@ pub enum Error {
     Einval,
     /// I/O error
     Eio,
+    Enomem,
+    Etoobig,
     Ebadfd,
+    Enofd,
     Eagain,
     Eintr,
     Eisdir,
+    Edirseek,
     Enegoff,
     Eisstream,
     /// Permission denied

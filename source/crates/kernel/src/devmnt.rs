@@ -1172,10 +1172,16 @@ impl PendingData {
         } else {
             None
         };
+        let first_poll = self.offset.is_none();
         let Some(offset) = self.acquire()? else { return Ok(false) };
         let offset = offset.checked_add(self.done as u64).ok_or(Error::Einval)?;
         let mut dir = self.fid.directory.lock();
-        dir.seek(offset)?;
+        if first_poll && offset == 0 {
+            *dir = Directory::default();
+        }
+        dir.seek(offset).map_err(|error| {
+            if proc.native_plan9 && !self.names { crate::syscall::Error::Edirseek } else { error.into() }
+        })?;
         if let Some(reply) = reply {
             dir.accept(read_payload(&reply, self.count)?, device, self.names)?;
         }
@@ -1354,6 +1360,23 @@ fn decode_wstat(stat: &[u8], device: usize) -> Result<DirEntry, Error> {
         return Err(Error::Einval);
     }
     decode_stat(&mut fields, device)
+}
+
+pub(crate) fn validate_wstat_record(stat: &[u8]) -> Result<(), Error> {
+    let mut record = Decoder::new(stat);
+    let length = record.u16()?;
+    stat_fields(record.take(usize::from(length))?)?;
+    if !record.done() {
+        return Err(Error::Einval);
+    }
+    Ok(())
+}
+
+pub(crate) fn check_mount_wstat(chan: &Chan, stat: &[u8]) -> crate::syscall::Result<()> {
+    if chan.flag & dev::MOUNT_POINT != 0 && !decode_wstat(stat, chan.dev)?.name.is_empty() {
+        return Err(crate::syscall::Error::Eismtpt);
+    }
+    Ok(())
 }
 
 fn permission_stat(record: &[u8], device: usize) -> Result<DirEntry, Error> {
@@ -1652,7 +1675,7 @@ impl PendingConnect {
         }
         let channel = connected_channel(session.clone(), self.number, self.kind, &reply?)?;
         let value = match self.operation.take().ok_or(Error::Ebadfd)? {
-            ConnectOperation::Auth => crate::vfs::alloc_fd(channel)? as usize,
+            ConnectOperation::Auth => crate::vfs::alloc_device_channel(proc, channel, false)? as usize,
             ConnectOperation::Mount { target, flags, auth: _auth } => {
                 crate::vfs::replace_mount(channel, target, flags)?;
                 0

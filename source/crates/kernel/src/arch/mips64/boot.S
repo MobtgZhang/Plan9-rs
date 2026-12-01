@@ -50,7 +50,7 @@ mips_trap_entry:
     dsll $27, $27, 17
     daddu $sp, $sp, $27
 1:
-    daddiu $sp, $sp, -288
+    daddiu $sp, $sp, -320
     sd $26, 232($sp)
     .irp reg,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,28,30,31
     sd $\reg, (8*\reg)($sp)
@@ -65,6 +65,12 @@ mips_trap_entry:
     sd $26, 272($sp)
     mflo $26
     sd $26, 280($sp)
+    mfc0 $26, $13
+    sd $26, 288($sp)
+    dmfc0 $26, $8
+    sd $26, 296($sp)
+    dmfc0 $26, $10
+    sd $26, 304($sp)
     lw $26, 264($sp)
     li $27, -32
     and $26, $26, $27

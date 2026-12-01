@@ -98,6 +98,7 @@ pub mod qidtype {
 
 /// Channel - represents an open file or device
 pub(crate) const CREATED_OPEN: u32 = 1 << 31;
+pub(crate) const MOUNT_POINT: u32 = 1 << 30;
 
 pub struct Chan {
     /// Device type
@@ -473,6 +474,7 @@ pub enum Error {
     Eperm,
     /// Out of memory
     Enomem,
+    Etoobig,
     /// Bad address
     Ebadaddr,
     /// Bad path
@@ -513,6 +515,7 @@ impl Error {
             Error::Enoent => -12,
             Error::Eperm => -6,
             Error::Enomem => -2,
+            Error::Etoobig => -35,
             Error::Ebadaddr => -1,
             Error::Ebadpath => -1,
             Error::Enospace => -1,

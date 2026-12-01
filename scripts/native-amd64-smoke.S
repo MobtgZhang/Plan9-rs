@@ -165,6 +165,17 @@
     call alias_stat
     leaq seek_phase(%rip), %rbx
     call seek_errors
+    leaq dir_read_phase(%rip), %rbx
+    leaq local_directory(%rip), %rdi
+    call directory_reads
+    leaq remote_directory(%rip), %rdi
+    call directory_reads
+    leaq wstat_phase(%rip), %rbx
+    call malformed_wstat
+    leaq alias_phase(%rip), %rbx
+    call mount_point_mutations
+    leaq pipe_phase(%rip), %rbx
+    call pipe_exhaustion
     leaq fd_phase(%rip), %rbx
     call descriptor_device
     leaq open_mode_phase(%rip), %rbx
@@ -176,6 +187,8 @@
     leaq env_orclose(%rip), %rdi
     call remove_on_close
     call env_group_close
+    leaq env_metadata_phase(%rip), %rbx
+    call env_metadata
 
     leaq segment_phase(%rip), %rbx
     movq $0, 8(%rsp)
@@ -781,6 +794,10 @@ positioned_io:
     leaq patch(%rip), %rax
     movq %rax, 16(%rsp)
     movq $2, 24(%rsp)
+    movq $-2, 32(%rsp)
+    call9 51
+    leaq negative_offset_error(%rip), %rdi
+    call check_error
     movq $1, 32(%rsp)
     call9 51
     cmpq $2, %rax
@@ -788,6 +805,10 @@ positioned_io:
     leaq 16(%r14), %rax
     movq %rax, 16(%rsp)
     movq $1, 24(%rsp)
+    movq $-2, 32(%rsp)
+    call9 50
+    leaq negative_offset_error(%rip), %rdi
+    call check_error
     movq $2, 32(%rsp)
     call9 50
     cmpq $1, %rax
@@ -795,7 +816,8 @@ positioned_io:
     cmpb $'Y', 16(%r14)
     jne fail
     movq $4, 24(%rsp)
-    call9 15
+    movq $-1, 32(%rsp)
+    call9 50
     cmpq $4, %rax
     jne fail
     cmpw $0x5861, 16(%r14)
@@ -1057,6 +1079,136 @@ env_group_close:
     addq $32, %rsp
     ret
 
+env_metadata:
+    subq $64, %rsp
+    leaq env_config(%rip), %rax
+    movq %rax, 8(%rsp)
+    leaq 16(%r14), %rax
+    movq %rax, 16(%rsp)
+    movq $128, 24(%rsp)
+    call9 42
+    testq %rax, %rax
+    jle fail
+    cmpl $0664, 37(%r14)
+    jne fail
+    leaq env_dir(%rip), %rax
+    movq %rax, 8(%rsp)
+    call9 42
+    testq %rax, %rax
+    jle fail
+    movl 25(%r14), %eax
+    movl %eax, 56(%rsp)
+    leaq env_first(%rip), %rax
+    movq %rax, 8(%rsp)
+    movq $2, 16(%rsp)
+    movq $0666, 24(%rsp)
+    call9 22
+    testq %rax, %rax
+    js fail
+    movq %rax, 40(%rsp)
+    movq %rax, 8(%rsp)
+    leaq patch(%rip), %rax
+    movq %rax, 16(%rsp)
+    movq $1, 24(%rsp)
+    movq $524287, 32(%rsp)
+    call9 51
+    cmpq $1, %rax
+    jne fail
+    movq $524288, 32(%rsp)
+    call9 51
+    leaq env_size_error(%rip), %rdi
+    call check_error
+    leaq 16(%r14), %rax
+    movq %rax, 16(%rsp)
+    movq $2, 24(%rsp)
+    movq $524286, 32(%rsp)
+    call9 50
+    cmpq $2, %rax
+    jne fail
+    cmpw $0x5800, 16(%r14)
+    jne fail
+    movq $128, 24(%rsp)
+    call9 43
+    testq %rax, %rax
+    jle fail
+    cmpl $1, 25(%r14)
+    jne fail
+    cmpq $524288, 49(%r14)
+    jne fail
+    leaq env_dir(%rip), %rax
+    movq %rax, 8(%rsp)
+    call9 42
+    testq %rax, %rax
+    jle fail
+    movl 56(%rsp), %eax
+    addl $2, %eax
+    cmpl %eax, 25(%r14)
+    jne fail
+    leaq env_second(%rip), %rax
+    movq %rax, 8(%rsp)
+    movq $2, 16(%rsp)
+    movq $0666, 24(%rsp)
+    call9 22
+    testq %rax, %rax
+    js fail
+    movq %rax, 48(%rsp)
+    movq %rax, 8(%rsp)
+    leaq patch(%rip), %rax
+    movq %rax, 16(%rsp)
+    movq $1, 24(%rsp)
+    movq $524287, 32(%rsp)
+    call9 51
+    leaq env_quota_error(%rip), %rdi
+    call check_error
+    leaq env_first(%rip), %rax
+    movq %rax, 8(%rsp)
+    movq $0x10, 16(%rsp)
+    call9 14
+    testq %rax, %rax
+    js fail
+    movq %rax, 8(%rsp)
+    call9 4
+    testq %rax, %rax
+    jne fail
+    movq 40(%rsp), %rax
+    movq %rax, 8(%rsp)
+    leaq 16(%r14), %rax
+    movq %rax, 16(%rsp)
+    movq $128, 24(%rsp)
+    call9 43
+    testq %rax, %rax
+    jle fail
+    cmpl $2, 25(%r14)
+    jne fail
+    cmpq $0, 49(%r14)
+    jne fail
+    call9 4
+    testq %rax, %rax
+    jne fail
+    movq 48(%rsp), %rax
+    movq %rax, 8(%rsp)
+    leaq patch(%rip), %rax
+    movq %rax, 16(%rsp)
+    movq $1, 24(%rsp)
+    call9 51
+    cmpq $1, %rax
+    jne fail
+    call9 4
+    testq %rax, %rax
+    jne fail
+    leaq env_first(%rip), %rax
+    movq %rax, 8(%rsp)
+    call9 25
+    testq %rax, %rax
+    jne fail
+    leaq env_second(%rip), %rax
+    movq %rax, 8(%rsp)
+    call9 25
+    testq %rax, %rax
+    jne fail
+    addq $64, %rsp
+    ret
+
 check_error:
     cmpq $-1, %rax
     jne fail
@@ -1116,6 +1268,152 @@ alias_stat:
     addq $32, %rsp
     ret
 
+malformed_wstat:
+    subq $32, %rsp
+    leaq missing(%rip), %rax
+    movq %rax, 8(%rsp)
+    leaq rename_stat(%rip), %rax
+    movq %rax, 16(%rsp)
+    movq $2, 24(%rsp)
+    call9 44
+    leaq malformed_stat_error(%rip), %rdi
+    call check_error
+    leaq 384(%r14), %rdi
+    leaq rename_stat(%rip), %rsi
+    movl $rename_stat_size, %ecx
+    rep movsb
+    movw $0xffff, 425(%r14)
+    leaq 384(%r14), %rax
+    movq %rax, 16(%rsp)
+    movq $rename_stat_size, 24(%rsp)
+    call9 44
+    leaq malformed_stat_error(%rip), %rdi
+    call check_error
+    movq $9999, 8(%rsp)
+    call9 45
+    leaq malformed_stat_error(%rip), %rdi
+    call check_error
+    addq $32, %rsp
+    ret
+
+mount_point_mutations:
+    subq $32, %rsp
+    leaq alias_file(%rip), %rax
+    movq %rax, 8(%rsp)
+    call9 25
+    leaq mount_point_error(%rip), %rdi
+    call check_error
+    leaq rename_stat(%rip), %rax
+    movq %rax, 16(%rsp)
+    movq $rename_stat_size, 24(%rsp)
+    call9 44
+    leaq mount_point_error(%rip), %rdi
+    call check_error
+    movq $0, 16(%rsp)
+    call9 14
+    testq %rax, %rax
+    js fail
+    movq %rax, 8(%rsp)
+    leaq rename_stat(%rip), %rax
+    movq %rax, 16(%rsp)
+    call9 45
+    leaq mount_point_error(%rip), %rdi
+    call check_error
+    call9 4
+    testq %rax, %rax
+    jne fail
+    leaq mount_child(%rip), %rax
+    movq %rax, 8(%rsp)
+    call9 44
+    cmpq $rename_stat_size, %rax
+    jne fail
+    leaq renamed_child(%rip), %rax
+    movq %rax, 8(%rsp)
+    call9 25
+    testq %rax, %rax
+    jne fail
+    addq $32, %rsp
+    ret
+
+pipe_exhaustion:
+    pushq %r15
+    subq $432, %rsp
+    xorl %r15d, %r15d
+    movq $1, 8(%rsp)
+    movq $-1, 16(%rsp)
+pipe_fill:
+    call9 5
+    testq %rax, %rax
+    js pipe_full
+    cmpq $100, %r15
+    jae fail
+    movl %eax, 32(%rsp,%r15,4)
+    incq %r15
+    jmp pipe_fill
+pipe_full:
+    testq %r15, %r15
+    je fail
+    leaq fd_full_error(%rip), %rdi
+    call check_error
+    movq $-2, 16(%rsp)
+    call9 5
+    leaq descriptor_closed(%rip), %rdi
+    call check_error
+    movq $0, 16(%rsp)
+    leaq local_file(%rip), %rax
+    movq %rax, 8(%rsp)
+    call9 14
+    leaq fd_full_error(%rip), %rdi
+    call check_error
+    leaq remote_file(%rip), %rax
+    movq %rax, 8(%rsp)
+    call9 14
+    leaq fd_full_error(%rip), %rdi
+    call check_error
+    leaq exhausted_create(%rip), %rax
+    movq %rax, 8(%rsp)
+    movq $0x41, 16(%rsp)
+    movq $0666, 24(%rsp)
+    call9 22
+    leaq fd_full_error(%rip), %rdi
+    call check_error
+    leaq exhausted_create(%rip), %rax
+    movq %rax, 8(%rsp)
+    movq $0, 16(%rsp)
+    call9 14
+    leaq missing_file_error(%rip), %rdi
+    call check_error
+    movl 28(%rsp,%r15,4), %eax
+    movq %rax, 8(%rsp)
+    call9 4
+    testq %rax, %rax
+    jne fail
+    movq $0, 24(%rsp)
+    leaq 24(%rsp), %rax
+    movq %rax, 8(%rsp)
+    call9 21
+    leaq fd_full_error(%rip), %rdi
+    call check_error
+    cmpq $-1, 24(%rsp)
+    jne fail
+    movq $1, 8(%rsp)
+    movq $-1, 16(%rsp)
+    call9 5
+    cmpl 28(%rsp,%r15,4), %eax
+    jne fail
+pipe_release:
+    decq %r15
+    movl 32(%rsp,%r15,4), %eax
+    movq %rax, 8(%rsp)
+    call9 4
+    testq %rax, %rax
+    jne fail
+    testq %r15, %r15
+    jne pipe_release
+    addq $432, %rsp
+    popq %r15
+    ret
+
 seek_errors:
     subq $40, %rsp
     leaq directory(%rip), %rax
@@ -1168,6 +1466,50 @@ seek_errors:
     addq $40, %rsp
     ret
 
+directory_reads:
+    subq $48, %rsp
+    movq %rdi, 8(%rsp)
+    movq $0, 16(%rsp)
+    call9 14
+    testq %rax, %rax
+    js fail
+    movq %rax, %r15
+    movq %r15, 8(%rsp)
+    leaq 256(%r14), %rax
+    movq %rax, 16(%rsp)
+    movq $128, 24(%rsp)
+    movq $-1, 32(%rsp)
+    call9 50
+    testq %rax, %rax
+    jle fail
+    movq %rax, 40(%rsp)
+    leaq 384(%r14), %rax
+    movq %rax, 16(%rsp)
+    movq $1, 32(%rsp)
+    call9 50
+    leaq directory_pread_error(%rip), %rdi
+    call check_error
+    movq 40(%rsp), %rax
+    movq %rax, 32(%rsp)
+    call9 50
+    testq %rax, %rax
+    js fail
+    movq $0, 32(%rsp)
+    call9 50
+    cmpq 40(%rsp), %rax
+    jne fail
+    leaq 256(%r14), %rsi
+    leaq 384(%r14), %rdi
+    movq %rax, %rcx
+    repe cmpsb
+    jne fail
+    movq %r15, 8(%rsp)
+    call9 4
+    testq %rax, %rax
+    jne fail
+    addq $48, %rsp
+    ret
+
 fail:
     andq $-16, %rsp
     subq $48, %rsp
@@ -1199,10 +1541,35 @@ remote_orclose:
     .asciz "/tmp/native/orclose"
 env_orclose:
     .asciz "/env/native_orclose"
+env_dir:
+    .asciz "/env"
+env_config:
+    .asciz "#ec/cputype"
+env_first:
+    .asciz "/env/native_first"
+env_second:
+    .asciz "/env/native_second"
+env_size_error:
+    .asciz "read or write too large"
+env_quota_error:
+    .asciz "out of memory"
 alias_file:
     .ascii "/tmp/"
 alias_name:
     .asciz "native-alias"
+mount_point_error:
+    .asciz "is a mount point"
+mount_child:
+    .asciz "/tmp/native-mount-target/inside"
+renamed_child:
+    .asciz "/tmp/native-mount-source/renamed"
+rename_stat:
+    .short rename_stat_size - 2
+    .fill 39, 1, 0xff
+    .short 7
+    .ascii "renamed"
+    .short 0, 0, 0
+    .set rename_stat_size, . - rename_stat
 directory:
     .asciz "/tmp/native"
 fd_data:
@@ -1218,6 +1585,12 @@ descriptor_permission:
     .asciz "permission denied"
 descriptor_closed:
     .asciz "fd out of range or not open"
+fd_full_error:
+    .asciz "no free file descriptors"
+exhausted_create:
+    .asciz "/tmp/native-exhausted-create"
+missing_file_error:
+    .asciz "file does not exist"
 old_wstat_error:
     .asciz "old wstat system call - recompile"
 old_fwstat_error:
@@ -1226,6 +1599,14 @@ negative_offset_error:
     .asciz "negative i/o offset"
 directory_seek_error:
     .asciz "file is a directory"
+directory_pread_error:
+    .asciz "seek in directory"
+malformed_stat_error:
+    .asciz "malformed stat buffer"
+local_directory:
+    .asciz "/tmp/native-mount-source"
+remote_directory:
+    .asciz "/tmp/native"
 bad_argument_error:
     .asciz "bad arg in system call"
 exec_directory_error:
@@ -1257,10 +1638,18 @@ alias_phase:
     .asciz "native AMD64 fstat namespace name failed\n"
 seek_phase:
     .asciz "native AMD64 directory or pipe seek failed\n"
+dir_read_phase:
+    .asciz "native AMD64 directory pread failed\n"
+wstat_phase:
+    .asciz "native AMD64 malformed wstat validation failed\n"
+pipe_phase:
+    .asciz "native AMD64 pipe descriptor exhaustion failed\n"
 fd_phase:
     .asciz "native AMD64 descriptor device failed\n"
 open_mode_phase:
     .asciz "native AMD64 open mode or remove-on-close failed\n"
+env_metadata_phase:
+    .asciz "native AMD64 environment metadata or quota failed\n"
 local_io_phase:
     .asciz "native AMD64 local positioned I/O failed\n"
 remote_io_phase:

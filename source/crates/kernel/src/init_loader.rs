@@ -53,7 +53,7 @@ static NATIVE_TEXT_AVAILABLE: core::sync::atomic::AtomicBool =
 pub(crate) fn native_text_available() -> bool {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     return NATIVE_TEXT_AVAILABLE.load(core::sync::atomic::Ordering::Relaxed);
-    #[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+    #[cfg(any(target_arch = "powerpc64", target_arch = "sparc64", target_arch = "riscv64", target_arch = "mips64"))]
     true
 }
 
@@ -641,10 +641,7 @@ unsafe fn map_user_frame(
 
 /// Sv39 variant: three table levels (root VA[38:30] → mid VA[29:21] →
 /// leaf table VA[20:12]).  The root may hold kernel entries copied by
-/// `copy_kernel_pml4_into` — a user page that lands in a root slot
-/// holding a kernel *block* descriptor (R/W/X set) replaces it, which
-/// never happens because user VA (≥ USER_LOAD_BASE = 1 GiB) always maps
-/// to root indices the kernel half leaves empty.
+/// `copy_kernel_pml4_into`; user mappings must not replace kernel leaves.
 #[cfg(target_arch = "riscv64")]
 unsafe fn map_user_frame(
     pml4: PhysAddr,
@@ -661,7 +658,8 @@ unsafe fn map_user_frame(
 
     let root_base = pml4.as_u64();
     let root_e = read_pte(root_base, root_idx);
-    let mid_phys = if root_e & PTE_PRESENT != 0 && !is_block_desc(root_e) {
+    let mid_phys = if root_e & PTE_PRESENT != 0 {
+        if is_block_desc(root_e) { return None; }
         // Sv39 PTE: PPN = PA >> 12, stored at bits [53:10].
         ((root_e >> 10) << 12) & 0x000F_FFFF_FFFF_F000
     } else {
@@ -671,7 +669,8 @@ unsafe fn map_user_frame(
     };
 
     let mid_e = read_pte(mid_phys, mid_idx);
-    let leaf_phys = if mid_e & PTE_PRESENT != 0 && !is_block_desc(mid_e) {
+    let leaf_phys = if mid_e & PTE_PRESENT != 0 {
+        if is_block_desc(mid_e) { return None; }
         ((mid_e >> 10) << 12) & 0x000F_FFFF_FFFF_F000
     } else {
         let new = alloc_pte_page(pml4)?;
@@ -679,6 +678,9 @@ unsafe fn map_user_frame(
         new
     };
 
+    const SV39_USER: u64 = 1 << 4;
+    let old = read_pte(leaf_phys, leaf_idx);
+    if old & (PTE_PRESENT | SV39_USER) == PTE_PRESENT { return None; }
     let descriptor = ((page.address().as_u64() >> 12) << 10) | leaf_flags(flags);
     map_owned_page(pml4, leaf_phys, leaf_idx, vaddr, page, descriptor);
     Some(())
@@ -730,6 +732,59 @@ pub unsafe fn write_pte(table: u64, index: usize, val: u64) {
     core::ptr::write_volatile(ptr.add(index), val);
 }
 
+#[cfg(target_arch = "riscv64")]
+unsafe fn copy_riscv_low_kernel_mapping(source: u64, root: PhysAddr) -> Option<()> {
+    use crate::plan9native::{IMAGE_LIMIT, TEXT_BASE};
+
+    const SV39_USER: u64 = 1 << 4;
+    const MIDDLE_SHIFT: u32 = 21;
+    let middle = alloc_pte_page(root)?;
+    let block_page = |entry: u64, offset: u64| entry + ((offset >> PAGE_SHIFT) << 10);
+    for middle_index in 0..512 {
+        let base = (middle_index as u64) << MIDDLE_SHIFT;
+        let entry = if is_block_desc(source) {
+            block_page(source, base)
+        } else {
+            read_pte(table_address(source), middle_index)
+        };
+        if entry & PTE_PRESENT == 0 || entry & SV39_USER != 0 {
+            continue;
+        }
+        let block = is_block_desc(entry);
+        if block && !(base < IMAGE_LIMIT && TEXT_BASE < base + (1 << MIDDLE_SHIFT)) {
+            write_pte(middle, middle_index, entry);
+            continue;
+        }
+        let mut private_leaf = None;
+        for leaf_index in 0..512 {
+            let offset = (leaf_index as u64) << PAGE_SHIFT;
+            let value = if block {
+                if (TEXT_BASE..IMAGE_LIMIT).contains(&(base + offset)) {
+                    continue;
+                }
+                block_page(entry, offset)
+            } else {
+                read_pte(table_address(entry), leaf_index)
+            };
+            if value & (PTE_PRESENT | SV39_USER) != PTE_PRESENT {
+                continue;
+            }
+            let leaf = match private_leaf {
+                Some(leaf) => leaf,
+                None => {
+                    let leaf = alloc_pte_page(root)?;
+                    write_pte(middle, middle_index, ((leaf >> PAGE_SHIFT) << 10) | PTE_MID_FLAGS);
+                    private_leaf = Some(leaf);
+                    leaf
+                }
+            };
+            write_pte(leaf, leaf_index, value);
+        }
+    }
+    write_pte(root.as_u64(), 0, ((middle >> PAGE_SHIFT) << 10) | PTE_MID_FLAGS);
+    Some(())
+}
+
 /// Copy the kernel PML4 mappings from the boot PML4 to the new PML4.
 ///
 /// The kernel's low identity mapping (0..1 GiB, PDPT slot 0) is preserved so
@@ -748,10 +803,8 @@ pub unsafe fn copy_kernel_pml4_into(new_pml4: PhysAddr) -> Option<()> {
 
     #[cfg(target_arch = "riscv64")]
     {
-        // Sv39 root table.  The boot root carries every kernel mapping as
-        // 1 GiB block descriptors:
-        //   * root index 0        — low-GiB device blocks (16550A UART at
-        //                           0x1000_0000, PCIe ECAM at 0x3000_0000)
+        // Sv39 root table. The boot root carries the kernel mappings at:
+        //   * root index 0        — low-GiB device blocks and native image window
         //   * root indices 2..=5  — RAM identity blocks
         //   * root indices 256..  — the high-half direct-map window
         // Root indices 1..=255 cover the *user* region (exec images from
@@ -768,7 +821,11 @@ pub unsafe fn copy_kernel_pml4_into(new_pml4: PhysAddr) -> Option<()> {
             if v & PTE_PRESENT == 0 {
                 continue;
             }
-            if i >= 1 && i < 256 && !is_block_desc(v) {
+            if i == 0 {
+                copy_riscv_low_kernel_mapping(v, new_pml4)?;
+                continue;
+            }
+            if i < 256 && !is_block_desc(v) {
                 continue;
             }
             write_pte(dst, i, v);
@@ -1137,7 +1194,7 @@ pub unsafe fn copy_user_mappings(parent: &crate::proc::Proc, child_pml4: PhysAdd
                 let vaddr = ((root_idx as u64) << 30)
                     | ((mid_idx as u64) << 21)
                     | ((leaf_idx as u64) << 12);
-                if vaddr < USER_LOAD_BASE || crate::usersegment::is_attached(parent, vaddr) {
+                if crate::usersegment::is_attached(parent, vaddr) {
                     continue;
                 }
 

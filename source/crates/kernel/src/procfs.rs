@@ -1002,12 +1002,7 @@ impl ProcFsDev {
     }
 
     fn register_size() -> usize {
-        use crate::proc::SavedUserFrame;
-
-        #[cfg(target_arch = "aarch64")]
-        { core::mem::offset_of!(SavedUserFrame, simd) }
-        #[cfg(not(target_arch = "aarch64"))]
-        { core::mem::size_of::<SavedUserFrame>() }
+        crate::proc::SavedUserFrame::PROC_REGS_SIZE
     }
 
     fn check_kernel_context(target: &crate::proc::Proc) -> Result<(), DevError> {

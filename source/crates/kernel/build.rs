@@ -25,7 +25,7 @@ fn main() {
 
     let arch_name = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     println!("cargo:rustc-check-cfg=cfg(plan9_aout)");
-    if matches!(arch_name.as_str(), "x86" | "x86_64" | "aarch64" | "powerpc64" | "sparc64") {
+    if matches!(arch_name.as_str(), "x86" | "x86_64" | "aarch64" | "riscv64" | "mips64" | "powerpc64" | "sparc64") {
         println!("cargo:rustc-cfg=plan9_aout");
     }
     let ld = manifest_dir.join(format!("kernel-{arch_name}.ld"));

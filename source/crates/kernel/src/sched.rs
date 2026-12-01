@@ -939,7 +939,7 @@ impl Scheduler {
             // fork syscall return point with RAX = 0.
             if let Some(parent_frame) = p.user_frame {
                 let mut child_frame = parent_frame;
-                child_frame.set_ret(0);
+                child_frame.set_abi_ret(p.native_plan9, 0);
                 proc.user_frame = Some(child_frame);
                 #[cfg(not(target_arch = "aarch64"))]
                 proc.user_fp.data.copy_from_slice(&p.user_fp.data);

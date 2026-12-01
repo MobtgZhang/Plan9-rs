@@ -560,6 +560,7 @@ impl PathLookup {
                     self.missing_name = Some(name.as_bytes().to_vec());
                     return Ok(Some(parent));
                 };
+                candidate.flag &= !dev::MOUNT_POINT;
                 if let Some(walk) = asynchronous.then(|| crate::devmnt::PendingWalk::new(&candidate)).flatten() {
                     self.pending = Some((candidate, walk));
                     continue;
@@ -906,7 +907,7 @@ impl crate::proc::Chan for DevChanAdapter {
         if offset == 0 {
             self.set_offset(0);
         } else if offset != self.chan.offset {
-            return Err(crate::proc::Error::Einval);
+            return Err(crate::proc::Error::Edirseek);
         }
         self.read_directory(buf, false)
     }
@@ -926,6 +927,8 @@ impl crate::proc::Chan for DevChanAdapter {
             Ok(count) => Ok(count),
             Err(DevError::Eintr) => Err(crate::proc::Error::Eintr),
             Err(DevError::Eagain) => Err(crate::proc::Error::Eagain),
+            Err(DevError::Enomem) => Err(crate::proc::Error::Enomem),
+            Err(DevError::Etoobig) => Err(crate::proc::Error::Etoobig),
             Err(_) => Err(crate::proc::Error::Eio),
         }
     }
@@ -1010,16 +1013,8 @@ fn fgrp() -> Option<&'static mut crate::proc::Fgrp> {
         .map(|b| b.as_mut())
 }
 
-pub(crate) fn alloc_fd(chan: Chan) -> Result<i32, VfsError> {
-    alloc_device_channel(chan, false)
-}
-
-fn alloc_device_channel(chan: Chan, close_on_exec: bool) -> Result<i32, VfsError> {
-    alloc_device_channel_in(fgrp().ok_or(VfsError::Eperm)?, chan, close_on_exec)
-}
-
-pub(crate) fn alloc_device_channel_in(group: &crate::proc::Fgrp, chan: Chan, close_on_exec: bool) -> Result<i32, VfsError> {
-    alloc_channel_in(group, DevChanAdapter::new(chan).into_file(), close_on_exec)
+pub(crate) fn alloc_device_channel(proc: &crate::proc::Proc, chan: Chan, close_on_exec: bool) -> crate::syscall::Result<i32> {
+    alloc_channel(proc, DevChanAdapter::new(chan).into_file(), close_on_exec)
 }
 
 pub(crate) fn fd_channel(fd: i32) -> Option<alloc::boxed::Box<dyn crate::proc::Chan>> {
@@ -1126,12 +1121,15 @@ impl PendingPath {
                             if let Some(name) = &missing_name {
                                 create_on(&mut local, name, clean_mode, *perm)?;
                             }
-                            return finish_local_create(local, clean_mode, directory, close_on_exec, proc.native_plan9)
+                            return finish_local_create(proc, local, clean_mode, directory, close_on_exec)
                                 .map(|fd| Some(fd as usize));
                         }
                     }
                 }
                 PathOperation::Remove => {
+                    if proc.native_plan9 && chan.flag & dev::MOUNT_POINT != 0 {
+                        return Err(Error::Eismtpt);
+                    }
                     match crate::devmnt::PendingOpen::start_operation(chan, crate::devmnt::FidOperation::Remove) {
                         Ok(pending) => self.mutation = Some(pending),
                         Err(mut local) => {
@@ -1191,7 +1189,7 @@ impl PendingPath {
                     if proc.native_plan9 && clean_mode & 3 == OEXEC && chan.qid.type_ & dev::qidtype::DIR != 0 {
                         return Err(Error::Eexecdir);
                     }
-                    if let Some(fd) = open_special(&chan, clean_mode, close_on_exec, proc.native_plan9)? {
+                    if let Some(fd) = open_special(proc, &chan, clean_mode, close_on_exec)? {
                         return Ok(Some(fd as usize));
                     }
                     self.opening = Some(DirectoryOpens::new(chan, clean_mode as u8, clean_mode == 0, proc.native_plan9));
@@ -1211,6 +1209,9 @@ impl PendingPath {
                     }
                 }
                 PathOperation::Wstat(stat) => {
+                    if proc.native_plan9 {
+                        crate::devmnt::check_mount_wstat(&chan, stat)?;
+                    }
                     self.io = crate::devmnt::PendingIo::wstat(&chan, stat)?;
                     if self.io.is_none() {
                         crate::devmnt::wstat(&mut chan, stat)?;
@@ -1236,8 +1237,7 @@ impl PendingPath {
             let Some(chan) = mutation.open_channel(proc.has_pending_signals())? else { return Ok(None) };
             return match self.operation {
                 PathOperation::Create { mode, .. } => {
-                    let group = proc.fgrp.as_deref().ok_or(Error::Eperm)?;
-                    Ok(Some(alloc_device_channel_in(group, chan, mode & OCEXEC != 0)? as usize))
+                    Ok(Some(alloc_device_channel(proc, chan, mode & OCEXEC != 0)? as usize))
                 }
                 PathOperation::Remove => Ok(Some(0)),
                 _ => Err(Error::Eio),
@@ -1256,8 +1256,7 @@ impl PendingPath {
                 } else {
                     opened.pop().ok_or(Error::Eio)?.into_file()
                 };
-                let group = proc.fgrp.as_deref().ok_or(Error::Eperm)?;
-                return Ok(Some(alloc_channel_in(group, channel, mode & OCEXEC != 0)? as usize));
+                return Ok(Some(alloc_channel(proc, channel, mode & OCEXEC != 0)? as usize));
             }
             self.listing = Some(ListNames { directories: opened.into_iter(), pending: None, copied: 0 });
         }
@@ -1291,16 +1290,16 @@ fn root_acl(proc: &crate::proc::Proc, mut chan: Chan, uid: u32, bits: u32, query
     Ok(0)
 }
 
-fn open_special(chan: &Chan, mode: u32, close_on_exec: bool, native: bool) -> crate::syscall::Result<Option<i32>> {
+fn open_special(proc: &crate::proc::Proc, chan: &Chan, mode: u32, close_on_exec: bool) -> crate::syscall::Result<Option<i32>> {
     if let Some(image) = crate::procfs::open_exec_image(chan, mode) {
-        return Ok(Some(alloc_device_channel(image.map_err(VfsError::from_dev_error)?, close_on_exec)?));
+        return alloc_device_channel(proc, image.map_err(VfsError::from_dev_error)?, close_on_exec).map(Some);
     }
     if crate::devfd::is_descriptor(chan) {
-        return Ok(Some(alloc_channel(crate::devfd::reopen(chan, mode, native)?, close_on_exec)?));
+        return alloc_channel(proc, crate::devfd::reopen(chan, mode, proc.native_plan9)?, close_on_exec).map(Some);
     }
     if crate::devsrv::is_service(chan) {
         let published = crate::devsrv::open_service(chan, mode as u8).map_err(VfsError::from_dev_error)?;
-        return Ok(Some(alloc_channel(published, close_on_exec)?));
+        return alloc_channel(proc, published, close_on_exec).map(Some);
     }
     Ok(None)
 }
@@ -1322,7 +1321,12 @@ impl DirectoryOpens {
             None
         };
         let union = entries.is_some();
-        let channels = entries.map_or_else(|| vec![chan], |entries| entries.into_iter().map(|entry| entry.root).collect());
+        let mount_point = chan.flag & dev::MOUNT_POINT;
+        let channels = entries.map_or_else(|| vec![chan], |entries| entries.into_iter().map(|entry| {
+            let mut root = entry.root;
+            root.flag |= mount_point;
+            root
+        }).collect());
         Self { channels: channels.into_iter(), opened: Vec::new(), active: None, mode, union, native }
     }
 
@@ -1412,13 +1416,15 @@ impl Drop for ListNames {
     }
 }
 
-fn alloc_channel(chan: alloc::boxed::Box<dyn crate::proc::Chan>, close_on_exec: bool) -> Result<i32, VfsError> {
-    alloc_channel_in(fgrp().ok_or(VfsError::Eperm)?, chan, close_on_exec)
-}
-
-fn alloc_channel_in(group: &crate::proc::Fgrp, chan: alloc::boxed::Box<dyn crate::proc::Chan>, close_on_exec: bool) -> Result<i32, VfsError> {
+fn alloc_channel(proc: &crate::proc::Proc, chan: alloc::boxed::Box<dyn crate::proc::Chan>, close_on_exec: bool) -> crate::syscall::Result<i32> {
+    use crate::syscall::Error;
+    let group = proc.fgrp.as_deref().ok_or(Error::Eperm)?;
     let fd = group.alloc_fd_with_exec_mode(chan, close_on_exec);
-    if fd < 0 { Err(VfsError::Enomem) } else { Ok(fd) }
+    if fd < 0 {
+        Err(if proc.native_plan9 { Error::Enofd } else { Error::Enomem })
+    } else {
+        Ok(fd)
+    }
 }
 
 struct UnionCursor {
@@ -1586,12 +1592,12 @@ impl crate::proc::Chan for UnionDirectory {
     }
 }
 
-fn finish_local_create(mut chan: Chan, mode: u32, directory: bool, close_on_exec: bool, native: bool) -> crate::syscall::Result<i32> {
+fn finish_local_create(proc: &crate::proc::Proc, mut chan: Chan, mode: u32, directory: bool, close_on_exec: bool) -> crate::syscall::Result<i32> {
     if !directory && crate::devfd::is_descriptor(&chan) {
-        return Ok(alloc_channel(crate::devfd::reopen(&chan, mode, native)?, close_on_exec)?);
+        return alloc_channel(proc, crate::devfd::reopen(&chan, mode, proc.native_plan9)?, close_on_exec);
     }
     if chan.flag & dev::CREATED_OPEN != 0 {
-        return Ok(alloc_device_channel(chan, close_on_exec)?);
+        return alloc_device_channel(proc, chan, close_on_exec);
     }
     chan.open(mode as u8)?;
     // Plan 9 `create` truncates an existing *file*.  Opening an existing
@@ -1602,7 +1608,7 @@ fn finish_local_create(mut chan: Chan, mode: u32, directory: bool, close_on_exec
     if !directory {
         crate::dev::dev_truncate(&mut chan).map_err(VfsError::from_dev_error)?;
     }
-    Ok(alloc_device_channel(chan, close_on_exec)?)
+    alloc_device_channel(proc, chan, close_on_exec)
 }
 
 pub fn sys_read(fd: i32, buf: &mut [u8]) -> Result<usize, VfsError> {
@@ -1692,13 +1698,14 @@ pub fn unmount(target: &[u8]) -> Result<(), VfsError> {
 }
 
 pub fn find_mount(path: &[u8]) -> Option<Chan> {
-    if let Some(root) = namespace().and_then(|ns| {
+    let mut root = namespace().and_then(|ns| {
         ns.mounts.lock().get(path)?.first().map(|entry| entry.root.dup())
-    }) {
-        return Some(root);
-    }
-    let mounts = MOUNTS.lock();
-    mounts.find_exact(path).and_then(|mp| mp.root.as_ref().map(|c| c.dup()))
+    }).or_else(|| {
+        let mounts = MOUNTS.lock();
+        mounts.find_exact(path).and_then(|mp| mp.root.as_ref().map(Chan::dup))
+    })?;
+    root.flag |= dev::MOUNT_POINT;
+    Some(root)
 }
 
 fn namespace() -> Option<&'static crate::proc::Namespace> {

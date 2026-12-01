@@ -1223,11 +1223,16 @@ pub unsafe extern "C" fn riscv64_user_trap_handler(fp: *mut u64) -> u64 {
 
     let mut registers = [0; 32];
     core::ptr::copy_nonoverlapping(fp, registers.as_mut_ptr(), registers.len());
+    let ie: u64;
+    core::arch::asm!("csrr {ie}, sie", ie = out(reg) ie, options(nomem, nostack));
     let mut saved = SavedUserFrame {
         x: registers,
         pc: *fp.add(32),
         sstatus: *fp.add(33),
         sp: *fp.add(2),
+        ie,
+        cause: scause,
+        tval: read_stval(),
     };
     if interrupt && code == 5 && saved.sstatus & (1 << 8) == 0 {
         plan9_arch::riscv64::timer::set_oneshot(1);
@@ -1255,7 +1260,7 @@ pub unsafe extern "C" fn riscv64_user_trap_handler(fp: *mut u64) -> u64 {
         crate::syscall::user_fault(saved, reason, address);
     }
 
-    // ---- ecall: the Plan 9 syscall gate (number in a7, args a0..a5) ----
+    let native = curproc().is_some_and(|proc| proc.native_plan9);
     let num = *fp.add(17) as usize;
     let a0 = *fp.add(10);
     let a1 = *fp.add(11);
@@ -1303,9 +1308,15 @@ pub unsafe extern "C" fn riscv64_user_trap_handler(fp: *mut u64) -> u64 {
     };
 
     crate::syscall::user_syscall_entry(4);
-    let result = crate::syscall::dispatch(num, &frame);
+    let (result, is_exec) = if native {
+        let request = crate::plan9native::syscall(saved.x[8], saved.sp);
+        let is_exec = request.as_ref().is_ok_and(|request| request.nr == crate::syscall::nr::EXEC);
+        (crate::syscall::dispatch_frame(request), is_exec)
+    } else {
+        (crate::syscall::dispatch(num, &frame), num == crate::syscall::nr::EXEC)
+    };
 
-    if num == crate::syscall::nr::EXEC {
+    if is_exec {
         if let Some(proc) = curproc() {
             let p = &mut *(core::ptr::addr_of!(*proc) as *mut Proc);
             if p.has_exec_context() && result >= 0 {
@@ -1324,7 +1335,7 @@ pub unsafe extern "C" fn riscv64_user_trap_handler(fp: *mut u64) -> u64 {
     }
 
     crate::syscall::user_return(result);
-    *fp.add(10) = result as u64;
+    *fp.add(if native { 8 } else { 10 }) = result as u64;
     fp as u64
 }
 
@@ -1470,10 +1481,10 @@ pub unsafe extern "C" fn loongarch64_user_trap_handler(fp: *mut u64) -> u64 {
 #[no_mangle]
 pub unsafe extern "C" fn mips_trap(saved: &mut SavedUserFrame) {
     use crate::proc::curproc;
-    use plan9_arch::mips64::{cpu::read_cp0, mmu, timer};
+    use plan9_arch::mips64::{mmu, timer};
 
-    let cause = read_cp0::<13, 0>() as u32;
-    let address = read_cp0::<8, 0>();
+    let cause = saved.cause as u32;
+    let address = saved.badvaddr;
     let code = (cause >> 2) & 31;
     let user = saved.status & 0x18 == 0x10;
     if user {
@@ -1528,18 +1539,25 @@ pub unsafe extern "C" fn mips_trap(saved: &mut SavedUserFrame) {
     proc.insyscall = true;
     proc.nsyscall += 1;
     proc.user_frame = Some(*saved);
+    let native = proc.native_plan9;
     crate::syscall::user_syscall_entry(4);
 
-    let result = crate::syscall::dispatch(number, &frame);
+    let (result, is_exec) = if native {
+        let request = crate::plan9native::syscall(saved.gpr[1], saved.stack());
+        let is_exec = request.as_ref().is_ok_and(|request| request.nr == crate::syscall::nr::EXEC);
+        (crate::syscall::dispatch_frame(request), is_exec)
+    } else {
+        (crate::syscall::dispatch(number, &frame), number == crate::syscall::nr::EXEC)
+    };
     let proc = crate::proc::curproc_mut().expect("syscall returned without a process");
     proc.insyscall = false;
-    if number == crate::syscall::nr::EXEC && result >= 0 && proc.has_exec_context() {
+    if is_exec && result >= 0 && proc.has_exec_context() {
         set_exec_frame(proc);
         crate::syscall::user_exec_return();
         crate::userfp::resume(proc);
     }
     crate::syscall::user_return(result);
-    saved.set_ret(result as u64);
+    saved.set_abi_ret(native, result as u64);
     crate::smp::mips::leave_kernel();
 }
 
@@ -1548,7 +1566,7 @@ pub(crate) fn set_exec_frame(proc: &mut crate::proc::Proc) {
     let mut frame = crate::proc::SavedUserFrame::default();
     #[cfg(not(any(target_arch = "x86", target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64")))]
     let mut frame = proc.user_frame.unwrap_or_default();
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "riscv64"))]
     if proc.native_plan9 {
         frame = crate::proc::SavedUserFrame::default();
     }
@@ -1561,7 +1579,7 @@ pub(crate) fn set_exec_frame(proc: &mut crate::proc::Proc) {
     frame.set_ret(0);
     #[cfg(plan9_aout)]
     if proc.native_plan9 {
-        frame.set_ret(crate::plan9native::tos_address());
+        frame.set_abi_ret(true, crate::plan9native::tos_address());
     }
     #[cfg(target_arch = "x86")]
     {

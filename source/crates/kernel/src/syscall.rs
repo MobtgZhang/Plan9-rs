@@ -258,6 +258,11 @@ pub enum Error {
     Eexecdir = -30,
     Enoattach = -31,
     Ebadusefd = -32,
+    Enofd = -33,
+    Eismtpt = -34,
+    Etoobig = -35,
+    Edirseek = -36,
+    Ebadstat = -37,
 }
 
 impl Error {
@@ -269,6 +274,9 @@ impl Error {
             Self::Eio => b"i/o error",
             Self::Ebadfd | Self::Ebadf => b"fd out of range or not open",
             Self::Ebadusefd => b"inappropriate use of fd",
+            Self::Enofd => b"no free file descriptors",
+            Self::Eismtpt => b"is a mount point",
+            Self::Etoobig => b"read or write too large",
             Self::Enofile | Self::Enoent => b"file does not exist",
             Self::Eperm => b"permission denied",
             Self::Eexists => b"file already exists",
@@ -291,6 +299,8 @@ impl Error {
             Self::Ebusy => b"resource in use",
             Self::Enegoff => b"negative i/o offset",
             Self::Eisstream => b"seek on a stream",
+            Self::Edirseek => b"seek in directory",
+            Self::Ebadstat => b"malformed stat buffer",
             #[cfg(plan9_aout)]
             Self::Eoldwstat => b"old wstat system call - recompile",
             #[cfg(plan9_aout)]
@@ -330,6 +340,7 @@ impl Error {
             -11 => Error::Ebadf,
             -12 => Error::Enoent,
             -30 => Error::Eexecdir,
+            -35 => Error::Etoobig,
             _ => Error::Failed,
         }
     }
@@ -367,6 +378,7 @@ impl From<crate::dev::Error> for Error {
             crate::dev::Error::Enoent => Error::Enoent,
             crate::dev::Error::Eperm => Error::Eperm,
             crate::dev::Error::Enomem => Error::Enomem,
+            crate::dev::Error::Etoobig => Error::Etoobig,
             crate::dev::Error::Ebadaddr => Error::Einval,
             crate::dev::Error::Ebadpath => Error::Einval,
             crate::dev::Error::Enospace => Error::Failed,
@@ -393,11 +405,15 @@ impl From<crate::proc::Error> for Error {
             crate::proc::Error::Ok => Error::Ok,
             crate::proc::Error::Einval => Error::Einval,
             crate::proc::Error::Eio => Error::Eio,
+            crate::proc::Error::Enomem => Error::Enomem,
+            crate::proc::Error::Etoobig => Error::Etoobig,
             crate::proc::Error::Ebadfd => Error::Ebadfd,
+            crate::proc::Error::Enofd => Error::Enofd,
             crate::proc::Error::Eperm => Error::Eperm,
             crate::proc::Error::Eagain => Error::Eagain,
             crate::proc::Error::Eintr => Error::Eintr,
             crate::proc::Error::Eisdir => Error::Eisdir,
+            crate::proc::Error::Edirseek => Error::Edirseek,
             crate::proc::Error::Enegoff => Error::Enegoff,
             crate::proc::Error::Eisstream => Error::Eisstream,
             crate::proc::Error::General => Error::Failed,
@@ -903,7 +919,7 @@ fn wake_child_wait(proc: &mut Proc, result: Result<usize>) {
         Err(error) => error.record_return(proc) as usize,
     };
     if let Some(frame) = proc.user_frame.as_mut() {
-        frame.set_ret(result as isize as u64);
+        frame.set_abi_ret(proc.native_plan9, result as isize as u64);
     }
     if proc.state == State::Stopped {
         proc.stopped_from = Some(State::Ready);
@@ -945,7 +961,7 @@ pub(crate) fn resume_user(proc: &'static mut Proc) -> ! {
             Err(error) => {
                 let result = error.record_return(proc);
                 if let Some(frame) = proc.user_frame.as_mut() {
-                    frame.set_ret(result as u64);
+                    frame.set_abi_ret(proc.native_plan9, result as u64);
                 }
             }
         }
@@ -1526,7 +1542,7 @@ fn install_exec(image: ExecImage, proc: &mut Proc) -> Result<()> {
         Some(image) => (image, None),
         #[cfg(plan9_aout)]
         None if crate::init_loader::native_text_available() => {
-            let (image, bss) = crate::plan9native::parse(&data).ok_or(Error::Ebadexec)?;
+            let (image, bss) = crate::plan9native::parse(&data, &path).ok_or(Error::Ebadexec)?;
             (image, Some(bss))
         }
         None => return Err(Error::Ebadexec),
@@ -1732,6 +1748,11 @@ fn build_exec_stack(
         *offset += word;
     };
     store_word(&mut payload, &mut slot, args.len());
+    #[cfg(target_arch = "mips64")]
+    if native_plan9 {
+        payload.copy_within(..4, 4);
+        payload[..4].fill(0);
+    }
     for &group in groups {
         for value in group {
             store_word(&mut payload, &mut slot, sp + string);
@@ -2070,6 +2091,9 @@ fn sys_internalread(frame: &SyscallFrame) -> Result<usize> {
     if proc.native_plan9 && chan.access_mode() == 1 {
         return Err(Error::Ebadusefd);
     }
+    if position.is_some_and(|offset| (offset as i64) < 0) {
+        return Err(Error::Enegoff);
+    }
     if n == 0 {
         return Ok(0);
     }
@@ -2107,6 +2131,7 @@ fn sys_internalread(frame: &SyscallFrame) -> Result<usize> {
         Err(crate::proc::Error::Eagain) => Err(Error::Eagain),
         Err(crate::proc::Error::Eintr) => Err(Error::Eintr),
         Err(crate::proc::Error::Ebadfd) => Err(Error::Ebadfd),
+        Err(crate::proc::Error::Edirseek) => Err(Error::Edirseek),
         Err(crate::proc::Error::Einval) if position.is_some() => Err(Error::Einval),
         Err(_) => Err(Error::Eio),
     }
@@ -2150,6 +2175,9 @@ fn sys_internalwrite(frame: &SyscallFrame) -> Result<usize> {
     let channel = fgrp.get_channel(fd).ok_or(Error::Ebadfd)?;
     if proc.native_plan9 && !matches!(channel.access_mode(), 1 | 2) {
         return Err(Error::Ebadusefd);
+    }
+    if position.is_some_and(|offset| (offset as i64) < 0) {
+        return Err(Error::Enegoff);
     }
     if n == 0 {
         return Ok(0);
@@ -2195,6 +2223,7 @@ fn sys_internalwrite(frame: &SyscallFrame) -> Result<usize> {
         Err(crate::proc::Error::Eagain) => Err(Error::Eagain),
         Err(crate::proc::Error::Eintr) => Err(Error::Eintr),
         Err(crate::proc::Error::Einval) if position.is_some() => Err(Error::Einval),
+        Err(error @ (crate::proc::Error::Enomem | crate::proc::Error::Etoobig)) => Err(error.into()),
         Err(_) => Err(Error::Eio),
     }
 }
@@ -2299,7 +2328,9 @@ fn sys_internaldup(frame: &SyscallFrame) -> Result<usize> {
         None => return Err(Error::Ebadfd),
     };
 
-    fgrp.dup(fd, newfd).map(|fd| fd as usize).ok_or(Error::Ebadfd)
+    fgrp.dup(fd, newfd)
+        .map(|fd| fd as usize)
+        .map_err(|error| if proc.native_plan9 { error.into() } else { Error::Ebadfd })
 }
 
 // ============================================================================
@@ -2311,7 +2342,7 @@ fn sys_internaldup(frame: &SyscallFrame) -> Result<usize> {
 /// Creates a pair of connected file descriptors.
 ///
 /// # Arguments
-/// * `arg0` - Pointer to two 64-bit descriptor slots
+/// * `arg0` - Pointer to two descriptor slots (32-bit for native Plan 9)
 ///
 /// # Returns
 /// * `0` on success
@@ -2322,27 +2353,16 @@ fn sys_internalpipe(frame: &SyscallFrame) -> Result<usize> {
         return Err(Error::Ebadf);
     }
 
-    let proc = curproc_mut().ok_or(Error::Eperm)?;
-    user_buffer(proc, fds_ptr, if proc.native_plan9 { 8 } else { 16 }, true)?;
-
-    // Get file descriptor group
-    let fgrp = match proc.fgrp.as_mut() {
-        Some(f) => f,
-        None => return Err(Error::Ebadf),
+    let proc = curproc().ok_or(Error::Eperm)?;
+    let fgrp = proc.fgrp.as_ref().ok_or(Error::Ebadf)?;
+    let full = if proc.native_plan9 {
+        put_user_bytes(proc, fds_ptr, &[0xff; 8])?;
+        Error::Enofd
+    } else {
+        user_buffer(proc, fds_ptr, 16, true)?;
+        Error::Enomem
     };
-
-    let [first, second] = crate::devpipe::open_pair()?;
-
-    let first_fd = fgrp.alloc_fd(first);
-    if first_fd < 0 {
-        return Err(Error::Enomem);
-    }
-
-    let second_fd = fgrp.alloc_fd(second);
-    if second_fd < 0 {
-        let _ = fgrp.close_fd(first_fd);
-        return Err(Error::Enomem);
-    }
+    let [first_fd, second_fd] = fgrp.alloc_fd_pair(crate::devpipe::open_pair()?).ok_or(full)?;
 
     if proc.native_plan9 {
         put_user_bytes(proc, fds_ptr, &first_fd.to_ne_bytes())?;
@@ -2473,8 +2493,8 @@ fn sys_internalfstat_by_fd(_frame: &SyscallFrame) -> Result<usize> {
 /// # Returns
 /// * `0` on success
 fn sys_internalwstat(frame: &SyscallFrame) -> Result<usize> {
-    let path = copy_cstring_from_user(frame.arg(0))?;
     let stat = copy_wstat(frame.arg(1), frame.arg(2) as usize)?;
+    let path = copy_cstring_from_user(frame.arg(0))?;
     wait_path(&path, crate::vfs::PathOperation::Wstat(stat))
 }
 
@@ -2493,6 +2513,9 @@ fn sys_internalfwstat(frame: &SyscallFrame) -> Result<usize> {
     let stat = copy_wstat(frame.arg(1), frame.arg(2) as usize)?;
     let mut chan = crate::vfs::fd_channel(frame.arg(0) as i32)
         .and_then(|file| file.dev_chan()).ok_or(Error::Ebadfd)?;
+    if curproc().is_some_and(|proc| proc.native_plan9) {
+        crate::devmnt::check_mount_wstat(&chan, &stat)?;
+    }
     if let Some(pending) = crate::devmnt::PendingIo::wstat(&chan, &stat)? {
         drop(chan);
         drop(stat);
@@ -2503,12 +2526,19 @@ fn sys_internalfwstat(frame: &SyscallFrame) -> Result<usize> {
 }
 
 fn copy_wstat(address: u64, count: usize) -> Result<Vec<u8>> {
+    let proc = curproc().ok_or(Error::Eperm)?;
     if !(49..=u16::MAX as usize).contains(&count) {
+        if proc.native_plan9 {
+            user_buffer(proc, address, count, false)?;
+            return Err(Error::Ebadstat);
+        }
         return Err(Error::Einval);
     }
-    let proc = curproc().ok_or(Error::Eperm)?;
     let mut result = vec![0; count];
     get_user_bytes(proc, address, &mut result)?;
+    if proc.native_plan9 {
+        crate::devmnt::validate_wstat_record(&result).map_err(|_| Error::Ebadstat)?;
+    }
     Ok(result)
 }
 
@@ -2640,26 +2670,26 @@ fn sys_internalfauth(frame: &SyscallFrame) -> Result<usize> {
     let fd = frame.arg(0) as i32;
     let spec = if frame.arg(1) != 0 { copy_cstring_from_user(frame.arg(1))? } else { Vec::new() };
     let file = crate::vfs::fd_channel(fd).ok_or(Error::Ebadfd)?;
-    let user = curproc().ok_or(Error::Eperm)?.uname;
-    let user = user.split(|byte| *byte == 0).next().unwrap_or_default();
+    let proc = curproc().ok_or(Error::Eperm)?;
+    let user = proc.uname.split(|byte| *byte == 0).next().unwrap_or_default();
     if let Some(stream) = crate::devmnt::mux_stream(file.as_ref()) {
         let pending = crate::devmnt::PendingConnect::start(file, stream, crate::devmnt::ConnectOperation::Auth, user, &spec)?;
         return wait_mount_io(curproc_mut().ok_or(Error::Eperm)?, pending);
     }
     let auth = crate::devmnt::auth_fd(file, user, &spec)?;
-    Ok(crate::vfs::alloc_fd(auth)? as usize)
+    Ok(crate::vfs::alloc_device_channel(proc, auth, false)? as usize)
 }
 
 #[cfg(plan9_aout)]
 fn native_nsec(_frame: &SyscallFrame) -> Result<usize> {
     let now = crate::rtc::now_unix_ns().ok_or(Error::Einval)?;
-    #[cfg(any(target_arch = "x86", target_arch = "sparc64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "sparc64", target_arch = "mips64"))]
     {
         let proc = curproc().ok_or(Error::Eperm)?;
         put_user_bytes(proc, _frame.arg(0), &now.to_ne_bytes())?;
         Ok(0)
     }
-    #[cfg(not(any(target_arch = "x86", target_arch = "sparc64")))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "sparc64", target_arch = "mips64")))]
     Ok(now as usize)
 }
 
@@ -3137,7 +3167,7 @@ fn sys_internalsysnoted(frame: &SyscallFrame) -> Result<usize> {
     } else {
         let mut restored = saved.original;
         let bytes = unsafe {
-            core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(restored).cast(), core::mem::size_of_val(&restored))
+            core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(restored).cast(), crate::proc::SavedUserFrame::ELF_NOTE_SIZE)
         };
         get_user_bytes(proc, saved.registers, bytes)?;
         restored.restore_mode_from(&saved.original);
@@ -3303,7 +3333,7 @@ fn prepare_note(proc: &mut Proc) -> Result<bool> {
     let red_zone = 288;
     #[cfg(not(any(target_arch = "x86_64", target_arch = "powerpc64")))]
     let red_zone = 0;
-    let size = core::mem::size_of_val(&original);
+    let size = crate::proc::SavedUserFrame::ELF_NOTE_SIZE;
     let registers = original.stack().checked_sub(red_zone + size as u64).ok_or(Error::Efault)? & !15;
     let message = registers.checked_sub(note.msg.len() as u64).ok_or(Error::Efault)?;
     let raw = unsafe { core::slice::from_raw_parts(core::ptr::addr_of!(original).cast(), size) };
@@ -3396,7 +3426,7 @@ pub(crate) fn user_fault(frame: crate::proc::SavedUserFrame, reason: &str, addre
 pub(crate) fn user_return(result: i64) {
     let Some(proc) = curproc_mut() else { return };
     let Some(frame) = proc.user_frame.as_mut() else { return };
-    frame.set_ret(result as u64);
+    frame.set_abi_ret(proc.native_plan9, result as u64);
     let now = plan9_arch::hal::timer::ms_since_boot();
     crate::useredf::account(proc, now);
     if core::mem::take(&mut proc.stop_on_return) {
@@ -4063,14 +4093,14 @@ fn sys_internalyield(_frame: &SyscallFrame) -> Result<usize> {
         crate::useredf::account(current, plan9_arch::hal::timer::ms_since_boot());
         if crate::useredf::yield_job(current) {
             if let Some(frame) = current.user_frame.as_mut() {
-                frame.set_ret(0);
+                frame.set_abi_ret(current.native_plan9, 0);
             }
             set_user_ready(current);
             resume_next(ready_user(current.pid));
         }
         if let Some(next) = ready_user(current.pid).and_then(crate::proc::find_proc) {
             if let Some(frame) = current.user_frame.as_mut() {
-                frame.set_ret(0);
+                frame.set_abi_ret(current.native_plan9, 0);
                 set_user_ready(current);
                 resume_user(next);
             }

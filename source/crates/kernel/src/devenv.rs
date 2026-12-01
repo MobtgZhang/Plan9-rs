@@ -4,20 +4,69 @@ use crate::chan::chanflag::CRCLOSE;
 use crate::dev::{devtype, qidtype, read_bytes, Chan, Dev, DirEntry, Error, Qid};
 use crate::plan9_common::sync::Mutex;
 
-const MAX_VARIABLES: usize = 256;
-const MAX_VALUE: usize = 4096;
+const MAX_GROUP_BYTES: usize = 1024 * 1024;
+const MAX_VALUE: usize = MAX_GROUP_BYTES / 2;
+const MAX_NAME: usize = 127;
 const DMDIR: u32 = 0x8000_0000;
 
 #[derive(Clone, Debug)]
 struct Variable {
     id: u64,
+    version: u32,
     value: Vec<u8>,
+}
+
+impl Variable {
+    fn qid(&self) -> Qid {
+        Qid::new(self.id, self.version, qidtype::FILE)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 struct Variables {
     next_id: u64,
+    version: u32,
+    used: usize,
     entries: BTreeMap<String, Variable>,
+}
+
+impl Variables {
+    fn entry_bytes(name: &str) -> usize {
+        core::mem::size_of::<(String, Variable)>() + name.len() + 1
+    }
+
+    fn insert(&mut self, name: &str, value: Vec<u8>, limited: bool) -> Result<Qid, Error> {
+        if self.entries.contains_key(name) {
+            return Err(Error::Eexists);
+        }
+        let charge = Self::entry_bytes(name) + value.len();
+        if limited && self.used + charge > MAX_GROUP_BYTES {
+            return Err(Error::Enomem);
+        }
+        self.next_id += 1;
+        let var = Variable { id: self.next_id, version: 0, value };
+        let qid = var.qid();
+        self.entries.insert(String::from(name), var);
+        self.used += charge;
+        self.version = self.version.wrapping_add(1);
+        Ok(qid)
+    }
+
+    fn truncate(&mut self, id: u64) -> Result<Qid, Error> {
+        let var = self.variable_mut(id)?;
+        let length = var.value.len();
+        if length != 0 {
+            var.value = Vec::new();
+            var.version = var.version.wrapping_add(1);
+        }
+        let qid = var.qid();
+        self.used -= length;
+        Ok(qid)
+    }
+
+    fn variable_mut(&mut self, id: u64) -> Result<&mut Variable, Error> {
+        self.entries.values_mut().find(|var| var.id == id).ok_or(Error::Enoent)
+    }
 }
 
 #[derive(Debug)]
@@ -31,14 +80,16 @@ impl Default for EnvGroup {
 
 impl EnvGroup {
     pub(crate) fn copy(group: &Self) -> Self {
-        Self(Mutex::new(group.0.lock().clone()))
+        let mut vars = group.0.lock().clone();
+        vars.version = 0;
+        for var in vars.entries.values_mut() {
+            var.version = 0;
+        }
+        Self(Mutex::new(vars))
     }
 
     pub(crate) fn set_boot_value(&self, name: &str, value: &[u8]) {
-        let mut vars = self.0.lock();
-        vars.next_id += 1;
-        let id = vars.next_id;
-        vars.entries.insert(String::from(name), Variable { id, value: value.to_vec() });
+        let _ = self.0.lock().insert(name, value.to_vec(), false);
     }
 }
 
@@ -86,22 +137,25 @@ impl EnvDev {
 
     fn check_write(group: &Arc<EnvGroup>) -> Result<(), Error> {
         if crate::proc::curproc().is_some_and(|proc| {
-            proc.uid != 0 && !proc.egrp.as_deref().is_some_and(|env| Arc::ptr_eq(group, &env.values))
+            proc.uid != 0 && !Self::is_current_group(group)
         }) {
             return Err(Error::Eperm);
         }
         Ok(())
     }
 
-    fn variable_mut(vars: &mut Variables, id: u64) -> Result<&mut Variable, Error> {
-        vars.entries.values_mut().find(|var| var.id == id).ok_or(Error::Enoent)
+    fn is_current_group(group: &Arc<EnvGroup>) -> bool {
+        crate::proc::curproc().and_then(|proc| proc.egrp.as_deref())
+            .is_some_and(|env| Arc::ptr_eq(group, &env.values))
     }
 
     fn remove_variable(group: &EnvGroup, id: u64) -> Result<(), Error> {
         let mut vars = group.0.lock();
         let name = vars.entries.iter().find(|(_, var)| var.id == id)
             .map(|(name, _)| name.clone()).ok_or(Error::Enoent)?;
-        vars.entries.remove(&name);
+        let var = vars.entries.remove(&name).ok_or(Error::Enoent)?;
+        vars.used -= Variables::entry_bytes(&name) + var.value.len();
+        vars.version = vars.version.wrapping_add(1);
         Ok(())
     }
 }
@@ -127,7 +181,7 @@ impl Dev for EnvDev {
         let group = Self::group(channel)?;
         let vars = group.0.lock();
         let var = vars.entries.get(name).ok_or(Error::Enoent)?;
-        channel.qid = Qid::new(var.id, 0, qidtype::FILE);
+        channel.qid = var.qid();
         Ok(Some(channel.qid))
     }
 
@@ -142,10 +196,11 @@ impl Dev for EnvDev {
                 Self::check_write(&group)?;
             }
             let mut vars = group.0.lock();
-            let var = Self::variable_mut(&mut vars, channel.qid.path)?;
-            if mode & 0x10 != 0 {
-                var.value.clear();
-            }
+            channel.qid = if mode & 0x10 != 0 {
+                vars.truncate(channel.qid.path)?
+            } else {
+                vars.variable_mut(channel.qid.path)?.qid()
+            };
         }
         channel.aux = Some(group);
         channel.mode = mode;
@@ -153,25 +208,14 @@ impl Dev for EnvDev {
     }
 
     fn create(&mut self, channel: &mut Chan, name: &str, mode: u8, perm: u32) -> Result<(), Error> {
-        if channel.qid.path != 0 || perm & DMDIR != 0 || name.is_empty()
+        if channel.qid.path != 0 || perm & DMDIR != 0 || name.is_empty() || name.len() > MAX_NAME
             || name.bytes().any(|byte| matches!(byte, 0 | b'\n' | b'\r' | b'/'))
         {
             return Err(Error::Einval);
         }
         let group = Self::group(channel)?;
         Self::check_write(&group)?;
-        let mut vars = group.0.lock();
-        if vars.entries.contains_key(name) {
-            return Err(Error::Eexists);
-        }
-        if vars.entries.len() >= MAX_VARIABLES {
-            return Err(Error::Enomem);
-        }
-        vars.next_id += 1;
-        let id = vars.next_id;
-        vars.entries.insert(String::from(name), Variable { id, value: Vec::new() });
-        drop(vars);
-        channel.qid = Qid::new(id, 0, qidtype::FILE);
+        channel.qid = group.0.lock().insert(name, Vec::new(), !Arc::ptr_eq(&group, &self.config))?;
         channel.mode = mode;
         channel.aux = Some(group);
         channel.flag |= crate::dev::CREATED_OPEN;
@@ -209,24 +253,32 @@ impl Dev for EnvDev {
         if !matches!(channel.mode & 3, 1 | 2) || channel.qid.path == 0 {
             return Err(Error::Eperm);
         }
-        let start = usize::try_from(offset).map_err(|_| Error::Einval)?;
-        let end = start.checked_add(buf.len()).filter(|end| *end <= MAX_VALUE).ok_or(Error::Einval)?;
+        let start = usize::try_from(offset).map_err(|_| Error::Etoobig)?;
+        let end = start.checked_add(buf.len()).filter(|end| *end <= MAX_VALUE).ok_or(Error::Etoobig)?;
         let group = Self::group(channel)?;
         let mut vars = group.0.lock();
-        let var = Self::variable_mut(&mut vars, channel.qid.path)?;
-        if !buf.is_empty() {
-            if end > var.value.len() {
-                var.value.resize(end, 0);
+        let used = vars.used;
+        let var = vars.variable_mut(channel.qid.path)?;
+        let growth = end.saturating_sub(var.value.len());
+        if growth != 0 {
+            if !Arc::ptr_eq(&group, &self.config) && used + growth > MAX_GROUP_BYTES {
+                return Err(Error::Enomem);
             }
-            var.value[start..end].copy_from_slice(buf);
+            var.value.try_reserve_exact(growth).map_err(|_| Error::Enomem)?;
+            var.value.resize(end, 0);
         }
+        var.value[start..end].copy_from_slice(buf);
+        var.version = var.version.wrapping_add(1);
+        channel.qid = var.qid();
+        vars.used += growth;
+        vars.version = vars.version.wrapping_add(1);
         Ok(buf.len())
     }
 
     fn truncate(&mut self, channel: &mut Chan) -> Result<(), Error> {
         let group = Self::group(channel)?;
         Self::check_write(&group)?;
-        Self::variable_mut(&mut group.0.lock(), channel.qid.path)?.value.clear();
+        channel.qid = group.0.lock().truncate(channel.qid.path)?;
         Ok(())
     }
 
@@ -240,14 +292,17 @@ impl Dev for EnvDev {
     }
 
     fn stat(&mut self, channel: &mut Chan) -> Result<DirEntry, Error> {
+        let group = Self::group(channel)?;
+        let vars = group.0.lock();
         let (name, length, mode) = if channel.qid.path == 0 {
+            channel.qid.vers = vars.version;
             (b"env".to_vec(), 0, DMDIR | 0o775)
         } else {
-            let group = Self::group(channel)?;
-            let vars = group.0.lock();
             let (name, var) = vars.entries.iter().find(|(_, var)| var.id == channel.qid.path)
                 .ok_or(Error::Enoent)?;
-            (name.as_bytes().to_vec(), var.value.len() as u64, 0o666)
+            channel.qid = var.qid();
+            let mode = if Self::is_current_group(&group) { 0o666 } else { 0o664 };
+            (name.as_bytes().to_vec(), var.value.len() as u64, mode)
         };
         Ok(DirEntry {
             dev: channel.dev, qid: channel.qid, mode, atime: 0, mtime: 0,
