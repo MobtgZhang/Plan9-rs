@@ -2,7 +2,7 @@
 """Verify the GOP menu, kernel display and interactive shell in QEMU."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from http.client import HTTPConnection
 import json
 import os
@@ -40,6 +40,7 @@ INTERACTIVE_SELECTION = b"bootloader: selected Boot Plan 9 (verbose)"
 UDP_HEADERS_READY = re.compile(rb"netcat: UDP headers ready\r?\n")
 P9SK1_TICKET_REQUEST_SIZE = 141
 P9SK1_TICKET_PAIR_SIZE = 144
+NATIVE_UTILITIES = ("cat", "ls", "pwd", "rc")
 
 
 class SerialShell:
@@ -66,7 +67,7 @@ class SerialShell:
                 raise TimeoutError(f"{description} not received")
             chunk = os.read(self.process.stdout.fileno(), 8192)
             if not chunk:
-                raise RuntimeError("QEMU exited before returning a shell prompt")
+                raise RuntimeError(f"QEMU exited before {description}")
             self.log.write(chunk)
             self.pending += chunk
 
@@ -146,7 +147,7 @@ def check_help(output):
 
 
 def kernel_arch(boot_arch):
-    return "x86_64" if boot_arch == "x86" else boot_arch
+    return "x86_64" if boot_arch == "x86-compat" else boot_arch
 
 
 def check_boot(arch, shell, qmp, output_dir):
@@ -166,7 +167,7 @@ def check_boot(arch, shell, qmp, output_dir):
         raise RuntimeError("UEFI menu did not accept the verbose boot selection")
     if FRAMEBUFFER_MARKER not in boot or b"[console] cols=" not in boot:
         raise RuntimeError("kernel did not initialize the graphical console from the firmware framebuffer")
-    if arch == "x86":
+    if arch == "x86-compat":
         expected = len(qmp.call("query-cpus-fast"))
         if f"AP(s) started, online={expected:08x}".encode() not in boot:
             raise RuntimeError(f"IA32 boot did not bring all {expected} CPUs online")
@@ -177,7 +178,7 @@ def check_boot(arch, shell, qmp, output_dir):
     before = qmp.capture(output_dir / "smoke-shell.ppm", shows_console, "kernel console", 5)
     for key in ("u", "n", "a", "m", "e", "ret"):
         qmp.key(key)
-    identity = f"Plan9 plan9rs 1.0 {arch}".encode()
+    identity = f"Plan9 plan9rs 1.0 {'x86' if arch == 'x86-compat' else arch}".encode()
     if identity not in shell.read_prompt(25).splitlines():
         raise RuntimeError("uname did not identify the requested architecture")
     uname = qmp.capture(output_dir / "smoke-uname.ppm",
@@ -193,6 +194,9 @@ def check_boot(arch, shell, qmp, output_dir):
     if b"plan9-smoke bookkeeper" not in shell.command(b"echo plan9-smoke bookkeeper").splitlines():
         raise RuntimeError("echo did not preserve spaces and repeated characters")
     check_system_files(shell, kernel_arch(arch))
+    check_descriptor_device(shell)
+    expect_line(shell, b"/bin/aux/procsmoke clock", b"clock-smoke-ok")
+    expect_line(shell, b"/bin/aux/procsmoke semaphore", b"semaphore-smoke-ok")
     check_rc_and_processes(shell)
     if arch == "mips64el":
         cpus = len(qmp.call("query-cpus-fast"))
@@ -209,6 +213,7 @@ def check_panic(shell, qmp, arch, cpu_service, dump=False):
             qmp.key("down")
         qmp.key("ret")
     message = {
+        "x86": rb"IA32 kernel trap 6 at 0x[0-9a-f]+, error 0x0, cr2 0x[0-9a-f]+",
         "x86_64": rb"x86 kernel exception: vector=6 error=0x0 rip=0x[0-9a-f]+ cr2=0x[0-9a-f]+",
         "aarch64": rb"aarch64 kernel exception: ESR=0x(?:0|2000000) FAR=0x[0-9a-f]+ ELR=0x[0-9a-f]+",
         "riscv64": rb"RISC-V trap: scause=0x2 sepc=0x[0-9a-f]+ stval=0x[0-9a-f]+",
@@ -517,6 +522,13 @@ def check_rc_and_processes(shell):
         raise RuntimeError(f"private process allowed a new open: {output!r}")
     expect(b"{ sleep 1 } & p=$apid; echo waitstop > /proc/$p/ctl || echo waitstop-exit; wait $p", b"waitstop-exit")
     expect(b"/bin/aux/procsmoke", b"proc-smoke-ok")
+    expect(b"/bin/aux/procsmoke errstr", b"errstr-smoke-ok")
+    expect(b"/bin/aux/procsmoke pipe", b"pipe-smoke-ok")
+    output = expect(b"mkdir /tmp/pipe9p && /bin/aux/procsmoke pipe-mount", b"pipe-mount-ok")
+    if b"pipe-exec-ok /tmp/pipe9p/script" not in output:
+        raise RuntimeError(f"mounted interpreter did not run: {output!r}")
+    if b"pipe-exec-cancel-ok" not in output:
+        raise RuntimeError(f"interrupted mounted exec did not return: {output!r}")
     shell.command(b"fn sigint { echo interrupt-note }; fn sigterm { echo term-note }")
     shell.command(b"{ while (! test -f /tmp/note-done) true; true } & p=$apid; echo stop > /proc/$p/ctl")
     output = expect(b"echo interrupt > /proc/$p/note && echo term > /proc/$p/notepg && "
@@ -567,7 +579,7 @@ def check_system_files(shell, arch):
         raise RuntimeError(f"ps listed exited commands: {processes!r}")
     expect(b"cd ..; pwd", b"/")
 
-    expect(b"cat /rc/lib/rcmain", b". /rc/bin/termrc")
+    expect(b"cat /rc/lib/login", b". /rc/bin/termrc")
     expect(b"cat $home/lib/profile", b"path=(. /bin)")
     if any(entry in lines(b"ls /etc") for entry in (b"/etc/profile", b"/etc/profile.d")):
         raise RuntimeError("Unix login profiles were unexpectedly installed")
@@ -577,7 +589,7 @@ def check_system_files(shell, arch):
     if not expected_env.issubset(initial_env):
         raise RuntimeError(f"unexpected login environment: {initial_env!r}")
     expect(b"wc -c /env/path", b"7 /env/path")
-    cputype = {"x86_64": "amd64", "aarch64": "arm64"}.get(arch, arch).encode()
+    cputype = {"x86_64": "amd64", "x86": "386", "aarch64": "arm64"}.get(arch, arch).encode()
     expect(b"echo $cputype $objtype", cputype + b" " + cputype)
     if cputype not in lines(b"cat '#ec/cputype'"):
         raise RuntimeError("#ec did not report the kernel architecture")
@@ -622,11 +634,11 @@ def check_system_files(shell, arch):
     check_help(shell.command(b"help"))
 
 
-def serve_9p(listener, factotum=False, disconnect=False):
+def serve_9p(listener, factotum=False, disconnect=False, executables=None, version_offer=None):
     def string(value):
         return struct.pack("<H", len(value)) + value
 
-    directories = (b"", b"listing", b"dir-one", b"dir-two", b"list-one", b"list-two", b"list-cancel")
+    directories = (b"", b"listing", b"dir-one", b"dir-two", b"list-one", b"list-two", b"list-cancel", b"mount-target")
 
     def qid(name):
         kind = 0x80 if name in directories else 0x08 if name == b"@auth" else 0
@@ -639,9 +651,10 @@ def serve_9p(listener, factotum=False, disconnect=False):
             mode |= 0x80000000
         fields = (struct.pack("<HI", 0, 0) + qid(name)
                   + struct.pack("<IIIQ", mode, 0, 0, len(content))
-                  + b"".join(map(string, (name, b"alice", b"staff", b"editor"))))
+                  + b"".join(map(string, (name, *owners.get(name, (b"alice", b"staff")), b"editor"))))
         return string(fields)
 
+    owners = {}
     files = {b"rpc": bytearray()} if factotum else {
         b"remote": bytearray(b"hello-9p\n"), b"flush": bytearray(b"after-flush\n"),
         b"flush-race": bytearray(b"completed\n"), b"listing": bytearray(),
@@ -652,7 +665,7 @@ def serve_9p(listener, factotum=False, disconnect=False):
         b"path-one": b"1", b"path-two": b"22", b"path-cancel": b"cancel",
         b"clunk-hold": b"", b"clunk-ready": b"c", b"clunk-read": b"r",
         b"open-one": b"1", b"open-two": b"2", b"open-cancel": b"o",
-        b"walk-cancel": b"w", b"union-arm": b"a", b"union-release": b"r",
+        b"walk-cancel": b"w", b"mount-target": b"", b"union-arm": b"a", b"union-release": b"r",
         b"open-kill": b"", b"open-kill-ready": b"r", b"open-kill-done": b"d",
         b"clone-cancel": b"c", b"remove-cancel": b"", b"remove-kill": b"",
         b"remove-kill-ready": b"r",
@@ -661,6 +674,10 @@ def serve_9p(listener, factotum=False, disconnect=False):
     if disconnect:
         files = {b"drop-one": b"", b"drop-two": b""}
     modes = {}
+    if executables:
+        files = executables.copy()
+        modes.update(dict.fromkeys(executables, 0o755))
+    full_mount = not (factotum or disconnect or executables is not None)
     fids = {}
     requests = []
     auth_success = set()
@@ -685,6 +702,7 @@ def serve_9p(listener, factotum=False, disconnect=False):
     metadata = {b"metadata": {}, b"path": {}}
     reversed_metadata = set()
     opened = set()
+    remove_on_clunk = set()
     open_pair = {}
     reversed_opens = False
     walk_pair = {}
@@ -709,10 +727,15 @@ def serve_9p(listener, factotum=False, disconnect=False):
                 reply = kind + 1
                 payload = b""
                 if kind == 100:
-                    if requests.count(100) != 1:
+                    if requests.count(100) != 1 or tag != 0xffff:
                         raise RuntimeError("renegotiated version with live fids")
-                    payload = body
-                elif kind == 102 and not factotum:
+                    if version_offer is None:
+                        payload = body
+                    elif body == struct.pack("<I", 2048) + string(version_offer):
+                        payload = struct.pack("<I", 1024) + string(b"9P2000")
+                    else:
+                        raise RuntimeError(f"unexpected fversion offer {body!r}")
+                elif kind == 102 and full_mount:
                     fid = struct.unpack_from("<I", body)[0]
                     if body[4:] != string(b"root") + string(b"test-tree"):
                         raise RuntimeError(f"invalid auth request {body!r}")
@@ -720,9 +743,9 @@ def serve_9p(listener, factotum=False, disconnect=False):
                     payload = qid(b"@auth")
                 elif kind == 104:
                     fid, auth = struct.unpack_from("<II", body)
-                    if auth not in ({0xFFFFFFFF} if factotum or disconnect else auth_success):
+                    if auth not in (auth_success if full_mount else {0xFFFFFFFF}):
                         raise RuntimeError(f"invalid 9P attach auth fid {auth}")
-                    aname = b"" if factotum or disconnect else b"test-tree"
+                    aname = b"test-tree" if full_mount else b""
                     if body[8:] != string(b"root") + string(aname):
                         raise RuntimeError(f"invalid attach request {body!r}")
                     fids[fid] = b""
@@ -759,7 +782,7 @@ def serve_9p(listener, factotum=False, disconnect=False):
                                 walk_pair.clear()
                                 reversed_walks = True
                             continue
-                        if count and name == b"walk-cancel" and name not in flushed:
+                        if count and name in (b"walk-cancel", b"mount-target") and name not in flushed:
                             canceled_fid = newfid
                             canceled = (tag, name, b"")
                             continue
@@ -776,6 +799,8 @@ def serve_9p(listener, factotum=False, disconnect=False):
                             connection.sendall(struct.pack("<IBHIc", 12, 117, ready, 1, b"r"))
                         continue
                     opened.add(fid)
+                    if body[4] & 0x40:
+                        remove_on_clunk.add(fid)
                     if body[4] & 0x10:
                         if not name:
                             raise RuntimeError("client tried to truncate the mount root")
@@ -799,6 +824,8 @@ def serve_9p(listener, factotum=False, disconnect=False):
                         continue
                     files[name] = bytearray()
                     fids[fid] = name
+                    if body[10 + length] & 0x40:
+                        remove_on_clunk.add(fid)
                     payload = qid(name) + struct.pack("<I", 64 if name == b"chunked" else 0)
                 elif kind in (116, 118):
                     fid, offset, count = struct.unpack_from("<IQI", body)
@@ -980,8 +1007,12 @@ def serve_9p(listener, factotum=False, disconnect=False):
                     opened.discard(fid)
                     if name == b"open-kill" and not open_kill_released:
                         raise RuntimeError("clunked a killed opener's fid before Rflush")
+                    remove_at_close = fid in remove_on_clunk
+                    remove_on_clunk.discard(fid)
                     if kind == 122:
                         del files[name]
+                    elif remove_at_close:
+                        files.pop(name, None)
                     elif name == b"clunk-hold" and was_opened:
                         if clunk_tag is not None:
                             raise RuntimeError("duplicate clunk while an Rclunk is withheld")
@@ -1002,6 +1033,17 @@ def serve_9p(listener, factotum=False, disconnect=False):
                         modes[name] = mode
                     if length != 0xFFFFFFFFFFFFFFFF:
                         del files[name][length:]
+                    offset = 47
+                    fields = []
+                    for _ in range(4):
+                        count, = struct.unpack_from("<H", body, offset)
+                        offset += 2
+                        fields.append(body[offset:offset + count])
+                        offset += count
+                    _, owner, group, _ = fields
+                    if owner or group:
+                        old_owner, old_group = owners.get(name, (b"alice", b"staff"))
+                        owners[name] = (owner or old_owner, group or old_group)
                 else:
                     raise RuntimeError(f"unexpected 9P request {kind}")
                 if kind in (124, 126):
@@ -1019,19 +1061,21 @@ def serve_9p(listener, factotum=False, disconnect=False):
                         reversed_metadata.add(prefix)
                     continue
                 connection.sendall(struct.pack("<IBH", len(payload) + 7, reply, tag) + payload)
-    required = {100, 104, 110, 112, 116, 118, 120}
-    if not factotum:
-        required.update({102, 108, 114, 122, 124, 126})
-    if (disconnect or fids or not required.issubset(requests) or not factotum
+    required = {100, 104, 110, 112, 116, 120}
+    if factotum or (executables is not None and version_offer is None):
+        required.add(118)
+    if full_mount:
+        required.update({102, 108, 114, 118, 122, 124, 126})
+    if (disconnect or fids or not required.issubset(requests) or full_mount
             and (not reversed_requests or not reversed_directories or not reversed_lists or held or not reversed_writes or writes
                  or not reversed_opens or open_pair or open_flush_tag is not None
                  or not reversed_walks or walk_pair or canceled_fid is not None or not union_overlapped
                  or reversed_metadata != metadata.keys() or any(metadata.values()) or completed_clunks != 2
                  or shared_offset != 2 or modes.get(b"metadata-two") != 0o640 or modes.get(b"path-two") != 0o620
-                 or modes.get(b"new") != 0o600
+                 or modes.get(b"new") != 0o600 or owners.get(b"new") != (b"glenda", b"users")
                  or flushed != {b"flush", b"flush-race", b"listing", b"cancel-one", b"killed", b"stat-cancel",
                                 b"path-cancel", b"list-cancel", b"open-cancel", b"open-kill", b"walk-cancel",
-                                b"clone-cancel", b"create-cancel", b"remove-cancel", b"remove-kill"})):
+                                b"clone-cancel", b"create-cancel", b"remove-cancel", b"remove-kill", b"mount-target"})):
         raise RuntimeError(f"incomplete 9P exchange, live fids {fids}, requests {requests}")
 
 
@@ -1039,6 +1083,17 @@ def expect_line(shell, command, expected, timeout=25):
     output = shell.command(command, timeout).partition(b"\n")[2]
     if expected not in output.splitlines():
         raise RuntimeError(f"{command!r}: expected {expected!r}, got {output!r}")
+
+
+def check_descriptor_device(shell):
+    listing = shell.command(b"echo '#d/'^*").partition(b"\n")[2].split()
+    if not {b"#d/0", b"#d/0ctl"}.issubset(listing):
+        raise RuntimeError(f"descriptor directory is missing paired entries: {listing!r}")
+    output = shell.command(b"echo descriptor > /tmp/fd-smoke; cat '#d/7ctl' <[7]/tmp/fd-smoke").partition(b"\n")[2]
+    pattern = rb"^  7 r  . +\d+ \([0-9a-f]{16} \d+ [0-9a-f]{2}\) +0 +0 /tmp/fd-smoke$"
+    if not re.search(pattern, output, re.M):
+        raise RuntimeError(f"invalid descriptor control record: {output!r}")
+    expect_line(shell, b"/bin/aux/procsmoke proc-descriptors", b"proc-descriptors-smoke-ok")
 
 
 def publish_tcp(shell, port, service):
@@ -1174,6 +1229,115 @@ def check_acid(shell, acid, native_iso, native_log):
             print("x86_64: 9front acid reads crash registers and stack memory")
 
 
+def check_native_utilities(shell):
+    expect_line(shell, b"/tmp/native/cat /tmp/native/native-data", b"aXY")
+    expect_line(shell, b"/tmp/native/ls /tmp/native", b"/tmp/native/rc")
+    expect_line(shell, b"/tmp/native/ls /proc/1", b"/proc/1/fd")
+    descriptors = shell.command(b"/tmp/native/cat /proc/1/fd").partition(b"\n")[2].splitlines()
+    if not descriptors or not descriptors[0].startswith(b"/") or not any(
+            record.startswith(b"  0 r") for record in descriptors[1:]):
+        raise RuntimeError(f"unexpected native proc descriptor output: {descriptors!r}")
+    expect_line(shell, b"/tmp/native/pwd", b"/usr/root")
+    rc = b"@ { rfork e; exec /tmp/native/rc -I -c "
+    expect_line(shell, rc + b"'echo native-pipe | /tmp/native/cat > /tmp/native/rc-output' </dev/null } "
+                b"&& cat /tmp/native/rc-output", b"native-pipe")
+    expect_line(shell, rc + b"'exit native-failure' </dev/null } || echo $status", b"native-failure")
+    expect_line(shell, b"echo 'echo native-script $1' > /tmp/native-script; "
+                b"@ { rfork e; /tmp/native/rc -I /tmp/native-script argument </dev/null }", b"native-script argument")
+    expect_line(shell, b"echo 'echo native-stdin' | @ { rfork e; /tmp/native/rc -I }", b"native-stdin")
+    command = (b"@ { rfork e; cd /; exec /tmp/native/rc -I -l -c "
+               b"'/tmp/native/pwd; echo $service $sysname' </dev/null }")
+    output = shell.command(command).partition(b"\n")[2].splitlines()
+    if output != [b"/usr/root", b"terminal plan9"]:
+        raise RuntimeError(f"unexpected native rc login output: {output!r}")
+    shell.command(b"rm /tmp/native-script")
+    print("AMD64: the upstream 9front cat, ls, pwd and rc executables passed")
+
+
+def check_native_abi(shell, arch, upstream_echo=None, upstream_utilities=None):
+    target = kernel_arch(arch)
+    builds = {
+        "x86": ("386", ["as", "--32"], ["ld", "-m", "elf_i386"], "objcopy"),
+        "x86_64": ("amd64", ["as", "--64"], ["ld", "-m", "elf_x86_64"], "objcopy"),
+        "aarch64": ("arm64", ["aarch64-linux-gnu-as"], ["aarch64-linux-gnu-ld"], "aarch64-linux-gnu-objcopy"),
+    }
+    name, assembler, linker, objcopy = builds[target]
+    with tempfile.TemporaryDirectory(prefix="plan9-aout-") as directory:
+        fixture = Path(__file__).with_name(f"native-{name}-smoke.S")
+        obj = Path(directory) / "native.o"
+        linked = Path(directory) / "native.elf"
+        text_path = Path(directory) / "native.text"
+        subprocess.run([*assembler, "-o", obj, fixture], check=True, timeout=15)
+        subprocess.run([*linker, "-Ttext=0", "--entry=0", "-o", linked, obj], check=True, timeout=15)
+        subprocess.run([objcopy, "-O", "binary", "-j", ".text", linked, text_path], check=True, timeout=15)
+        text = text_path.read_bytes()
+    if target == "x86":
+        header = struct.pack(">8I", 0x01eb, len(text), 1, 255, 0, 0x1020, 0, 0)
+        malformed = header[:20] + struct.pack(">I", 0x1000) + header[24:]
+    else:
+        magic, base = (0x8a97, 0x200000) if target == "x86_64" else (0x8c47, 0x10000)
+        header = struct.pack(">8IQ", magic, len(text), 1, 255, 0, 0, 0, 0, base + 40)
+        malformed = header[:32] + struct.pack(">Q", base)
+    executable = header + text + b"\xa9"
+    bad_entry = malformed + executable[len(header):]
+    files = {b"native-smoke": executable, b"bad-entry": bad_entry,
+             b"native-data": bytearray(b"abc\n")}
+    if upstream_echo is not None:
+        files[b"upstream-echo"] = upstream_echo.read_bytes()
+    if upstream_utilities is not None:
+        files.update({name.encode(): (upstream_utilities / name).read_bytes()
+                      for name in NATIVE_UTILITIES})
+    with ExitStack() as context:
+        workers = context.enter_context(ThreadPoolExecutor(max_workers=2))
+        listener = context.enter_context(socket.socket())
+        publish_tcp(shell, listen_local(listener), b"smokeaout")
+        peer = workers.submit(serve_9p, listener, executables=files)
+        version_peer = None
+        try:
+            expect_line(shell, b"mkdir /tmp/native; mount -n smokeaout /tmp/native && echo mounted", b"mounted")
+            expect_line(shell, b"echo abc > /tmp/native-local && echo prepared", b"prepared")
+            if target == "x86_64":
+                expect_line(shell, b"touch /tmp/native-alias && bind /tmp/native/native-data /tmp/native-alias "
+                            b"&& echo alias-ready", b"alias-ready")
+            expect_line(shell, b"/bin/aux/procsmoke bad-exec /tmp/native/bad-entry", b"invalid-entry-rejected")
+            expect_line(shell, b"/bin/aux/procsmoke rendezvous", b"rendezvous-smoke-ok")
+            expect_line(shell, b"/bin/aux/procsmoke semaphore", b"semaphore-smoke-ok")
+            command = b"/tmp/native/native-smoke argd"
+            if target == "aarch64":
+                expect_line(shell, b"mkdir /tmp/version && echo prepared", b"prepared")
+                version_listener = context.enter_context(socket.socket())
+                publish_tcp(shell, listen_local(version_listener), b"smokeversion")
+                version_peer = workers.submit(serve_9p, version_listener,
+                                              executables={b"remote": b"version-ok\n"}, version_offer=b"9P2000.t")
+                command += b" <>[7]/srv/smokeversion"
+            output = shell.command(command).partition(b"\n")[2].splitlines()
+            if output != [b"native-plan9-ok", b"native-exec-elf-ok"]:
+                raise RuntimeError(f"unexpected native Plan 9 executable output: {output!r}")
+            if target == "x86_64":
+                expect_line(shell, b"! test -e /env/native_orclose && echo env-clunk-ok", b"env-clunk-ok")
+                expect_line(shell, b"/tmp/native/native-smoke badp || echo $status", b"invalid exit string")
+                expect_line(shell, b"/tmp/native/native-smoke long || echo $status", b"X" * 127)
+            if version_peer is not None:
+                expect_line(shell, b"cat /tmp/version/remote", b"version-ok")
+            if upstream_echo is not None:
+                command = b"/tmp/native/upstream-echo 9front echo online && echo upstream-exit-ok"
+                output = shell.command(command).partition(b"\n")[2].splitlines()
+                if output != [b"9front echo online", b"upstream-exit-ok"]:
+                    raise RuntimeError(f"unexpected upstream echo output: {output!r}")
+                print(f"{arch}: the upstream 9front echo executable passed")
+            if upstream_utilities is not None:
+                check_native_utilities(shell)
+        finally:
+            if target == "x86_64":
+                shell.command(b"unmount /tmp/native-alias; rm /tmp/native-alias")
+            shell.command(b"unmount /tmp/native; rm /srv/smokeaout /tmp/native-local")
+            if version_peer is not None:
+                shell.command(b"unmount /tmp/version; rm /srv/smokeversion")
+        peer.result(timeout=10)
+        if version_peer is not None:
+            version_peer.result(timeout=10)
+
+
 def check_9p_mount(shell):
     def expect(command, expected, timeout=25):
         expect_line(shell, command, expected, timeout)
@@ -1183,6 +1347,12 @@ def check_9p_mount(shell):
         factotum = workers.submit(serve_9p, agent, True)
         expect(b"mkdir /mnt/factotum; @ { cd /srv && mount -n ./smokefactotum /mnt/factotum } && echo factotum-mounted",
                b"factotum-mounted")
+        expect(b"@ { rfork nm; test -e /net/iproute && test -e '#c/cons' && ! test -e '#I/iproute' "
+               b"&& @ { rfork n; ! test -e '#I/iproute' } && echo device-mask-ok }", b"device-mask-ok")
+        expect(b"mkdir /tmp/nomnt-device; @ { rfork n; bind '#I' /tmp/nomnt-device && rfork m "
+               b"&& unmount '#I' /tmp/nomnt-device && echo device-unmount-ok }; rm /tmp/nomnt-device",
+               b"device-unmount-ok")
+        expect(b"test -e '#I/iproute' && echo parent-device-ok", b"parent-device-ok")
         expect(b"mkdir /tmp/mnt-factotum; @ { rfork nm && { mount -n smokefactotum /tmp/mnt-factotum || echo mount-blocked } }",
                b"mount-blocked")
         expect(b"mount -n smokefactotum /tmp/mnt-factotum && unmount /tmp/mnt-factotum && cat /mnt/factotum/rpc && echo session-reused",
@@ -1204,7 +1374,7 @@ def check_9p_mount(shell):
         expect(b"unmount /tmp/local9p /tmp/mnt9p && echo union-unmounted", b"union-unmounted")
         expect(b"echo from-client > /tmp/mnt9p/new; cat /tmp/mnt9p/new", b"from-client")
         expect(b"echo shorter > /tmp/mnt9p/new; cat /tmp/mnt9p/new", b"shorter")
-        expect(b"chmod 600 /tmp/mnt9p/new && rm /tmp/mnt9p/new && echo remote-wstat-remove", b"remote-wstat-remove")
+        expect(b"chmod 600 /tmp/mnt9p/new && chown glenda:users /tmp/mnt9p/new && rm /tmp/mnt9p/new && echo remote-wstat-remove", b"remote-wstat-remove")
         expect(b"{ unmount /srv/smoke9p /tmp/mnt9p; cat } < /tmp/mnt9p/remote", b"hello-9p")
         expect(b"rm /srv/smoke9p && echo service-removed", b"service-removed")
         peer.result(timeout=10)
@@ -2103,10 +2273,165 @@ def check_rootdisk(qemu, log, directory):
                 process.wait()
 
 
+def check_firmware_boot_info(qmp, path, address, length, ranges, rootfs, machine):
+    qmp.call("pmemsave", val=address, size=length, filename=str(path))
+    block = path.read_bytes()
+    if len(block) != length or struct.unpack_from(">II", block) != (length, 0):
+        raise RuntimeError("invalid Open Firmware boot info header")
+    offset = 8
+    tags = []
+    while offset + 8 <= length:
+        kind, size = struct.unpack_from(">II", block, offset)
+        if size < 8 or offset + size > length:
+            raise RuntimeError("invalid Open Firmware boot info tag size")
+        tags.append((kind, block[offset + 8:offset + size]))
+        offset += (size + 7) & -8
+    if offset != length or [kind for kind, _ in tags] != [6, 3, 3, 4, 2, 0]:
+        raise RuntimeError("invalid Open Firmware boot info tag sequence")
+    memory, init, archive, meminfo, loader, end_tag = (data for _, data in tags)
+    expected_memory = b"".join(struct.pack(">IIQQII", 24, 0, start, end - start, 7, 0)
+                               for start, end in ranges)
+    if memory != expected_memory or meminfo != struct.pack(">II", 0, sum(end - start for start, end in ranges) // 1024):
+        raise RuntimeError("Open Firmware boot info memory map differs from reserved memory listing")
+    if (archive != struct.pack(">II", *rootfs) + b"rootfs.cpio\0"
+            or loader != b"Plan 9 Rust Open Firmware\0" or end_tag):
+        raise RuntimeError("invalid Open Firmware rootfs or loader boot info tags")
+    init_start, init_end = struct.unpack_from(">II", init)
+    if init[8:] != b"boot/init\0" or not rootfs[0] <= init_start < init_end <= rootfs[1]:
+        raise RuntimeError("Open Firmware boot info init module is outside the initial rootfs")
+    qmp.call("pmemsave", val=init_start, size=20, filename=str(path))
+    header = path.read_bytes()
+    if header[:7] != b"\x7fELF\x02\x02\x01" or struct.unpack_from(">HH", header, 16) != (2, machine):
+        raise RuntimeError("Open Firmware init module does not point to the expected ELF image")
+
+
+def prepare_native_of_image(arch, scratch, qemu, upstream_echo=None):
+    assembler, entry, base = {
+        "power64": ("powerpc64-linux-gnu", 0x1028, 0x1000),
+        "sparc64": ("sparc64-linux-gnu", 0x2020, 0x2000),
+    }[arch]
+    fixture = Path(__file__).with_name(f"native-{arch}-smoke.S")
+    obj, linked, text_path = (scratch / name for name in ("native.o", "native.elf", "native.text"))
+    subprocess.run([assembler + "-as", "-o", obj, fixture], check=True, timeout=15)
+    subprocess.run([assembler + "-ld", f"-Ttext={entry:#x}", "--entry=_start", "-o", linked, obj], check=True, timeout=15)
+    subprocess.run([assembler + "-objcopy", "-O", "binary", "-j", ".text", linked, text_path], check=True, timeout=15)
+    text = text_path.read_bytes()
+    def image(start):
+        if arch == "sparc64":
+            header = struct.pack(">8I", 0x09cb, len(text), 1, 255, 0, start, 0, 0)
+        else:
+            header = struct.pack(">8IQ", 0x8b63, len(text), 1, 255, 0, 0, 0, 0, start)
+        return header + text + b"\xa9"
+
+    fixtures = {"native-smoke": image(entry), "bad-entry": image(base)}
+    if upstream_echo:
+        fixtures["plan9-echo"] = upstream_echo.read_bytes()
+    for name, image in fixtures.items():
+        path = scratch / name
+        path.write_bytes(image)
+        path.chmod(0o755)
+    rootfs = scratch / "native-rootfs.cpio"
+    index = qemu.index("-initrd") + 1
+    shutil.copyfile(qemu[index], rootfs)
+    subprocess.run(["cpio", "--quiet", "-A", "-o", "-H", "newc", "-F", rootfs], cwd=scratch,
+                   input="\n".join(fixtures) + "\n", text=True, check=True, timeout=15)
+    return qemu[:index] + [str(rootfs)] + qemu[index + 1:]
+
+
+def check_open_firmware(arch, shell, qmp, scratch, native_abi=False, upstream_echo=False):
+    platform = arch.encode("ascii")
+    entry = rb"Plan 9 Rust Open Firmware entry \(" + platform + rb"\)\r*\n"
+    shell.read_until(re.compile(entry), 45, "Rust Open Firmware entry")
+    summary = rb"open-firmware " + platform + rb": ([1-9][0-9]*) bytes available\r*\n"
+    output = shell.read_until(re.compile(summary), 10, "Open Firmware memory summary")
+    ranges = [tuple(int(value, 16) for value in pair)
+              for pair in re.findall(rb"^  (0x[0-9a-f]+)\.\.(0x[0-9a-f]+)$", output, re.M)]
+    image_start = 0x00400000
+    ordered = sorted(ranges)
+    if (not ranges or any(start >= end or start <= image_start < end for start, end in ranges)
+            or any(left[1] > right[0] for left, right in zip(ordered, ordered[1:]))):
+        raise RuntimeError(f"invalid Open Firmware memory ranges: {ranges}")
+    output = shell.read_until(re.compile(rb", [1-9][0-9]* entries\r*\n"), 10, "Open Firmware initial root file system")
+    module = re.search(rb"open-firmware " + platform + rb": rootfs\.cpio (0x[0-9a-f]+)\.\.(0x[0-9a-f]+)$", output)
+    if not module:
+        raise RuntimeError(f"missing Open Firmware root file system range: {output!r}")
+    module_start, module_end = (int(address, 16) for address in module.groups())
+    page = 8192 if arch == "sparc64" else 4096
+    reserved_start = module_start & -page
+    reserved_end = (module_end + page - 1) & -page
+    if module_start >= module_end or any(start < reserved_end and reserved_start < end for start, end in ranges):
+        raise RuntimeError(f"Open Firmware root file system overlaps available memory: {module.group()!r}")
+    programs = rb"open-firmware " + platform + rb": validated boot/init at 0x[0-9a-f]+ and rc/bin/rc at 0x[0-9a-f]+\r*\n"
+    shell.read_until(re.compile(programs), 5, "Open Firmware initial user program ELF images")
+    output = shell.read_until(re.compile(rb" bytes\r*\n"), 5, "Open Firmware kernel boot info")
+    handoff = re.search(rb"boot info at physical (0x[0-9a-f]+), ([1-9][0-9]*)$", output)
+    if not handoff:
+        raise RuntimeError(f"missing Open Firmware boot info location: {output!r}")
+    address, length = handoff.groups()
+    address, length = int(address, 16), int(length)
+    if address % 8 or length % 8 or address < image_start or address + length > module_start:
+        raise RuntimeError("Open Firmware boot info is outside the loader reservation")
+    size = str(page).encode("ascii")
+    claimed = rb"open-firmware " + platform + rb": claimed, tested and released " + size
+    shell.read_until(re.compile(claimed + rb" bytes at 0x[1-9a-f][0-9a-f]*\r*\n"), 10,
+                     "Open Firmware claim, memory access and release")
+    clock = rb"open-firmware " + platform + rb": hardware clock advanced \([1-9][0-9]* Hz\)\r*\n"
+    shell.read_until(re.compile(clock), 10, "Open Firmware CPU clock discovery and hardware counter")
+    direct = rb"open-firmware " + platform + rb": direct console "
+    shell.read_until(re.compile(direct + rb"ready\r*\n"), 5, "direct console output")
+    check_firmware_boot_info(qmp, scratch / "boot-info.bin", address, length, ranges,
+                             (module_start, module_end), 43 if arch == "sparc64" else 21)
+    shell.process.stdin.write(b"Z")
+    shell.process.stdin.flush()
+    shell.read_until(re.compile(direct + rb"received 5a\r*\n"), 5, "direct console input")
+    if arch == "sparc64":
+        shell.read_until(re.compile(rb"timer interrupt, user syscall and 8 KiB page permissions passed\r*\n"),
+                         5, "SPARC64 timer interrupt, user syscall, read-only text and non-executable data")
+    boot = shell.read_prompt(30)
+    if b"[kstart] switching to user mode" not in boot:
+        raise RuntimeError(f"{arch} did not enter the shared kernel and start init")
+    expect_line(shell, b"/bin/uname", b"Plan9 plan9rs 1.0 " + platform)
+    expect_line(shell, b"echo $cputype $objtype", platform + b" " + platform)
+    expect_line(shell, b"echo open-firmware > /tmp/ofboot; cat /tmp/ofboot", b"open-firmware")
+    expect_line(shell, b"seq 1 3000 | wc -l", b"3000")
+    expect_line(shell, b"/bin/aux/procsmoke clock", b"clock-smoke-ok")
+    expect_line(shell, b"/bin/aux/procsmoke semaphore", b"semaphore-smoke-ok")
+    expect_line(shell, b"/bin/aux/procsmoke descriptor-exec", b"descriptor-exec-smoke-ok")
+    check_descriptor_device(shell)
+    expect_line(shell, b"/bin/aux/procsmoke " + platform, platform + b" process checks passed", timeout=45)
+    if native_abi:
+        expect_line(shell, b"/bin/aux/procsmoke bad-exec /bad-entry", b"invalid-entry-rejected")
+        expect_line(shell, b"/bin/aux/procsmoke rendezvous", b"rendezvous-smoke-ok")
+        shell.command(b"echo abc > /tmp/native-data")
+        output = shell.command(b"/native-smoke argd || echo $status").partition(b"\n")[2].splitlines()
+        if output != [b"native-plan9-ok", b"native-exec-elf-ok"]:
+            raise RuntimeError(f"unexpected {arch} native Plan 9 output: {output!r}")
+        if upstream_echo:
+            expect_line(shell, b"/plan9-echo upstream-plan9-echo-ok", b"upstream-plan9-echo-ok")
+
+
+def check_ia32_entry(shell):
+    entry = rb"Plan 9 Rust IA32 protected-mode entry \(long mode available: false\)\r*\n"
+    shell.read_until(re.compile(entry), 45, "32-bit protected-mode kernel entry")
+    output = shell.read_until(re.compile(rb" conventional bytes below 4 GiB\r*\n"), 5,
+                              "IA32 UEFI memory handoff")
+    count = re.search(rb"ia32: ([1-9][0-9]*)$", output)
+    if count is None or int(count.group(1)) < 16 << 20:
+        raise RuntimeError("IA32 UEFI memory handoff has less than 16 MiB of conventional RAM")
+    shell.read_until(re.compile(rb"ia32: paging and PIT interrupts passed\r*\n"), 5,
+                     "IA32 paging and repeated clock interrupts")
+    shell.read_until(re.compile(rb"ia32: ring 3 syscall return and page protection passed\r*\n"), 5,
+                     "IA32 ring 3 syscall return and page faults")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--network", action="store_true")
+    parser.add_argument("--open-firmware", action="store_true")
     parser.add_argument("--mount", action="store_true")
+    parser.add_argument("--native-abi", action="store_true")
+    parser.add_argument("--native-plan9-echo", type=Path)
+    parser.add_argument("--native-plan9-utilities", type=Path)
     parser.add_argument("--panic", action="store_true")
     parser.add_argument("--dump", action="store_true")
     parser.add_argument("--cpu-service", action="store_true")
@@ -2120,10 +2445,21 @@ def main():
     parser.add_argument("log")
     parser.add_argument("qemu", nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    if args.arch in ("i386", "i486", "i586", "i686"):
+    if args.arch in ("x86-native", "i386", "i486", "i586", "i686"):
         args.arch = "x86"
+    if args.open_firmware and args.arch not in ("sparc64", "power64"):
+        parser.error("--open-firmware requires sparc64 or power64")
     if args.acid and kernel_arch(args.arch) != "x86_64":
         parser.error("--acid requires the x86_64 guest")
+    if args.native_abi and kernel_arch(args.arch) not in ("x86", "x86_64", "aarch64", "power64", "sparc64"):
+        parser.error("--native-abi requires an IA32, AMD64, AArch64, POWER64 or SPARC64 guest")
+    if args.native_abi and args.arch in ("power64", "sparc64") and not args.open_firmware:
+        parser.error("POWER64 and SPARC64 native ABI tests require --open-firmware")
+    if args.native_plan9_echo and (not args.native_abi or not args.native_plan9_echo.is_file()):
+        parser.error("--native-plan9-echo requires --native-abi and a local echo executable")
+    if args.native_plan9_utilities and (not args.native_abi or args.arch != "x86_64" or not all(
+            (args.native_plan9_utilities / name).is_file() for name in NATIVE_UTILITIES)):
+        parser.error("--native-plan9-utilities requires the AMD64 native ABI test and a directory containing cat, ls, pwd and rc")
     if args.native_acid_iso and not args.acid:
         parser.error("--native-acid-iso requires --acid")
     if args.ticket_port is not None and (not args.plan9port or not 1 <= args.ticket_port <= 65535):
@@ -2131,6 +2467,8 @@ def main():
     qemu = args.qemu[1:] if args.qemu[:1] == ["--"] else args.qemu
     if not qemu:
         parser.error("expected a QEMU command after --")
+    if args.native_abi:
+        qemu += ["-rtc", "base=2032-02-29T01:02:03,clock=vm"]
 
     try:
         with tempfile.TemporaryDirectory(prefix="plan9-qmp-") as tmp, \
@@ -2141,6 +2479,8 @@ def main():
                 check_rootdisk(qemu, log, tmp)
             else:
                 qmp_path = Path(tmp) / "qmp"
+                if args.open_firmware and args.native_abi:
+                    qemu = prepare_native_of_image(args.arch, Path(tmp), qemu, args.native_plan9_echo)
                 if args.dump:
                     dump_image = Path(tmp) / "dump.img"
                     create_image(dump_image, "dump", 2 * int(qemu[qemu.index("-m") + 1]) << 20)
@@ -2172,8 +2512,12 @@ def main():
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(f"{args.arch}: {error}; see {args.log}", file=sys.stderr)
         return 1
-    checks = ("DHCP, IPv4/IPv6 ICMP, TCP/UDP echo and listeners, UDP headers, DNS/CS, GRE, RUDP, ESP, ARP, ipmux, capture, dual-stack forwarding and traceroute" if args.network else
+    checks = ("IA32 UEFI handoff, paging, PIT, ring 3 syscall return and page protection" if args.arch == "x86-probe" else
+              "Open Firmware boot, project ELF and native Plan 9 a.out" if args.open_firmware and args.native_abi else
+              "Open Firmware handoff, shared kernel, init, rc, shell I/O and process regression" if args.open_firmware else
+              "DHCP, IPv4/IPv6 ICMP, TCP/UDP echo and listeners, UDP headers, DNS/CS, GRE, RUDP, ESP, ARP, ipmux, capture, dual-stack forwarding and traceroute" if args.network else
               "9P mount, authentication, fid lifetime, reply multiplexing, cancellation and disconnect" if args.mount else
+              "9front a.out loading, system calls, notes, fork and exec" if args.native_abi else
               "panic diagnostics and saved physical memory dump" if args.dump else
               "formatted panic, kernel backtrace and reboot" if args.panic and args.cpu_service else
               "formatted panic, kernel backtrace and halt" if args.panic else
@@ -2182,7 +2526,7 @@ def main():
               "local root sync, abrupt shutdown recovery and corrupt checkpoint fallback" if args.rootdisk else
               "native authsrv tickets with distinct client and server keys" if args.ticket_port else
               "plan9port factotum, Fossil crash recovery and Venti archive restore" if args.plan9port else
-              "boot and shell, device/process listings, rc login profiles and environment groups")
+              "boot and shell, device/process listings, pipes, rc login profiles and environment groups")
     print(f"{args.arch}: {checks} passed")
     return 0
 
@@ -2208,7 +2552,12 @@ def run_qemu(args, qemu, qmp_path, peer, guest, workers, log, selector, sock):
             connect_qmp(sock, qmp_path, process)
             qmp = Qmp(sock)
             with qmp.stream:
-                if args.network:
+                if args.open_firmware:
+                    check_open_firmware(args.arch, shell, qmp, qmp_path.parent, args.native_abi,
+                                        args.native_plan9_echo is not None)
+                elif args.arch == "x86-probe":
+                    check_ia32_entry(shell)
+                elif args.network:
                     shell.read_prompt(90)
                     udp_port = check_network(shell, qmp)
                     check_wire_network(shell, peer, lock, esp_packets, raw_packets, udp_port)
@@ -2216,6 +2565,11 @@ def run_qemu(args, qemu, qmp_path, peer, guest, workers, log, selector, sock):
                     shell.read_prompt(90)
                     wait_for_dhcp(shell)
                     check_9p_mount(shell)
+                elif args.native_abi:
+                    shell.read_prompt(90)
+                    wait_for_dhcp(shell)
+                    check_native_abi(shell, args.arch, args.native_plan9_echo, args.native_plan9_utilities)
+                    expect_line(shell, b"/bin/aux/procsmoke clock", b"clock-smoke-ok")
                 elif args.panic or args.dump:
                     check_panic(shell, qmp, args.arch, args.cpu_service, args.dump)
                 elif args.rc_reference:
