@@ -8,3 +8,4 @@ name = "uefiboot"
 path = "src/main.rs"
 
 [dependencies]
+plan9-bootfs = { path = "../crates/bootfs" }

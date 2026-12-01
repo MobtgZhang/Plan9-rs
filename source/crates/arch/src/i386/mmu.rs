@@ -1,4 +1,4 @@
-//! i386 MMU control stubs (2-level paging; CR3/CR2 based).
+//! i386 MMU control for two-level paging.
 #![allow(dead_code)]
 
 extern crate plan9_common;
@@ -15,29 +15,53 @@ pub fn cr3_read() -> PhysAddr {
 
 /// Switch the page-table base (CR3) — implicitly flushes the TLB.
 #[inline]
-pub unsafe fn cr3_write(pa: PhysAddr) {
-    cpu::cr3_write((pa.as_u64() & 0xFFFF_F000) as u32);
+pub fn cr3_write(pa: PhysAddr) {
+    unsafe { cpu::cr3_write((pa.as_u64() & 0xFFFF_F000) as u32) }
+}
+
+/// Install a non-PAE directory that maps the active code, stack and descriptor tables.
+pub unsafe fn enable(root: *const super::paging::PageTable) {
+    enable_directory(root, 0);
+}
+
+pub unsafe fn enable_large_pages(root: *const super::paging::PageTable) {
+    enable_directory(root, 1 << 4);
+}
+
+unsafe fn enable_directory(root: *const super::paging::PageTable, cr4_flags: u32) {
+    core::arch::asm!(
+        "mov eax, cr4",
+        "and eax, 0xffffffcf",
+        "or eax, {flags}",
+        "mov cr4, eax",
+        "mov cr3, {root}",
+        "mov eax, cr0",
+        "or eax, 0x80010000",
+        "mov cr0, eax",
+        root = in(reg) root,
+        flags = in(reg) cr4_flags,
+        out("eax") _,
+        options(nostack),
+    );
 }
 
 /// Alias kept for `sched.rs` compatibility.
 #[inline]
-pub unsafe fn switch_page_table(pa: PhysAddr) {
+pub fn switch_page_table(pa: PhysAddr) {
     cr3_write(pa);
 }
 
 /// Invalidate one TLB entry (INVLPG).
 #[inline]
-pub unsafe fn invlpg(_addr: VirtAddr) {
-    // i386 has INVLPG; a full flush via CR3 rewrite is the portable stub.
-    let cur = cpu::cr3_read();
-    cpu::cr3_write(cur);
+pub fn invlpg(addr: VirtAddr) {
+    unsafe { core::arch::asm!("invlpg [{addr}]", addr = in(reg) addr.as_u64() as u32, options(nostack, preserves_flags)) }
 }
 
 /// Flush the whole TLB (CR3 rewrite).
 #[inline]
-pub unsafe fn flush_tlb() {
+pub fn flush_tlb() {
     let cur = cpu::cr3_read();
-    cpu::cr3_write(cur);
+    unsafe { cpu::cr3_write(cur) }
 }
 
 /// Read the faulting virtual address (CR2).

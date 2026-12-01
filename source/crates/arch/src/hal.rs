@@ -10,6 +10,10 @@
 // ============================================================================
 
 pub mod boot {
+    #[cfg(target_arch = "sparc64")]
+    pub use crate::sparc64::{early_init, paging_init};
+    #[cfg(target_arch = "powerpc64")]
+    pub use crate::power64::{early_init, paging_init};
     #[cfg(target_arch = "mips64")]
     pub use crate::mips64::{early_init, paging_init};
     /// Early architecture bring-up (console, timer, trait registry).
@@ -42,6 +46,10 @@ pub mod boot {
 // ============================================================================
 
 pub mod paging {
+    #[cfg(target_arch = "sparc64")]
+    pub use crate::sparc64::paging::*;
+    #[cfg(target_arch = "powerpc64")]
+    pub use crate::power64::paging::*;
     #[cfg(target_arch = "mips64")]
     pub use crate::mips64::paging::*;
     #[cfg(target_arch = "x86_64")]
@@ -61,6 +69,10 @@ pub mod paging {
 // ============================================================================
 
 pub mod mmu {
+    #[cfg(target_arch = "sparc64")]
+    pub use crate::sparc64::mmu::*;
+    #[cfg(target_arch = "powerpc64")]
+    pub use crate::power64::mmu::*;
     #[cfg(target_arch = "mips64")]
     pub use crate::mips64::mmu::*;
     #[cfg(target_arch = "x86_64")]
@@ -80,6 +92,10 @@ pub mod mmu {
 // ============================================================================
 
 pub mod cpu {
+    #[cfg(target_arch = "sparc64")]
+    pub use crate::sparc64::cpu::{cli, disable_interrupts, enable_interrupts, hlt, interrupts_enabled, sti};
+    #[cfg(target_arch = "powerpc64")]
+    pub use crate::power64::cpu::{cli, disable_interrupts, enable_interrupts, hlt, interrupts_enabled, sti};
     #[cfg(target_arch = "mips64")]
     pub use crate::mips64::cpu::{cli, disable_interrupts, enable_interrupts, hlt, interrupts_enabled, sti};
     #[cfg(target_arch = "x86_64")]
@@ -128,39 +144,41 @@ pub mod cpu {
 pub mod io {
     #[cfg(target_arch = "x86_64")]
     pub use crate::x86_64::{inb, inl, inw, io_delay, outb, outl, outw, wait};
+    #[cfg(target_arch = "x86")]
+    pub use crate::i386::cpu::{inb, inl, inw, io_delay, outb, outl, outw, wait};
 
     /// Port I/O does not exist on MMIO-only architectures; these stubs
     /// trap loudly so that accidental x86 device code on other targets
     /// is caught immediately.
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     pub fn inb(_port: u16) -> u8 {
         panic!("io::inb called on a non-port-I/O architecture")
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     pub fn outb(_port: u16, _val: u8) {
         panic!("io::outb called on a non-port-I/O architecture")
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     pub fn inw(_port: u16) -> u16 {
         panic!("io::inw called on a non-port-I/O architecture")
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     pub fn outw(_port: u16, _val: u16) {
         panic!("io::outw called on a non-port-I/O architecture")
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     pub fn inl(_port: u16) -> u32 {
         panic!("io::inl called on a non-port-I/O architecture")
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     pub fn outl(_port: u16, _val: u32) {
         panic!("io::outl called on a non-port-I/O architecture")
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     pub fn io_delay() {}
 
     /// Short busy-wait (x86 `wait`); on other architectures a spin.
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     pub fn wait() {
         for _ in 0..64 {
             core::hint::spin_loop();
@@ -173,6 +191,10 @@ pub mod io {
 // ============================================================================
 
 pub mod console {
+    #[cfg(target_arch = "sparc64")]
+    pub use crate::sparc64::uart::*;
+    #[cfg(target_arch = "powerpc64")]
+    pub use crate::power64::uart::*;
     #[cfg(target_arch = "mips64")]
     pub use crate::mips64::uart::*;
     #[cfg(target_arch = "x86_64")]
@@ -237,6 +259,10 @@ pub mod console {
 // ============================================================================
 
 pub mod context {
+    #[cfg(target_arch = "sparc64")]
+    pub use crate::sparc64::context::*;
+    #[cfg(target_arch = "powerpc64")]
+    pub use crate::power64::context::*;
     #[cfg(target_arch = "mips64")]
     pub use crate::mips64::context::*;
     #[cfg(target_arch = "x86_64")]
@@ -256,6 +282,10 @@ pub mod context {
 // ============================================================================
 
 pub mod switch_to_user {
+    #[cfg(target_arch = "sparc64")]
+    pub use crate::sparc64::switch_to_user::*;
+    #[cfg(target_arch = "powerpc64")]
+    pub use crate::power64::switch_to_user::*;
     #[cfg(target_arch = "mips64")]
     pub use crate::mips64::switch_to_user::*;
     #[cfg(target_arch = "x86_64")]
@@ -275,6 +305,10 @@ pub mod switch_to_user {
 // ============================================================================
 
 pub mod timer {
+    #[cfg(target_arch = "sparc64")]
+    pub use crate::sparc64::timer::*;
+    #[cfg(target_arch = "powerpc64")]
+    pub use crate::power64::timer::*;
     #[cfg(target_arch = "mips64")]
     pub use crate::mips64::timer::*;
     #[cfg(target_arch = "x86_64")]
@@ -347,8 +381,8 @@ pub fn copy_kernel_half(dst_root: u64, src_root: u64) {
     #[cfg(target_arch = "loongarch64")]
     crate::loongarch64::copy_kernel_half(dst_root, src_root);
     #[cfg(target_arch = "x86")]
-    let _ = (dst_root, src_root);
-    #[cfg(target_arch = "mips64")]
+    unsafe { crate::i386::paging::copy_kernel_mappings(dst_root, src_root) };
+    #[cfg(any(target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64"))]
     let _ = (dst_root, src_root);
 }
 
@@ -366,8 +400,8 @@ pub fn register_frame_allocator(hook: fn() -> Option<u64>) {
     #[cfg(target_arch = "loongarch64")]
     unsafe { crate::loongarch64::register_frame_allocator(hook) };
     #[cfg(target_arch = "x86")]
-    let _ = hook;
-    #[cfg(target_arch = "mips64")]
+    crate::i386::paging::register_frame_allocator(hook);
+    #[cfg(any(target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64"))]
     let _ = hook;
 }
 
@@ -381,7 +415,7 @@ pub fn set_switch_frame(frame_phys: u64) {
     #[cfg(target_arch = "loongarch64")]
     crate::loongarch64::set_switch_frame(frame_phys);
     #[cfg(target_arch = "x86")]
-    let _ = frame_phys;
-    #[cfg(target_arch = "mips64")]
+    crate::i386::switch_to_user::set_switch_frame(frame_phys);
+    #[cfg(any(target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64"))]
     let _ = frame_phys;
 }

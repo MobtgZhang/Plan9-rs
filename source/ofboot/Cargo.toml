@@ -1,0 +1,13 @@
+[package]
+name = "plan9-ofboot"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+plan9-bootfs = { path = "../crates/bootfs" }
+
+[[bin]]
+name = "plan9_ofboot"
+path = "src/main.rs"
+test = false
+bench = false

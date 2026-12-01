@@ -8,6 +8,7 @@ build = "build.rs"
 panic-smoke = []
 
 [dependencies]
+plan9-bootfs = { path = "../bootfs" }
 plan9-common = { path = "../common", features = ["alloc"] }
 plan9-arch = { path = "../arch" }
 plan9_drivers = { path = "../drivers" }

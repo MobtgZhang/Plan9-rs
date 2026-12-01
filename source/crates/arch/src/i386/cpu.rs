@@ -2,13 +2,13 @@
 #![allow(dead_code)]
 
 #[inline(always)]
-pub unsafe fn cli() {
-    core::arch::asm!("cli", options(nostack, preserves_flags));
+pub fn cli() {
+    unsafe { core::arch::asm!("cli", options(nostack, preserves_flags)) }
 }
 
 #[inline(always)]
-pub unsafe fn sti() {
-    core::arch::asm!("sti", options(nostack, preserves_flags));
+pub fn sti() {
+    unsafe { core::arch::asm!("sti", options(nostack, preserves_flags)) }
 }
 
 #[inline(always)]
@@ -19,7 +19,7 @@ pub unsafe fn enable_interrupts() { sti() }
 #[inline(always)]
 pub fn interrupts_enabled() -> bool {
     let flags: u32;
-    unsafe { core::arch::asm!("pushfl; popl {f}", f = out(reg) flags, options()) };
+    unsafe { core::arch::asm!("pushfd", "pop {flags}", flags = out(reg) flags, options(preserves_flags)) };
     (flags & (1 << 9)) != 0 // EFLAGS.IF
 }
 
@@ -43,6 +43,54 @@ pub fn cr0_read() -> u32 {
 #[inline(always)]
 pub unsafe fn cr3_write(pa: u32) {
     core::arch::asm!("mov cr3, {v}", v = in(reg) pa, options());
+}
+
+#[inline(always)]
+pub fn outb(port: u16, value: u8) {
+    unsafe { core::arch::asm!("out dx, al", in("dx") port, in("al") value, options(nostack, preserves_flags)) };
+}
+
+#[inline(always)]
+pub fn inb(port: u16) -> u8 {
+    let value;
+    unsafe { core::arch::asm!("in al, dx", in("dx") port, out("al") value, options(nostack, preserves_flags)) };
+    value
+}
+
+#[inline(always)]
+pub fn outw(port: u16, value: u16) {
+    unsafe { core::arch::asm!("out dx, ax", in("dx") port, in("ax") value, options(nostack, preserves_flags)) };
+}
+
+#[inline(always)]
+pub fn inw(port: u16) -> u16 {
+    let value;
+    unsafe { core::arch::asm!("in ax, dx", in("dx") port, out("ax") value, options(nostack, preserves_flags)) };
+    value
+}
+
+#[inline(always)]
+pub fn outl(port: u16, value: u32) {
+    unsafe { core::arch::asm!("out dx, eax", in("dx") port, in("eax") value, options(nostack, preserves_flags)) };
+}
+
+#[inline(always)]
+pub fn inl(port: u16) -> u32 {
+    let value;
+    unsafe { core::arch::asm!("in eax, dx", in("dx") port, out("eax") value, options(nostack, preserves_flags)) };
+    value
+}
+
+#[inline(always)]
+pub fn io_delay() {
+    for _ in 0..4 {
+        outb(0x80, 0);
+    }
+}
+
+#[inline(always)]
+pub fn wait() {
+    unsafe { core::arch::asm!("wait", options(nostack)) };
 }
 
 #[inline(always)]

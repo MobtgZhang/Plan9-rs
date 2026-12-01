@@ -1,25 +1,15 @@
 //! i386 early console — 16550A port-I/O UART at COM1.
 #![allow(dead_code)]
 
+use super::cpu::{inb, outb};
+
 const COM1: u16 = 0x3F8;
-
-#[inline(always)]
-unsafe fn outb(port: u16, val: u8) {
-    core::arch::asm!("outb {v}, {p}", v = in(reg) val, p = in(reg) port, options(nostack));
-}
-
-#[inline(always)]
-unsafe fn inb(port: u16) -> u8 {
-    let v: u8;
-    core::arch::asm!("inb {p}, {v}", v = out(reg) v, p = in(reg) port, options(nostack));
-    v
-}
 
 pub fn init() {
     unsafe {
         outb(COM1 + 1, 0x00);
         outb(COM1 + 3, 0x80);
-        outb(COM1 + 0, 12);
+        outb(COM1, 1);
         outb(COM1 + 1, 0);
         outb(COM1 + 3, 0x03);
         outb(COM1 + 2, 0xC7);
@@ -34,6 +24,10 @@ pub fn putc(b: u8) {
         }
         outb(COM1, b);
     }
+}
+
+pub fn try_putc(b: u8) {
+    putc(b);
 }
 
 pub fn write_bytes(bytes: &[u8]) {

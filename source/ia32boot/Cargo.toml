@@ -1,0 +1,14 @@
+[package]
+name = "plan9-ia32boot"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+plan9-arch = { path = "../crates/arch" }
+plan9-common = { path = "../crates/common" }
+
+[[bin]]
+name = "plan9_ia32boot"
+path = "src/main.rs"
+test = false
+bench = false

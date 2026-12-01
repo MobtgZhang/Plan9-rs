@@ -51,7 +51,8 @@ impl Context {
     /// must be properly aligned and large enough.
     pub unsafe fn new(entry: fn(), stack_top: u64) -> Self {
         let mut ctx = Self::default();
-        ctx.rsp = (stack_top - 16) as u32;
+        ctx.rsp = ((stack_top & !15) - 4) as u32;
+        (ctx.rsp as *mut u32).write(0);
         ctx.ret = entry as u64 as u32;
         ctx
     }
@@ -83,35 +84,35 @@ impl Context {
 
 /// Save current context to the given Context structure.
 /// Returns 0 on first call; 1 if returning from a restore (setjmp).
-#[inline(always)]
-pub unsafe fn save_context(ctx: &mut Context) -> i32 {
-    let result: i32;
-    core::arch::asm!(
-        "mov [edi+0], ebx",
-        "mov [edi+4], ebp",
-        "mov [edi+8], esi",
-        "mov [edi+12], eax",   // r12 slot: esi on i386
-        "mov [edi+20], esp",
-        "mov [edi+24], ecx",   // return address placeholder
+#[unsafe(naked)]
+pub unsafe extern "C" fn save_context(_ctx: &mut Context) -> i32 {
+    core::arch::naked_asm!(
+        "mov edx, [esp + 4]",
+        "mov [edx + 0], ebx",
+        "mov [edx + 4], ebp",
+        "mov [edx + 8], esi",
+        "mov [edx + 12], edi",
+        "lea ecx, [esp + 4]",
+        "mov [edx + 24], ecx",
+        "mov ecx, [esp]",
+        "mov [edx + 28], ecx",
         "xor eax, eax",
-        "mov {res}, eax",
-        res = out(reg) result,
-        ctx = in(reg) ctx as *mut Context as u32,
-        options(),
+        "ret",
     );
-    result
 }
 
 /// Restore context and return with value `non_zero` (longjmp).
-#[inline(always)]
-pub unsafe fn restore_context(ctx: &Context, non_zero: i32) -> ! {
-    core::arch::asm!(
-        "mov esp, [eax+20]",
-        "mov eax, {v}",
-        "jmp [eax+24]",
-        v = in(reg) non_zero,
-        ctx = in(reg) ctx as *const Context as u32,
-        options(noreturn),
+#[unsafe(naked)]
+pub unsafe extern "C" fn restore_context(_ctx: &Context, _non_zero: i32) -> ! {
+    core::arch::naked_asm!(
+        "mov edx, [esp + 4]",
+        "mov eax, [esp + 8]",
+        "mov ebx, [edx + 0]",
+        "mov ebp, [edx + 4]",
+        "mov esi, [edx + 8]",
+        "mov edi, [edx + 12]",
+        "mov esp, [edx + 24]",
+        "jmp [edx + 28]",
     );
 }
 
@@ -184,7 +185,7 @@ impl Default for FpuState {
 #[inline]
 pub unsafe fn fpsave(state: &mut FpuState) {
     core::arch::asm!(
-        "fsave [{}]",
+        "fxsave [{}]",
         in(reg) state.data.as_mut_ptr() as u32,
         options(nostack)
     );
@@ -197,7 +198,7 @@ pub unsafe fn fpsave(state: &mut FpuState) {
 #[inline]
 pub unsafe fn fprestore(state: &FpuState) {
     core::arch::asm!(
-        "frstor [{}]",
+        "fxrstor [{}]",
         in(reg) state.data.as_ptr() as u32,
         options(nostack)
     );

@@ -1,16 +1,13 @@
-//! i386 (32-bit x86) module root.
-//!
-//! i386 is not one of the four supported targets (x86-64, aarch64,
-//! riscv64, loongarch64); these modules exist so the `hal` facade's
-//! `#[cfg(target_arch = "x86")]` arms resolve if a 32-bit x86 build is
-//! ever attempted. They are compiled only under `target_arch = "x86"`.
+//! Architecture support for 32-bit x86 protected mode.
 
 #![allow(dead_code)]
 
 pub mod context;
 pub mod cpu;
+pub mod interrupts;
 pub mod mmu;
 pub mod paging;
+pub mod regs;
 pub mod switch_to_user;
 pub mod timer;
 pub mod uart;
@@ -26,8 +23,8 @@ impl InterruptControl for I386Arch {
 }
 
 impl TimerArch for I386Arch {
-    fn init_timer(&self) {}
-    fn current_tick(&self) -> u64 { 0 }
+    fn init_timer(&self) { timer::init_timer() }
+    fn current_tick(&self) -> u64 { timer::current_tick() }
 }
 
 impl ContextArch for I386Arch {
@@ -41,8 +38,7 @@ impl Arch for I386Arch {
     fn cpu_id(&self) -> usize { 0 }
 }
 
-/// Early init stub.
-pub fn early_init() {}
+pub fn early_init() { uart::init() }
 
 /// Paging init stub (2-level tables brought up by boot code).
 pub fn paging_init() {}

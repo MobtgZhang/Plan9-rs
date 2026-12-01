@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/*",
     "uefiboot",
+    "ofboot",
+    "ia32boot",
     "crates/grub-cfg",
     "build_tool",
 ]
