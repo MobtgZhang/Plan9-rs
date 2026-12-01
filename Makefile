@@ -32,7 +32,7 @@ CARGO      ?= cargo
 ARCH       ?= x86_64
 MEM        ?= 512
 
-X86_ALIASES := i386 i486 i586 i686
+X86_ALIASES := x86-native i386 i486 i586 i686
 BOOT_ARCH   := $(if $(filter $(X86_ALIASES),$(ARCH)),x86,$(ARCH))
 PROJECT_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 SOURCE_DIR   := $(PROJECT_ROOT)/source
@@ -42,7 +42,7 @@ ISO_FILE     = $(BUILD_DIR)/plan9.iso
 # Cargo commands should run from source/ where the workspace is.
 CARGO_CMD = cd $(SOURCE_DIR) && $(CARGO)
 
-.PHONY: all build-tool kernel init esp rootfs iso check-all clean firmware-x86 firmware-i386 firmware-mips64el run run-console run-serial boot-smoke net-smoke mount-smoke native-9p-smoke panic-smoke rootdisk-smoke rc-diff acid-smoke help
+.PHONY: all build-tool kernel init esp rootfs iso ofboot ofboot-smoke check-all clean firmware-x86 firmware-i386 firmware-mips64el run run-console run-serial boot-smoke net-smoke mount-smoke native-9p-smoke native-abi-smoke panic-smoke rootdisk-smoke rc-diff acid-smoke help
 
 # =============================================================================
 # Build targets (delegate to build-tool)
@@ -67,6 +67,19 @@ rootfs: build-tool
 
 iso: build-tool
 	$(CARGO_CMD) run -p build-tool -- --arch $(ARCH) iso
+
+ofboot: build-tool
+	$(CARGO_CMD) run -p build-tool -- --arch $(ARCH) --build-dir "$(BUILD_DIR)" ofboot
+
+OF_QEMU_sparc64 ?= qemu-system-sparc64
+OF_QEMU_power64 ?= qemu-system-ppc64
+OF_MACHINE_sparc64 := sun4u
+OF_MACHINE_power64 := pseries
+
+ofboot-smoke: ofboot
+	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --open-firmware $(OF_SMOKE_FLAGS) "$(ARCH)" "$(BUILD_DIR)/ofboot-serial.log" -- \
+		$(OF_QEMU_$(ARCH)) -M $(OF_MACHINE_$(ARCH)) -m $(MEM) -vga none -nographic -serial stdio -monitor none \
+		-kernel "$(BUILD_DIR)/plan9-ofboot.elf" -initrd "$(BUILD_DIR)/rootfs.cpio"
 
 check-all: build-tool
 	$(CARGO_CMD) run -p build-tool -- check-all
@@ -93,6 +106,10 @@ UEFI_FW_i386 ?= $(IA32_FIRMWARE_CODE)
 UEFI_FW_x86 ?= $(UEFI_FW_i386)
 UEFI_VARS_i386 ?= $(if $(filter $(IA32_FIRMWARE_CODE),$(UEFI_FW_x86)),$(IA32_FIRMWARE_VARS))
 UEFI_VARS_x86 ?= $(UEFI_VARS_i386)
+UEFI_FW_x86-compat ?= $(UEFI_FW_x86)
+UEFI_VARS_x86-compat ?= $(if $(filter $(UEFI_FW_x86),$(UEFI_FW_x86-compat)),$(UEFI_VARS_x86))
+UEFI_FW_x86-probe = $(UEFI_FW_x86)
+UEFI_VARS_x86-probe = $(UEFI_VARS_x86)
 MIPS_FIRMWARE := $(PROJECT_ROOT)/build/firmware/bios_loongson3.bin
 MIPS_FIRMWARE_REV := 10b1d147c08812843b2053fa214a7b73b44a8c3a
 MIPS_FIRMWARE_SHA256 := cda2abb0ea3a2467e27a31c95bbfc2fcbd684a49d843e69769b131b4d1bc4500
@@ -110,7 +127,9 @@ QEMU_MACHINE_aarch64 = -M virt,highmem-mmio=off -cpu cortex-a72 -device ramfb $(
 QEMU_MACHINE_riscv64 = -M virt -device VGA $(QEMU_UEFI_KEYBOARD) -device virtio-keyboard-device
 QEMU_MACHINE_loongarch64 = -M virt -cpu la464 -device VGA $(QEMU_UEFI_KEYBOARD) -device virtio-keyboard-pci
 SMP ?= 4
-QEMU_MACHINE_x86 = -M q35 -cpu max -smp $(SMP)
+QEMU_MACHINE_x86 = -M q35 -cpu qemu32
+QEMU_MACHINE_x86-compat = -M q35 -cpu max -smp $(SMP)
+QEMU_MACHINE_x86-probe = $(QEMU_MACHINE_x86)
 QEMU_MIPS_ACCEL ?= -accel tcg,thread=multi
 QEMU_MACHINE_mips64el = $(QEMU_MIPS_ACCEL) -M loongson3-virt -cpu Loongson-3A4000 -smp $(SMP) -device virtio-keyboard-pci
 QEMU_NIC_mips64el = virtio-net-pci,romfile=
@@ -118,7 +137,7 @@ QEMU_NIC ?= $(or $(QEMU_NIC_$(BOOT_ARCH)),e1000)
 QEMU_BOOT = $(if $(filter mips64el,$(ARCH)),$(QEMU_MIPS_BOOT),-cdrom "$(ISO_FILE)")
 QEMU_MIPS_BOOT = -drive if=none,id=esp,format=raw,snapshot=on,file="$(BUILD_DIR)/esp.img" \
 	-device virtio-blk-pci,drive=esp,bootindex=0
-QEMU_SYSTEM = qemu-system-$(if $(filter x86,$(BOOT_ARCH)),x86_64,$(BOOT_ARCH))
+QEMU_SYSTEM = qemu-system-$(if $(filter x86-compat,$(BOOT_ARCH)),x86_64,$(if $(filter x86 x86-probe,$(BOOT_ARCH)),i386,$(BOOT_ARCH)))
 QEMU_CMD = $(QEMU_SYSTEM) $(QEMU_MACHINE_$(BOOT_ARCH)) -m $(MEM) $(UEFI_ARGS) $(QEMU_STORAGE) \
 	-netdev user,id=net0$(QEMU_NET_OPTIONS) -device $(QEMU_NIC),netdev=net0 $(QEMU_EXTRA_NETWORK) \
 	$(QEMU_BOOT) -monitor none
@@ -139,8 +158,8 @@ $(IA32_FIRMWARE_CODE) $(IA32_FIRMWARE_VARS): $(IA32_FIRMWARE_DIR)/edk2-i386-%.fd
 		printf '%s  %s\n' '$(IA32_FIRMWARE_SHA256_$*)' "$$temporary" | sha256sum -c -; \
 		mv "$$temporary" "$@"
 
-ifeq ($(BOOT_ARCH),x86)
-run run-console run-serial boot-smoke net-smoke mount-smoke native-9p-smoke panic-smoke rootdisk-smoke rc-diff acid-smoke: $(filter $(IA32_FIRMWARE_CODE) $(IA32_FIRMWARE_VARS),$(UEFI_FW) $(UEFI_VARS))
+ifneq ($(filter x86 x86-compat x86-probe,$(BOOT_ARCH)),)
+run run-console run-serial boot-smoke net-smoke mount-smoke native-abi-smoke native-9p-smoke panic-smoke rootdisk-smoke rc-diff acid-smoke: $(filter $(IA32_FIRMWARE_CODE) $(IA32_FIRMWARE_VARS),$(UEFI_FW) $(UEFI_VARS))
 endif
 
 firmware-mips64el: $(MIPS_FIRMWARE)
@@ -159,10 +178,19 @@ endif
 run: QEMU_OUTPUT = -display gtk $(if $(filter mips64el,$(ARCH)),-serial stdio)
 run-console: QEMU_OUTPUT = -display none -serial stdio
 run-serial: QEMU_OUTPUT = -display none -serial file:"$(BUILD_DIR)/serial.log"
-boot-smoke net-smoke mount-smoke native-9p-smoke rootdisk-smoke rc-diff acid-smoke: QEMU_OUTPUT = -display none -serial stdio
+boot-smoke net-smoke mount-smoke native-9p-smoke native-abi-smoke rootdisk-smoke rc-diff acid-smoke: QEMU_OUTPUT = -display none -serial stdio
 boot-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" "$(ARCH)" "$(BUILD_DIR)/smoke-serial.log" --
 net-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --network "$(ARCH)" "$(BUILD_DIR)/net-serial.log" --
 mount-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --mount "$(ARCH)" "$(BUILD_DIR)/mount-serial.log" --
+ifneq ($(filter $(ARCH),sparc64 power64),)
+native-abi-smoke: OF_SMOKE_FLAGS = --native-abi $(if $(NATIVE_PLAN9_ECHO),--native-plan9-echo "$(NATIVE_PLAN9_ECHO)")
+native-abi-smoke: ofboot-smoke
+else
+native-abi-smoke: run-native-abi
+run-native-abi: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --native-abi $(if $(NATIVE_PLAN9_ECHO),--native-plan9-echo "$(NATIVE_PLAN9_ECHO)") $(if $(NATIVE_PLAN9_UTILITIES),--native-plan9-utilities "$(NATIVE_PLAN9_UTILITIES)") "$(ARCH)" "$(BUILD_DIR)/native-abi-serial.log" --
+run-native-abi: QEMU_OUTPUT = -display none -serial stdio
+.PHONY: run-native-abi
+endif
 native-9p-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --plan9port "$(PLAN9PORT)" $(if $(PLAN9_TICKET_PORT),--ticket-port "$(PLAN9_TICKET_PORT)") "$(ARCH)" "$(BUILD_DIR)/native-9p-serial.log" --
 rc-diff: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --rc-reference "$(RC_REFERENCE)" "$(ARCH)" "$(BUILD_DIR)/rc-diff-serial.log" --
 rootdisk-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --rootdisk "$(ARCH)" "$(BUILD_DIR)/rootdisk-serial.log" --
@@ -177,7 +205,7 @@ panic-smoke: build-tool
 	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --panic --cpu-service "$(ARCH)" "$(BUILD_DIR)/reboot-serial.log" -- $(QEMU_CMD) $(QEMU_OUTPUT)
 	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --dump "$(ARCH)" "$(BUILD_DIR)/dump-serial.log" -- $(QEMU_CMD) $(QEMU_OUTPUT)
 
-run run-console run-serial boot-smoke net-smoke mount-smoke native-9p-smoke rootdisk-smoke rc-diff acid-smoke: iso
+run run-console run-serial boot-smoke net-smoke mount-smoke native-9p-smoke run-native-abi rootdisk-smoke rc-diff acid-smoke: iso
 	@test -f "$(UEFI_FW)" || { echo "No UEFI firmware for $(ARCH); set UEFI_FW_$(BOOT_ARCH)." >&2; exit 1; }
 	@if [ "$(ARCH)" = "riscv64" ] || [ -n "$(UEFI_VARS)" ]; then \
 		test -f "$(UEFI_VARS)" || { echo "No UEFI variables image for $(ARCH); set UEFI_VARS_$(BOOT_ARCH)." >&2; exit 1; }; \
@@ -199,18 +227,22 @@ help:
 	@echo "  esp          - Build the EFI System Partition"
 	@echo "  rootfs       - Build the root filesystem"
 	@echo "  iso          - Build the bootable ISO image"
-	@echo "  check-all    - cargo check all five bare-metal targets and the IA32 boot loader"
+	@echo "  ofboot       - Build the Open Firmware entry ELF for sparc64 or power64"
+	@echo "  check-all    - cargo check the UEFI and Open Firmware targets"
 	@echo "  clean        - Clean build artifacts"
 	@echo ""
 	@echo "Runtime targets:"
 	@echo "  run          - Launch QEMU with a graphical console"
 	@echo "  run-console  - Launch QEMU with an interactive serial console"
 	@echo "  run-serial   - Launch QEMU with serial output to build/<arch>/serial.log"
-	@echo "  boot-smoke   - Test the GOP menu, graphical keyboard and shell"
+	@echo "  boot-smoke   - Test the GOP menu, graphical keyboard and shell for UEFI system images"
+	@echo "                 ARCH=x86-probe tests IA32 paging, PIT, ring 3 and protection faults"
+	@echo "  ofboot-smoke - Test firmware handoff, shared kernel, serial shell and user processes"
 	@echo "  net-smoke    - Test DHCP, ICMP, TCP and UDP in QEMU"
 	@echo "  mount-smoke  - Test authenticated 9P mounts and remote file operations in QEMU"
 	@echo "  native-9p-smoke - Test factotum, Fossil and Venti with PLAN9PORT=/path/to/plan9port"
 	@echo "                    Set PLAN9_TICKET_PORT to test an independent Plan 9 authsrv instead"
+	@echo "  native-abi-smoke - Test native a.out on IA32, AMD64, AArch64, POWER64 or SPARC64"
 	@echo "  panic-smoke  - Test panic diagnostics, halt and restart in QEMU"
 	@echo "  rootdisk-smoke - Test local NVMe root checkpoint and recovery in QEMU"
 	@echo "  rc-diff      - Compare shell behavior with RC_REFERENCE=/path/to/plan9port/bin/rc"
@@ -218,7 +250,7 @@ help:
 	@echo "                 Add NATIVE_ACID_ISO=/path/to/9front.iso for native acid"
 	@echo ""
 	@echo "Variables:"
-	@echo "  ARCH=x86|x86_64|aarch64|riscv64|loongarch64|mips64el"
+	@echo "  ARCH=x86|x86-compat|x86-probe|x86_64|aarch64|riscv64|loongarch64|mips64el|sparc64|power64"
 	@echo "  x86 aliases: $(X86_ALIASES)"
 	@echo "  MEM=512                    # QEMU memory in MB"
 	@echo ""

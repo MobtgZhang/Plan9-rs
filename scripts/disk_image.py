@@ -8,7 +8,7 @@ import struct
 
 PAGE = 4096
 MAGIC = {"root": b"P9ROOT1\0", "dump": b"P9DUMP1\0"}
-MACHINES = {"x86_64": 62, "aarch64": 183, "riscv64": 243, "loongarch64": 258, "mips64el": 8}
+MACHINES = {"x86": 3, "x86_64": 62, "aarch64": 183, "riscv64": 243, "loongarch64": 258, "mips64el": 8}
 
 
 def create_image(path, kind, size):
@@ -25,21 +25,28 @@ def dump_info(image):
         raise ValueError("not a Plan9-rs dump disk")
     image.seek(PAGE)
     header = image.read(PAGE)
-    if len(header) != PAGE or header[:7] != b"\x7fELF\x02\x01\x01":
+    if len(header) != PAGE or header[:4] != b"\x7fELF" or header[4] not in (1, 2) or header[5:7] != b"\x01\x01":
         raise ValueError("no completed core on dump disk")
     kind, machine, version = struct.unpack_from("<HHI", header, 16)
-    phoff = struct.unpack_from("<Q", header, 32)[0]
-    header_size, entry_size, count = struct.unpack_from("<HHH", header, 52)
-    if kind != 4 or machine not in MACHINES.values() or version != 1 or phoff != 64 or header_size != 64 \
-            or entry_size != 56 or not 0 < count <= (PAGE - phoff) // entry_size:
+    elf32 = header[4] == 1
+    expected_header = 52 if elf32 else 64
+    program = struct.Struct("<8I" if elf32 else "<II6Q")
+    phoff = struct.unpack_from("<I" if elf32 else "<Q", header, 28 if elf32 else 32)[0]
+    header_size, entry_size, count = struct.unpack_from("<HHH", header, expected_header - 12)
+    if kind != 4 or machine not in MACHINES.values() or elf32 != (machine == MACHINES["x86"]) or version != 1 \
+            or phoff != expected_header or header_size != expected_header or entry_size != program.size \
+            or not 0 < count <= (PAGE - phoff) // entry_size:
         raise ValueError("invalid ELF core header")
     end = PAGE
     physical_end = 0
     segments = []
     diagnostic = None
     for index in range(count):
-        entry = struct.unpack_from("<II6Q", header, phoff + index * entry_size)
-        kind, _, offset, vaddr, paddr, filesz, memsz, align = entry
+        entry = program.unpack_from(header, phoff + index * entry_size)
+        if elf32:
+            kind, offset, vaddr, paddr, filesz, memsz, _, align = entry
+        else:
+            kind, _, offset, vaddr, paddr, filesz, memsz, align = entry
         if kind == 4:
             if diagnostic is not None or offset < phoff + count * entry_size or offset % 4 \
                     or not 20 <= filesz <= PAGE - offset or align != 4:

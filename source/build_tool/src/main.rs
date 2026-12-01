@@ -24,7 +24,7 @@ struct BuildOpts {
     /// Boot target (i386, i486, i586, and i686 are aliases for x86)
     #[arg(
         short, long, default_value = "x86_64",
-        value_parser = ["x86", "x86_64", "aarch64", "riscv64", "loongarch64", "mips64el", "i386", "i486", "i586", "i686"]
+        value_parser = ["x86", "x86-native", "x86-compat", "x86-probe", "x86_64", "aarch64", "riscv64", "loongarch64", "mips64el", "sparc64", "power64", "i386", "i486", "i586", "i686"]
     )]
     arch: String,
 
@@ -43,6 +43,8 @@ enum Commands {
     Init(#[allow(dead_code)] BuildOpts),
     /// Build the UEFI boot loader (replaces GRUB)
     Bootloader(#[allow(dead_code)] BuildOpts),
+    /// Build the SPARC64 or POWER64 Open Firmware entry ELF
+    Ofboot,
     /// Build the EFI System Partition
     Esp(#[allow(dead_code)] BuildOpts),
     /// Build the root filesystem
@@ -81,11 +83,23 @@ fn main() -> Result<()> {
     let build_dir = opts.build_dir.clone().unwrap_or_else(|| project_root.join("build").join(&opts.arch));
     let build = Builder::new(project_root, source_dir, &build_dir, &opts.arch);
 
+    if matches!(opts.arch.as_str(), "sparc64" | "power64")
+        && !matches!(args.command, Commands::Ofboot | Commands::Clean | Commands::CheckAll)
+    {
+        anyhow::bail!("{} currently supports the ofboot build command", opts.arch);
+    }
+    if opts.arch == "x86-probe"
+        && !matches!(args.command, Commands::All(_) | Commands::Kernel(_) | Commands::Bootloader(_) | Commands::Esp(_) | Commands::Iso(_) | Commands::Clean | Commands::CheckAll)
+    {
+        anyhow::bail!("x86-probe builds the protected-mode hardware probe and its boot image");
+    }
+
     match args.command {
         Commands::All(_) => build.build_all(),
         Commands::Kernel(_) => build.build_kernel(),
         Commands::Init(_) => build.build_init(),
         Commands::Bootloader(_) => build.build_bootloader(),
+        Commands::Ofboot => build.build_ofboot(),
         Commands::Esp(_) => build.build_esp(),
         Commands::Rootfs(_) => build.build_rootfs(),
         Commands::Iso(_) => build.build_iso(),
@@ -124,7 +138,7 @@ impl Builder {
         arch: &str,
     ) -> Self {
         let arch = match arch {
-            "i386" | "i486" | "i586" | "i686" => "x86",
+            "x86-native" | "i386" | "i486" | "i586" | "i686" => "x86",
             arch => arch,
         };
         Self {
@@ -137,7 +151,7 @@ impl Builder {
 
     fn target_triple(&self) -> &str {
         match self.arch.as_str() {
-            "x86" => "i686-unknown-uefi",
+            "x86" | "x86-compat" | "x86-probe" => "i686-unknown-uefi",
             "x86_64" => "x86_64-unknown-uefi",
             "aarch64" => "aarch64-unknown-uefi",
             "riscv64" => "riscv64gc-unknown-none-elf",
@@ -151,7 +165,8 @@ impl Builder {
     /// (they are plain ELF images loaded by uefiboot, not EFI applications).
     fn kernel_triple(&self) -> &str {
         match self.arch.as_str() {
-            "x86" | "x86_64" => "x86_64-unknown-none",
+            "x86-compat" | "x86_64" => "x86_64-unknown-none",
+            "x86" => "i686-plan9",
             "aarch64" => "aarch64-unknown-none",
             "riscv64" => "riscv64imac-unknown-none-elf",
             "loongarch64" => "loongarch64-unknown-none",
@@ -164,13 +179,13 @@ impl Builder {
     /// (producing a PE EFI application directly)? Other targets use bare-metal
     /// ELF + the ELF→PE packager instead.
     fn is_uefi_target(&self) -> bool {
-        matches!(self.arch.as_str(), "x86" | "x86_64" | "aarch64")
+        matches!(self.arch.as_str(), "x86" | "x86-compat" | "x86-probe" | "x86_64" | "aarch64")
     }
 
     /// Name of the firmware-loadable EFI application for this arch.
     fn efi_app_name(&self) -> &str {
         match self.arch.as_str() {
-            "x86" => "BOOTIA32.EFI",
+            "x86" | "x86-compat" | "x86-probe" => "BOOTIA32.EFI",
             "x86_64" => "BOOTX64.EFI",
             "aarch64" => "BOOTAA64.EFI",
             "riscv64" => "BOOTRISCV64.EFI",
@@ -183,9 +198,9 @@ impl Builder {
     fn cargo(&self, target: &str, action: &str) -> Command {
         let mut cargo = Command::new("cargo");
         cargo.arg(action);
-        if target == "mips64el-plan9" {
+        if matches!(target, "mips64el-plan9" | "i686-plan9") {
             cargo.args(["-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem", "-Z", "json-target-spec", "--target"])
-                .arg(self.source_dir.join("mips64el-plan9.json"));
+                .arg(self.source_dir.join(format!("{target}.json")));
         } else {
             cargo.args(["--target", target]);
         }
@@ -195,7 +210,7 @@ impl Builder {
 
     /// Whether this boot target uses the x86_64 kernel and user ABI.
     fn is_x86_64(&self) -> bool {
-        matches!(self.arch.as_str(), "x86" | "x86_64")
+        matches!(self.arch.as_str(), "x86-compat" | "x86_64")
     }
 
     /// Architectures with a ported ring-3 user space (init + plan9-cmd
@@ -203,6 +218,7 @@ impl Builder {
     /// syscall gate).  Bash and SSH ports remain x86_64-only.
     fn has_user_space(&self) -> bool {
         self.is_x86_64()
+            || self.arch == "x86"
             || self.arch == "aarch64"
             || self.arch == "riscv64"
             || self.arch == "loongarch64"
@@ -217,7 +233,7 @@ impl Builder {
         }
         println!("[BUILD] Compiling plan9-cmd commands...");
         let mut cmd = self.cargo(self.kernel_triple(), "build");
-        if self.arch == "mips64el" {
+        if matches!(self.arch.as_str(), "mips64el" | "x86") {
             cmd.env("CARGO_PROFILE_RELEASE_DEBUG", "0");
         }
         let status = cmd.current_dir(self.source_dir.join("crates/cmd"))
@@ -355,6 +371,7 @@ impl Builder {
     fn check_all_archs(&self) -> Result<()> {
         let triples = [
             "x86_64-unknown-none",
+            "i686-plan9",
             "aarch64-unknown-none",
             "riscv64imac-unknown-none-elf",
             "loongarch64-unknown-none",
@@ -370,6 +387,22 @@ impl Builder {
                 .arg("--release")
                 .status()
                 .with_context(|| format!("cargo check for {}", triple))?;
+            if !status.success() {
+                failures.push(triple.to_string());
+            }
+        }
+        for triple in ["powerpc64-unknown-linux-gnuelfv2", "sparc64-unknown-linux-gnu"] {
+            println!("[CHECK] {} (Open Firmware)", triple);
+            let status = self.cargo(triple, "check")
+                .current_dir(&self.source_dir)
+                .args(["-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem", "--release"])
+                .args([
+                    "-p", "plan9-kernel", "-p", "plan9-init", "-p", "plan9-cmd",
+                    "--bin", "plan9_kernel", "--bin", "plan9_init", "--bin", "rc", "--bin", "cat",
+                    "--bin", "echo", "--bin", "procsmoke", "--bin", "seq", "--bin", "sleep", "--bin", "uname", "--bin", "wc",
+                ])
+                .status()
+                .with_context(|| format!("cargo check for {triple}"))?;
             if !status.success() {
                 failures.push(triple.to_string());
             }
@@ -407,7 +440,7 @@ impl Builder {
     fn kernel_elf_source(&self) -> PathBuf {
         self.source_dir
             .join("target")
-            .join(if self.arch == "x86" { "ia32-uefi" } else { "" })
+            .join(if self.arch == "x86-compat" { "ia32-uefi" } else { "" })
             .join(self.kernel_triple())
             .join("release")
             .join("plan9_kernel")
@@ -513,7 +546,7 @@ impl Builder {
         std::fs::create_dir_all(self.rootfs_dir().join("lib").join("fonts"))?;
 
         let rootfs_source = self.source_dir.join("rootfs");
-        for path in ["rc/lib/rcmain", "rc/bin/termrc", "usr/root/lib/profile", "usr/glenda/lib/profile"] {
+        for path in ["rc/lib/rcmain", "rc/lib/login", "rc/bin/termrc", "usr/root/lib/profile", "usr/glenda/lib/profile"] {
             std::fs::copy(rootfs_source.join(path), self.rootfs_dir().join(path))?;
         }
 
@@ -563,6 +596,13 @@ impl Builder {
     }
 
     fn build_kernel(&self) -> Result<()> {
+        if self.arch == "x86-probe" {
+            self.ensure_dirs()?;
+            let kernel = self.kernel_elf();
+            self.build_freestanding("i686-unknown-linux-gnu", "plan9-ia32boot", "plan9_ia32boot", &kernel)?;
+            println!("[BUILD] Native IA32 kernel entry ELF: {}", kernel.display());
+            return Ok(());
+        }
         println!("[BUILD] Compiling plan9-kernel...");
         self.ensure_dirs()?;
         
@@ -573,8 +613,8 @@ impl Builder {
         }
         
         // Build kernel with the bare-metal target and release profile.
-        let ia32 = self.arch == "x86";
-        let mut cmd = self.cargo(self.kernel_triple(), if ia32 { "rustc" } else { "build" });
+        let ia32_to_amd64 = self.arch == "x86-compat";
+        let mut cmd = self.cargo(self.kernel_triple(), if ia32_to_amd64 { "rustc" } else { "build" });
         cmd.current_dir(self.source_dir.join("crates/kernel"))
            .arg("-p")
            .arg("plan9-kernel")
@@ -584,7 +624,7 @@ impl Builder {
         if std::env::var_os("PLAN9_PANIC_SMOKE").is_some_and(|value| value == "1") {
             cmd.args(["--features", "panic-smoke"]);
         }
-        if ia32 {
+        if ia32_to_amd64 {
             cmd.args(["--bin", "plan9_kernel", "--target-dir"])
                 .arg(self.source_dir.join("target/ia32-uefi"))
                 .args(["--", "-C", "link-arg=--defsym=KERNEL_PHYS_BASE=0x04000000"]);
@@ -609,6 +649,60 @@ impl Builder {
         Ok(())
     }
 
+    fn build_ofboot(&self) -> Result<()> {
+        let triple = match self.arch.as_str() {
+            "sparc64" => "sparc64-unknown-linux-gnu",
+            "power64" => "powerpc64-unknown-linux-gnuelfv2",
+            arch => anyhow::bail!("Open Firmware entry is unavailable for {arch}"),
+        };
+        std::fs::create_dir_all(&self.build_dir)?;
+        std::fs::create_dir_all(self.kernel_build_dir())?;
+        self.build_freestanding(triple, "plan9-kernel", "plan9_kernel", &self.kernel_elf())?;
+        let image = self.build_dir.join("plan9-ofboot.elf");
+        self.build_freestanding(triple, "plan9-ofboot", "plan9_ofboot", &image)?;
+        println!("[BUILD] Open Firmware entry ELF: {}", image.display());
+        self.sync_rootfs()?;
+        let init = self.init_boot_elf();
+        let rc = self.rootfs_dir().join("rc/bin/rc");
+        self.build_freestanding(triple, "plan9-init", "plan9_init", &init)?;
+        self.build_freestanding(triple, "plan9-cmd", "rc", &rc)?;
+        for name in ["cat", "echo", "seq", "sleep", "uname", "wc"] {
+            let output = self.rootfs_dir().join("bin").join(name);
+            self.build_freestanding(triple, "plan9-cmd", name, &output)?;
+        }
+        let output = self.rootfs_dir().join("bin/aux/procsmoke");
+        std::fs::create_dir_all(output.parent().unwrap())?;
+        self.build_freestanding(triple, "plan9-cmd", "procsmoke", &output)?;
+        self.package_rootfs()
+    }
+
+    fn build_freestanding(&self, triple: &str, package: &str, binary: &str, image: &Path) -> Result<()> {
+        let target_dir = self.source_dir.join("target/freestanding");
+        let mut command = self.cargo(triple, "rustc");
+        command.current_dir(&self.source_dir)
+            .args([
+                "-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem",
+                "-p", package, "--bin", binary, "--release", "--target-dir",
+            ])
+            .arg(&target_dir)
+            .args([
+                "--", "-C", "linker=rust-lld", "-C", "linker-flavor=ld.lld", "-C",
+                "relocation-model=static", "-C", "link-arg=--no-dynamic-linker", "-C",
+                "link-arg=-no-pie",
+            ]);
+        if matches!(package, "plan9-init" | "plan9-cmd" | "plan9-kernel") {
+            command.args(["-C", "strip=debuginfo"]);
+        }
+        if package == "plan9-ofboot" {
+            command.env("PLAN9_OF_KERNEL", self.kernel_elf());
+        }
+        let status = command.status().with_context(|| format!("Failed to build {package} for {triple}"))?;
+        anyhow::ensure!(status.success(), "{package} build failed for {triple}");
+        std::fs::copy(target_dir.join(triple).join("release").join(binary), image)
+            .with_context(|| format!("Failed to install {}", image.display()))?;
+        Ok(())
+    }
+
     /// Build the EFI System Partition:
     ///
     ///   EFI/BOOT/BOOT<ARCH>.EFI    (the uefiboot boot loader)
@@ -619,16 +713,30 @@ impl Builder {
         println!("[BUILD] Building EFI System Partition for {} ...", self.arch);
         self.ensure_dirs()?;
 
+        let esp_boot = self.esp_dir().join("boot");
+        if self.arch == "x86-probe" {
+            self.build_kernel()?;
+            self.build_bootloader()?;
+            std::fs::create_dir_all(&esp_boot)?;
+            std::fs::copy(self.kernel_elf(), esp_boot.join("9kernel.elf"))?;
+            return Ok(());
+        }
+
         // Always build rootfs (+ kernel) so a source change lands in the ISO.
         self.build_rootfs()?;
 
         // Build the UEFI boot loader (replaces GRUB).
         self.build_bootloader()?;
 
-        let esp_boot = self.esp_dir().join("boot");
         std::fs::create_dir_all(&esp_boot)?;
         std::fs::copy(&self.kernel_elf(), esp_boot.join("9kernel.elf"))?;
-        std::fs::copy(&self.init_elf_source(), esp_boot.join("init"))?;
+        if self.init_boot_elf().exists() {
+            std::fs::copy(&self.init_boot_elf(), esp_boot.join("init"))?;
+        } else if let Err(error) = std::fs::remove_file(esp_boot.join("init")) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error.into());
+            }
+        }
         std::fs::copy(&self.rootfs_cpio(), esp_boot.join("rootfs.cpio"))?;
 
         println!("[BUILD] ESP built: {}", self.esp_dir().display());
@@ -706,34 +814,29 @@ impl Builder {
             }
         }
 
-        // Package the root tree as a newc cpio archive. GRUB loads it as
-        // a Multiboot2 module, and the kernel imports it into the RAM root.
-        println!("[BUILD] Creating rootfs.cpio...");
+        self.package_rootfs()?;
         let cpio = self.rootfs_cpio();
-        let status = Command::new("bash")
-            .arg("-c")
-            // The kernel image is only needed for ISO (multiboot) boots;
-            // shipping it inside the RAM rootfs would waste ~8 MiB of kernel
-            // heap, which the boot bump-allocator cannot reclaim.
-            .arg(format!(
-                "find . -print | grep -v -x -e './boot/9kernel.elf' | cpio -o -H newc -O '{}'",
-                cpio.display()
-            ))
-            .current_dir(self.rootfs_dir())
-            .status()
-            .context("Failed to create rootfs.cpio")?;
-        if !status.success() {
-            anyhow::bail!("cpio failed");
-        }
-
-        println!("[BUILD] Rootfs built: {}", self.rootfs_dir().display());
-        println!("[BUILD] Rootfs archive: {}", cpio.display());
 
         // The ISO grub.cfg boots the kernel from /plan9root/boot/, so the
         // RAM-root archive must be present inside the ISO tree as well.
         // (Copied after cpio creation so the archive never contains itself.)
         std::fs::create_dir_all(self.rootfs_dir().join("boot"))?;
         std::fs::copy(&cpio, self.rootfs_dir().join("boot").join("rootfs.cpio"))?;
+        Ok(())
+    }
+
+    fn package_rootfs(&self) -> Result<()> {
+        let archive = self.rootfs_cpio();
+        let output = std::fs::File::create(&archive)?;
+        let status = Command::new("bash")
+            .args(["-o", "pipefail", "-c", "find . ! -path './boot/9kernel.elf' -print0 | cpio --null -o -H newc"])
+            .current_dir(self.rootfs_dir())
+            .stdout(output)
+            .status()
+            .context("Failed to create rootfs.cpio")?;
+        anyhow::ensure!(status.success(), "cpio failed");
+        println!("[BUILD] Rootfs built: {}", self.rootfs_dir().display());
+        println!("[BUILD] Rootfs archive: {}", archive.display());
         Ok(())
     }
 
@@ -752,12 +855,17 @@ impl Builder {
         // xorriso's -e needs a real FAT El Torito boot image, not a directory.
         let esp_img = tmp_dir.path().join("esp.img");
         let mips = self.arch == "mips64el";
-        let mut payload_size = 0;
-        for path in [self.boot_efi(), self.kernel_boot_elf(), self.rootfs_cpio()] {
-            payload_size += std::fs::metadata(path)?.len();
+        let esp_boot = self.esp_dir().join("boot");
+        let mut boot_files = vec!["9kernel.elf"];
+        if self.arch != "x86-probe" {
+            if esp_boot.join("init").exists() {
+                boot_files.push("init");
+            }
+            boot_files.push("rootfs.cpio");
         }
-        if self.init_boot_elf().exists() {
-            payload_size += std::fs::metadata(self.init_boot_elf())?.len();
+        let mut payload_size = std::fs::metadata(self.boot_efi())?.len();
+        for name in &boot_files {
+            payload_size += std::fs::metadata(esp_boot.join(name))?.len();
         }
         const MIB: u64 = 1024 * 1024;
         let esp_size = (payload_size.div_ceil(MIB) + 2).max(if mips { 64 } else { 24 }) * MIB;
@@ -805,11 +913,9 @@ impl Builder {
         mmd("/EFI/BOOT")?;
         mmd("/boot")?;
         mcopy(&self.boot_efi(), &format!("/EFI/BOOT/{}", self.boot_efi_name()))?;
-        mcopy(&self.kernel_boot_elf(), "/boot/9kernel.elf")?;
-        if self.init_boot_elf().exists() {
-            mcopy(&self.init_boot_elf(), "/boot/init")?;
+        for name in &boot_files {
+            mcopy(&esp_boot.join(name), &format!("/boot/{name}"))?;
         }
-        mcopy(&self.rootfs_cpio(), "/boot/rootfs.cpio")?;
         if mips {
             let disk = self.build_dir.join("esp.img");
             std::fs::copy(&esp_img, &disk)?;
@@ -817,7 +923,11 @@ impl Builder {
         }
 
         copy_dir_all(&self.esp_dir().join("EFI"), &tmp_dir.path().join("EFI"))?;
-        copy_dir_all(&self.esp_dir().join("boot"), &tmp_dir.path().join("boot"))?;
+        let iso_boot = tmp_dir.path().join("boot");
+        std::fs::create_dir(&iso_boot)?;
+        for name in boot_files {
+            std::fs::copy(esp_boot.join(name), iso_boot.join(name))?;
+        }
 
         // Volume label matters: OVMF/EDK2 scans every El Torito/ISO9660
         // volume for EFI/BOOT.
