@@ -172,13 +172,14 @@ $(MIPS_FIRMWARE):
 		mv "$$temporary" "$@"
 
 ifeq ($(ARCH):$(UEFI_FW),mips64el:$(MIPS_FIRMWARE))
-run run-console run-serial boot-smoke net-smoke mount-smoke native-9p-smoke panic-smoke rootdisk-smoke rc-diff acid-smoke: firmware-mips64el
+run run-console run-serial boot-smoke net-smoke mount-smoke run-native-abi native-9p-smoke panic-smoke rootdisk-smoke rc-diff acid-smoke: firmware-mips64el
 endif
 
 run: QEMU_OUTPUT = -display gtk $(if $(filter mips64el,$(ARCH)),-serial stdio)
 run-console: QEMU_OUTPUT = -display none -serial stdio
 run-serial: QEMU_OUTPUT = -display none -serial file:"$(BUILD_DIR)/serial.log"
 boot-smoke net-smoke mount-smoke native-9p-smoke native-abi-smoke rootdisk-smoke rc-diff acid-smoke: QEMU_OUTPUT = -display none -serial stdio
+boot-smoke run-native-abi: QEMU_MACHINE_x86_64 = -cpu qemu64,+rdtscp -smp $(SMP)
 boot-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" "$(ARCH)" "$(BUILD_DIR)/smoke-serial.log" --
 net-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --network "$(ARCH)" "$(BUILD_DIR)/net-serial.log" --
 mount-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --mount "$(ARCH)" "$(BUILD_DIR)/mount-serial.log" --
@@ -242,7 +243,7 @@ help:
 	@echo "  mount-smoke  - Test authenticated 9P mounts and remote file operations in QEMU"
 	@echo "  native-9p-smoke - Test factotum, Fossil and Venti with PLAN9PORT=/path/to/plan9port"
 	@echo "                    Set PLAN9_TICKET_PORT to test an independent Plan 9 authsrv instead"
-	@echo "  native-abi-smoke - Test native a.out on IA32, AMD64, AArch64, POWER64 or SPARC64"
+	@echo "  native-abi-smoke - Test native a.out on IA32, AMD64, AArch64, RISC-V64, MIPS64EL, POWER64 or SPARC64"
 	@echo "  panic-smoke  - Test panic diagnostics, halt and restart in QEMU"
 	@echo "  rootdisk-smoke - Test local NVMe root checkpoint and recovery in QEMU"
 	@echo "  rc-diff      - Compare shell behavior with RC_REFERENCE=/path/to/plan9port/bin/rc"

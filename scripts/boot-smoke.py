@@ -35,6 +35,7 @@ uniq units unmount uptime useradd usermod wc who whoami yes
 """.split()
 HELP_FOOTER = b"redirection: < > >>    pipelines: cmd | cmd    lists: cmd ; cmd"
 MENU_MARKER = b"bootloader: GOP menu"
+SABRE_ATA_SECTORS = (((512, 0x35), (1 << 37, 0xc4)), ((512, 0x91),), ((512, 0x58),))
 FRAMEBUFFER_MARKER = b"bootloader: GOP linear framebuffer found"
 INTERACTIVE_SELECTION = b"bootloader: selected Boot Plan 9 (verbose)"
 UDP_HEADERS_READY = re.compile(rb"netcat: UDP headers ready\r?\n")
@@ -192,8 +193,15 @@ def check_boot(arch, shell, qmp, output_dir):
     check_system_files(shell, kernel_arch(arch))
     check_descriptor_device(shell)
     expect_line(shell, b"/bin/aux/procsmoke clock", b"clock-smoke-ok")
+    expect_line(shell, b"/bin/aux/procsmoke rendezvous", b"rendezvous-smoke-ok")
     expect_line(shell, b"/bin/aux/procsmoke semaphore", b"semaphore-smoke-ok")
     expect_line(shell, b"/bin/aux/procsmoke segments", b"segments-smoke-ok")
+    if arch == "loongarch64":
+        version = qmp.call("query-version")["qemu"]
+        if version["major"] >= 11:
+            expect_line(shell, b"/bin/aux/procsmoke segment-nx", b"segment-nx-smoke-ok")
+        else:
+            print("loongarch64: skipped NX execution check because QEMU before 11 loops while delivering PNX")
     check_rc_and_processes(shell)
     if kernel_arch(arch) == "x86_64":
         check_amd64_smp(shell, qmp, boot)
@@ -1273,6 +1281,10 @@ def check_native_abi(shell, arch, upstream_echo=None, upstream_utilities=None, c
         "x86": ("386", ["as", "--32"], ["ld", "-m", "elf_i386"], "objcopy"),
         "x86_64": ("amd64", ["as", "--64"], ["ld", "-m", "elf_x86_64"], "objcopy"),
         "aarch64": ("arm64", ["aarch64-linux-gnu-as"], ["aarch64-linux-gnu-ld"], "aarch64-linux-gnu-objcopy"),
+        "riscv64": ("riscv64", ["riscv64-linux-gnu-as", "-march=rv64imac", "-mabi=lp64"],
+                    ["riscv64-linux-gnu-ld", "--no-relax"], "riscv64-linux-gnu-objcopy"),
+        "mips64el": ("mips64el", ["mips64el-linux-gnuabi64-as", "-march=mips64r2", "-mabi=64", "-G0"],
+                     ["mips64el-linux-gnuabi64-ld"], "mips64el-linux-gnuabi64-objcopy"),
     }
     name, assembler, linker, objcopy = builds[target]
     with tempfile.TemporaryDirectory(prefix="plan9-aout-") as directory:
@@ -1281,22 +1293,34 @@ def check_native_abi(shell, arch, upstream_echo=None, upstream_utilities=None, c
         linked = Path(directory) / "native.elf"
         text_path = Path(directory) / "native.text"
         subprocess.run([*assembler, "-o", obj, fixture], check=True, timeout=15)
-        subprocess.run([*linker, "-Ttext=0", "--entry=0", "-o", linked, obj], check=True, timeout=15)
+        link_address = "0x4020" if target == "mips64el" else "0"
+        subprocess.run([*linker, f"-Ttext={link_address}", f"--entry={link_address}", "-o", linked, obj],
+                       check=True, timeout=15)
         subprocess.run([objcopy, "-O", "binary", "-j", ".text", linked, text_path], check=True, timeout=15)
         text = text_path.read_bytes()
-    if target == "x86":
-        header = struct.pack(">8I", 0x01eb, len(text), 1, 255, 0, 0x1020, 0, 0)
-        malformed = header[:20] + struct.pack(">I", 0x1000) + header[24:]
+    if target in ("x86", "riscv64", "mips64el"):
+        magic, base = {"x86": (0x01eb, 0x1000), "riscv64": (0x0e17, 0x1000),
+                       "mips64el": (0x0797, 0x4000)}[target]
+        header = struct.pack(">8I", magic, len(text), 1, 255, 0, base + 32, 0, 0)
+        malformed = header[:20] + struct.pack(">I", base) + header[24:]
     else:
         magic, base = (0x8a97, 0x200000) if target == "x86_64" else (0x8c47, 0x10000)
         header = struct.pack(">8IQ", magic, len(text), 1, 255, 0, 0, 0, 0, base + 40)
         malformed = header[:32] + struct.pack(">Q", base)
     executable = header + text + b"\xa9"
     bad_entry = malformed + executable[len(header):]
-    files = {b"native-smoke": executable, b"bad-entry": bad_entry,
+    suffix = b".mips64" if target == "mips64el" else b""
+    files = {b"native-smoke" + suffix: executable, b"bad-entry" + suffix: bad_entry,
              b"native-data": bytearray(b"abc\n")}
+    if target == "mips64el":
+        files[b"untagged"] = executable
+        files[b"bad-alignment.mips64"] = executable[:20] + struct.pack(">I", 0x4021) + executable[24:]
+    if target == "riscv64":
+        files[b"bad-magic"] = struct.pack(">I", 0x8e17) + executable[4:]
+        files[b"bad-size"] = executable[:12] + struct.pack(">I", 0xffffffff) + executable[16:]
+        files[b"bad-alignment"] = executable[:20] + struct.pack(">I", 0x1021) + executable[24:]
     if upstream_echo is not None:
-        files[b"upstream-echo"] = upstream_echo.read_bytes()
+        files[b"upstream-echo" + suffix] = upstream_echo.read_bytes()
     if upstream_utilities is not None:
         files.update({name.encode(): (upstream_utilities / name).read_bytes()
                       for name in NATIVE_UTILITIES})
@@ -1312,10 +1336,23 @@ def check_native_abi(shell, arch, upstream_echo=None, upstream_utilities=None, c
             if target == "x86_64":
                 expect_line(shell, b"touch /tmp/native-alias && bind /tmp/native/native-data /tmp/native-alias "
                             b"&& echo alias-ready", b"alias-ready")
-            expect_line(shell, b"/bin/aux/procsmoke bad-exec /tmp/native/bad-entry", b"invalid-entry-rejected")
+                expect_line(shell, b"mkdir /tmp/native-mount-source /tmp/native-mount-target "
+                            b"&& touch /tmp/native-mount-source/inside "
+                            b"&& bind /tmp/native-mount-source /tmp/native-mount-target "
+                            b"&& echo mount-ready", b"mount-ready")
+            expect_line(shell, b"/bin/aux/procsmoke bad-exec /tmp/native/bad-entry" + suffix,
+                        b"invalid-entry-rejected")
+            if target == "mips64el":
+                for name in (b"untagged", b"bad-alignment.mips64"):
+                    expect_line(shell, b"/bin/aux/procsmoke bad-exec /tmp/native/" + name,
+                                b"invalid-entry-rejected")
+            if target == "riscv64":
+                for name in (b"bad-magic", b"bad-size", b"bad-alignment"):
+                    expect_line(shell, b"/bin/aux/procsmoke bad-exec /tmp/native/" + name,
+                                b"invalid-entry-rejected")
             expect_line(shell, b"/bin/aux/procsmoke rendezvous", b"rendezvous-smoke-ok")
             expect_line(shell, b"/bin/aux/procsmoke semaphore", b"semaphore-smoke-ok")
-            command = b"/tmp/native/native-smoke argd"
+            command = b"/tmp/native/native-smoke" + suffix + b" argd"
             if target == "aarch64":
                 expect_line(shell, b"mkdir /tmp/version && echo prepared", b"prepared")
                 version_listener = context.enter_context(socket.socket())
@@ -1326,6 +1363,8 @@ def check_native_abi(shell, arch, upstream_echo=None, upstream_utilities=None, c
             output = shell.command(command).partition(b"\n")[2].splitlines()
             if output != [b"native-plan9-ok", b"native-exec-elf-ok"]:
                 raise RuntimeError(f"unexpected native Plan 9 executable output: {output!r}")
+            if target in ("riscv64", "mips64el"):
+                expect_line(shell, b"cat /tmp/native/native-data", b"Abc")
             if target == "x86_64":
                 if cpus > 1:
                     expect_line(shell, b"/bin/aux/procsmoke tlb", b"smp-tlb-smoke-ok")
@@ -1335,16 +1374,18 @@ def check_native_abi(shell, arch, upstream_echo=None, upstream_utilities=None, c
             if version_peer is not None:
                 expect_line(shell, b"cat /tmp/version/remote", b"version-ok")
             if upstream_echo is not None:
-                command = b"/tmp/native/upstream-echo 9front echo online && echo upstream-exit-ok"
+                upstream = b"9legacy" if target in ("riscv64", "mips64el") else b"9front"
+                command = b"/tmp/native/upstream-echo" + suffix + b" " + upstream + b" echo online && echo upstream-exit-ok"
                 output = shell.command(command).partition(b"\n")[2].splitlines()
-                if output != [b"9front echo online", b"upstream-exit-ok"]:
+                if output != [upstream + b" echo online", b"upstream-exit-ok"]:
                     raise RuntimeError(f"unexpected upstream echo output: {output!r}")
-                print(f"{arch}: the upstream 9front echo executable passed")
+                print(f"{arch}: the upstream {upstream.decode()} echo executable passed")
             if upstream_utilities is not None:
                 check_native_utilities(shell)
         finally:
             if target == "x86_64":
                 shell.command(b"unmount /tmp/native-alias; rm /tmp/native-alias")
+                shell.command(b"unmount /tmp/native-mount-target; rm -rf /tmp/native-mount-source /tmp/native-mount-target")
             shell.command(b"unmount /tmp/native; rm /srv/smokeaout /tmp/native-local")
             if version_peer is not None:
                 shell.command(b"unmount /tmp/version; rm /srv/smokeversion")
@@ -1772,14 +1813,56 @@ def check_native_9p(shell, plan9, log, ticket_port):
                                     venti_address, score, log)
 
 
-def wait_for_dhcp(shell):
+def wait_for_dhcp(shell, command=b"ip/ipconfig"):
     deadline = time.monotonic() + 12
-    while b"10.0.2.15/24" not in shell.command(b"ip/ipconfig"):
+    while b"10.0.2.15/24" not in shell.command(command):
         if time.monotonic() >= deadline:
             raise RuntimeError("DHCP did not configure 10.0.2.15/24")
         time.sleep(0.1)
     if b"10.0.2.2" not in shell.command(b"ipconfig routes"):
         raise RuntimeError("DHCP did not install the IPv4 default route")
+
+
+def check_sabre_ethernet(shell):
+    wait_for_dhcp(shell, b"ipconfig")
+    deadline = time.monotonic() + 12
+    leases = (b"10.0.3.15/24", b"10.0.4.15/24", b"10.0.5.15/24")
+    while True:
+        config = shell.command(b"ipconfig")
+        missing = [lease.decode() for lease in leases if lease not in config]
+        if not missing:
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Sabre NICs did not obtain DHCP leases: {', '.join(missing)}")
+        time.sleep(0.1)
+
+    def irq_count(interface, driver, ino):
+        stats = shell.command(b"cat /net/ether" + interface + b"/ifstats")
+        match = re.search(rb"^ino: " + ino + rb"\r*\ninterrupts: ([0-9]+)\r*$", stats, re.M)
+        if match is None or b"driver: " + driver not in stats or (driver == b"e1000" and b"link: true" not in stats):
+            raise RuntimeError(f"missing {driver.decode()} interrupt route for ether{interface.decode()}: {stats!r}")
+        return int(match[1])
+
+    for interface, mac, ino, peer in (
+        (b"0", b"525400123456", b"10", b"10.0.2.2"),
+        (b"1", b"525400123457", b"16", b"10.0.3.2"),
+        (b"3", b"525400123459", b"14", b"10.0.5.2"),
+    ):
+        expect_line(shell, b"cat /net/ether" + interface + b"/addr", mac)
+        before = irq_count(interface, b"e1000", ino)
+        output = shell.command(b"ping -n 2 " + peer)
+        if b"reply from " + peer not in output or b"2 sent, 2 received" not in output:
+            raise RuntimeError(f"Sabre E1000 TX/RX failed for ether{interface.decode()}: {output!r}")
+        if irq_count(interface, b"e1000", ino) <= before:
+            raise RuntimeError(f"no E1000 interrupts delivered on Sabre INO {ino.decode()}")
+
+    expect_line(shell, b"cat /net/ether2/addr", b"525400123458")
+    before = irq_count(b"2", b"virtio-net", b"17")
+    output = shell.command(b"ping -n 2 10.0.4.2")
+    if b"reply from 10.0.4.2" not in output or b"2 sent, 2 received" not in output:
+        raise RuntimeError(f"Sabre VirtIO TX/RX over DVMA failed: {output!r}")
+    if irq_count(b"2", b"virtio-net", b"17") <= before:
+        raise RuntimeError("no VirtIO interrupts delivered on Sabre INO 17")
 
 
 def check_network(shell, qmp):
@@ -2301,9 +2384,19 @@ def check_firmware_boot_info(qmp, path, address, length, ranges, rootfs, machine
             raise RuntimeError("invalid Open Firmware boot info tag size")
         tags.append((kind, block[offset + 8:offset + size]))
         offset += (size + 7) & -8
-    if offset != length or [kind for kind, _ in tags] != [6, 3, 3, 4, 2, 0]:
+    expected = [6, 3, 3, 4, 2]
+    if machine == 43:
+        expected.append(0x504c0002)
+    if offset != length or [kind for kind, _ in tags] != expected + [0]:
         raise RuntimeError("invalid Open Firmware boot info tag sequence")
-    memory, init, archive, meminfo, loader, end_tag = (data for _, data in tags)
+    memory, init, archive, meminfo, loader = (data for _, data in tags[:5])
+    end_tag = tags[-1][1]
+    if machine == 43:
+        routes = tags[-2][1]
+        if len(routes) % 12 or not 12 <= len(routes) <= 64 * 12:
+            raise RuntimeError("invalid Sabre INTx route table size")
+        if (0x00fff807, 0x00020001, 0x10) not in struct.iter_unpack(">III", routes):
+            raise RuntimeError("missing firmware INTx route for direct E1000")
     expected_memory = b"".join(struct.pack(">IIQQII", 24, 0, start, end - start, 7, 0)
                                for start, end in ranges)
     if memory != expected_memory or meminfo != struct.pack(">II", 0, sum(end - start for start, end in ranges) // 1024):
@@ -2411,6 +2504,11 @@ def check_open_firmware(arch, shell, qmp, scratch, native_abi=False, upstream_ec
                 bus != b"00000000" and vendor == b"00001095" and device == b"00000646"
                 for bus, vendor, device in devices):
             raise RuntimeError(f"missing sun4u Sabre host bridge or IDE device behind Simba: {devices!r}")
+        if b"[pci] Sabre firmware INTx INO 00000010" not in boot:
+            raise RuntimeError("Sabre did not use the firmware INTx route for direct E1000")
+        for channel in (b"0", b"1"):
+            if not re.search(rb"\[sd\] Sabre ATA interrupt on channel " + channel + rb"\r*\n", boot):
+                raise RuntimeError(f"missing Sabre ATA interrupt on channel {channel.decode()}")
         expect_line(shell, b"/bin/aux/procsmoke pci", b"pci-smoke-ok")
         ide = next((match for match in re.finditer(
             rb"\[pci\] bus=([0-9a-f]+) dev=([0-9a-f]+) func=([0-9a-f]+) vendor=00001095 device=00000646", boot)), None)
@@ -2420,6 +2518,8 @@ def check_open_firmware(arch, shell, qmp, scratch, native_abi=False, upstream_ec
         listing = shell.command(b"cat " + ide_path + b"ctl")
         if not re.search(rb"01\.01\.[0-9a-f]{2} 1095/0646\s+[0-9]+(?: \d+:[0-9a-f]+ [1-9]\d*)+\r*\n", listing):
             raise RuntimeError(f"missing CMD646 PCI BAR resources: {listing!r}")
+        expect_line(shell, b"/bin/aux/procsmoke ata", b"ata-smoke-ok")
+        check_sabre_ethernet(shell)
     expect_line(shell, b"/bin/uname", b"Plan9 plan9rs 1.0 " + platform)
     expect_line(shell, b"echo $cputype $objtype", platform + b" " + platform)
     expect_line(shell, b"echo open-firmware > /tmp/ofboot; cat /tmp/ofboot", b"open-firmware")
@@ -2482,8 +2582,8 @@ def main():
         parser.error("--open-firmware requires sparc64 or power64")
     if args.acid and kernel_arch(args.arch) != "x86_64":
         parser.error("--acid requires the x86_64 guest")
-    if args.native_abi and kernel_arch(args.arch) not in ("x86", "x86_64", "aarch64", "power64", "sparc64"):
-        parser.error("--native-abi requires an IA32, AMD64, AArch64, POWER64 or SPARC64 guest")
+    if args.native_abi and kernel_arch(args.arch) not in ("x86", "x86_64", "aarch64", "riscv64", "mips64el", "power64", "sparc64"):
+        parser.error("--native-abi requires an IA32, AMD64, AArch64, RISC-V64, MIPS64EL, POWER64 or SPARC64 guest")
     if args.native_abi and args.arch in ("power64", "sparc64") and not args.open_firmware:
         parser.error("POWER64 and SPARC64 native ABI tests require --open-firmware")
     if args.native_plan9_echo and (not args.native_abi or not args.native_plan9_echo.is_file()):
@@ -2512,6 +2612,27 @@ def main():
                 qmp_path = Path(tmp) / "qmp"
                 if args.open_firmware and args.native_abi:
                     qemu = prepare_native_of_image(args.arch, Path(tmp), qemu, args.native_plan9_echo)
+                if args.open_firmware and args.arch == "sparc64":
+                    qemu += [
+                        "-netdev", "user,id=sabre0", "-device",
+                        "e1000,netdev=sabre0,bus=pciB,addr=0,mac=52:54:00:12:34:56",
+                        "-device", "pci-bridge,bus=pciB,addr=1,id=sabre-exp,chassis_nr=1",
+                        "-netdev", "user,id=sabre1,net=10.0.3.0/24", "-device",
+                        "e1000-82545em,netdev=sabre1,bus=sabre-exp,addr=2,mac=52:54:00:12:34:57",
+                        "-netdev", "user,id=sabre2,net=10.0.4.0/24", "-device",
+                        "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=sabre2,bus=sabre-exp,addr=3,mac=52:54:00:12:34:58",
+                        "-netdev", "user,id=sabre3,net=10.0.5.0/24", "-device",
+                        "e1000-82544gc,netdev=sabre3,bus=sabre-exp,addr=4,mac=52:54:00:12:34:59",
+                    ]
+                    ata_images = []
+                    for unit, sectors in enumerate(SABRE_ATA_SECTORS):
+                        image = Path(tmp) / f"ata{unit}.img"
+                        with image.open("xb") as disk:
+                            for offset, seed in sectors:
+                                disk.seek(offset)
+                                disk.write(bytes((seed + index) & 0xff for index in range(512)))
+                        ata_images.append(image)
+                        qemu += ["-drive", f"if=ide,index={unit},file={image},format=raw"]
                 if args.dump:
                     dump_image = Path(tmp) / "dump.img"
                     create_image(dump_image, "dump", 2 * int(qemu[qemu.index("-m") + 1]) << 20)
@@ -2520,6 +2641,13 @@ def main():
                 peer, guest = socket.socketpair()
                 with peer, guest:
                     run_qemu(args, qemu, qmp_path, peer, guest, workers, log, selector, sock)
+                if args.open_firmware and args.arch == "sparc64":
+                    for image, sectors in zip(ata_images, SABRE_ATA_SECTORS):
+                        with image.open("rb") as disk:
+                            for offset, seed in sectors:
+                                disk.seek(offset)
+                                if disk.read(512) != bytes(((seed + index) & 0xff) ^ 0xa5 for index in range(512)):
+                                    raise RuntimeError(f"ATA sector at {offset} in {image.name} did not persist")
                 if args.dump:
                     with dump_image.open("rb") as disk:
                         machine, _, segments, diagnostic = dump_info(disk)
@@ -2548,7 +2676,7 @@ def main():
               "Open Firmware handoff, shared kernel, init, rc, shell I/O and process regression" if args.open_firmware else
               "DHCP, IPv4/IPv6 ICMP, TCP/UDP echo and listeners, UDP headers, DNS/CS, GRE, RUDP, ESP, ARP, ipmux, capture, dual-stack forwarding and traceroute" if args.network else
               "9P mount, authentication, fid lifetime, reply multiplexing, cancellation and disconnect" if args.mount else
-              "9front a.out loading, system calls, notes, fork and exec" if args.native_abi else
+              "native a.out loading, system calls, notes, fork and exec" if args.native_abi else
               "panic diagnostics and saved physical memory dump" if args.dump else
               "formatted panic, kernel backtrace and reboot" if args.panic and args.cpu_service else
               "formatted panic, kernel backtrace and halt" if args.panic else
@@ -2558,6 +2686,8 @@ def main():
               "native authsrv tickets with distinct client and server keys" if args.ticket_port else
               "plan9port factotum, Fossil crash recovery and Venti archive restore" if args.plan9port else
               "boot and shell, device/process listings, pipes, rc login profiles and environment groups")
+    if args.open_firmware and args.arch == "sparc64":
+        checks += ", Sabre ATA persistence, and E1000 and VirtIO INTx, DVMA, DHCP and ICMP"
     print(f"{args.arch}: {checks} passed")
     return 0
 

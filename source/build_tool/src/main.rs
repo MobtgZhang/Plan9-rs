@@ -400,6 +400,7 @@ impl Builder {
                     "-p", "plan9-kernel", "-p", "plan9-init", "-p", "plan9-cmd",
                     "--bin", "plan9_kernel", "--bin", "plan9_init", "--bin", "rc", "--bin", "cat",
                     "--bin", "echo", "--bin", "procsmoke", "--bin", "seq", "--bin", "sleep", "--bin", "uname", "--bin", "wc",
+                    "--bin", "ipconfig", "--bin", "ping",
                 ])
                 .status()
                 .with_context(|| format!("cargo check for {triple}"))?;
@@ -669,6 +670,12 @@ impl Builder {
         for name in ["cat", "echo", "seq", "sleep", "uname", "wc"] {
             let output = self.rootfs_dir().join("bin").join(name);
             self.build_freestanding(triple, "plan9-cmd", name, &output)?;
+        }
+        if self.arch == "sparc64" {
+            for name in ["ipconfig", "ping"] {
+                let output = self.rootfs_dir().join("bin").join(name);
+                self.build_freestanding(triple, "plan9-cmd", name, &output)?;
+            }
         }
         let output = self.rootfs_dir().join("bin/aux/procsmoke");
         std::fs::create_dir_all(output.parent().unwrap())?;

@@ -2440,13 +2440,38 @@ fn check_segments() {
     }
     check(syscall::wait(child as i32) == 0 && unsafe { page.read_volatile() } == 0x45,
         "exec drops the child's attachment and leaves the parent's mapping intact");
+}
 
-    #[cfg(target_arch = "loongarch64")]
+#[cfg(target_arch = "loongarch64")]
+fn check_segment_nx() {
     check_broken_child(|| unsafe {
         let page = attach_segment(3, 0, SEGMENT_PAGE) as *mut u32;
         page.write_volatile(0x4c00_0020);
         core::arch::asm!("jirl $ra, {page}, 0", page = in(reg) page, clobber_abi("C"));
     }, b"sys: trap: fault execute", false);
+}
+
+#[cfg(target_arch = "sparc64")]
+fn check_ata() {
+    let disks = [b"#S/sd0/raw\0", b"#S/sd1/raw\0", b"#S/sd2/raw\0"]
+        .map(|path| syscall::open(path.as_ptr(), syscall::ORDWR));
+    check(disks.iter().all(|&disk| disk >= 0), "open Sabre ATA disks on both channels");
+    for (unit, offset, seed) in [(0, 512, 0x35u8), (1, 512, 0x91), (2, 512, 0x58), (0, 1 << 37, 0xc4)] {
+        let disk = disks[unit];
+        let mut sector = [0; 512];
+        let pattern = |index| seed.wrapping_add(index as u8);
+        check(syscall::seek(disk, offset, 0) == offset && syscall::read(disk, sector.as_mut_ptr(), sector.len()) == 512
+            && sector.iter().copied().eq((0..512).map(pattern)), "read ATA sector in disk byte order");
+        sector.iter_mut().for_each(|byte| *byte ^= 0xa5);
+        check(syscall::seek(disk, offset, 0) == offset && syscall::write(disk, sector.as_ptr(), sector.len()) == 512,
+            "write and flush ATA sector");
+        sector.fill(0);
+        check(syscall::seek(disk, offset, 0) == offset && syscall::read(disk, sector.as_mut_ptr(), sector.len()) == 512
+            && sector.iter().copied().eq((0..512).map(|index| pattern(index) ^ 0xa5)), "reread written ATA sector");
+    }
+    for disk in disks {
+        check(syscall::close(disk) == 0, "close Sabre ATA disk");
+    }
 }
 
 #[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
@@ -2553,6 +2578,13 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
         Some("segments") => {
             check_segments();
             cmd::outln("segments-smoke-ok");
+            syscall::exit(0);
+        }
+        #[cfg(target_arch = "loongarch64")]
+        Some("segment-nx") => {
+            check_segment_nx();
+            cmd::outln("segment-nx-smoke-ok");
+            syscall::exit(0);
         }
         Some("segment-after-exec") => {
             let base = cmd::arg(argc as usize, argv as *const *const u8, 2)
@@ -2563,11 +2595,13 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
             check(attach_segment(3, base, SEGMENT_PAGE) == base
                 && unsafe { (base as *const u8).read_volatile() } == 0,
                 "exec allows the previous segment address to be reused without exposing old contents");
+            syscall::exit(0);
         }
         #[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
         Some("segments-smp") => {
             check_shared_segment_shootdown();
             cmd::outln("segments-smp-smoke-ok");
+            syscall::exit(0);
         }
         #[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
         Some("smp") => check_smp(cmd::arg(argc as usize, argv as *const *const u8, 2)
@@ -2608,6 +2642,12 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
         Some("pci") => {
             check_pci();
             cmd::outln("pci-smoke-ok");
+            syscall::exit(0);
+        }
+        #[cfg(target_arch = "sparc64")]
+        Some("ata") => {
+            check_ata();
+            cmd::outln("ata-smoke-ok");
             syscall::exit(0);
         }
         Some("rendezvous") => check_rendezvous(),
