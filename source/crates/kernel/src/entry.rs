@@ -156,6 +156,8 @@ pub struct BootInfo {
     /// Framebuffer config.
     pub framebuffer: Option<FramebufferConfig>,
     pub wallclock_ns: Option<i64>,
+    #[cfg(target_arch = "sparc64")]
+    sabre_routes: [Option<plan9_bootfs::handoff::SabreRoute>; plan9_bootfs::handoff::MAX_SABRE_ROUTES],
     /// Modules loaded by GRUB (`module2 /path`).
     pub modules: BootModules,
 }
@@ -237,6 +239,8 @@ impl BootInfo {
             memory_map: BootMemoryMap::new(),
             framebuffer: None,
             wallclock_ns: None,
+            #[cfg(target_arch = "sparc64")]
+            sabre_routes: [None; plan9_bootfs::handoff::MAX_SABRE_ROUTES],
             modules: BootModules::new(),
         };
         result
@@ -377,6 +381,18 @@ pub fn parse_boot_info(info_addr: u64) -> Option<BootInfo> {
 
         serial::put_bytes(b"[kernel] parse_boot_info: about to match tag_type\n");
         match tag_type {
+            #[cfg(target_arch = "sparc64")]
+            plan9_bootfs::handoff::SABRE_INTX if tag_size >= 8 => {
+                use plan9_bootfs::handoff::{SabreRoute, MAX_SABRE_ROUTES};
+                let length = tag_size - 8;
+                if length % SabreRoute::SIZE == 0 && length <= MAX_SABRE_ROUTES * SabreRoute::SIZE {
+                    let bytes = unsafe { core::slice::from_raw_parts(tag_ptr.byte_add(8).cast::<u8>(), length) };
+                    boot.sabre_routes.fill(None);
+                    for (route, bytes) in boot.sabre_routes.iter_mut().zip(bytes.chunks_exact(SabreRoute::SIZE)) {
+                        *route = SabreRoute::decode(bytes);
+                    }
+                }
+            }
             plan9_bootfs::handoff::RTC_UNIX_NS if tag_size == 16 => {
                 let ns = unsafe { tag_ptr.byte_add(8).cast::<i64>().read_unaligned() };
                 boot.wallclock_ns = (ns > 0).then_some(ns);
@@ -685,6 +701,8 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
                 memory_map: BootMemoryMap::new(),
                 framebuffer: fb_cfg,
                 wallclock_ns: None,
+                #[cfg(target_arch = "sparc64")]
+                sabre_routes: [None; plan9_bootfs::handoff::MAX_SABRE_ROUTES],
                 modules: BootModules::new(),
             }
         }
@@ -776,11 +794,12 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
     // Step 4 — PCI scan.  Device drivers consume the kernel's PCI iterator,
     // so the real bus must be published before `dev::init_devs()` runs.
     serial::put_bytes(b"[kstart] pci scan\n");
+    #[cfg(target_arch = "sparc64")]
+    crate::sparc64::sabre::set_firmware_routes(boot_info.sabre_routes);
     scan_pci();
 
-    // Wire the E1000 NIC into the kernel TCP path before /net is mounted.
-    serial::put_bytes(b"[kstart] netdrv::init\n");
-    crate::netstack::init();
+    #[cfg(not(target_arch = "sparc64"))]
+    init_network();
 
     // Step 4 — devices, root file system, and namespace mounts.
     // These allocate Boxes/Vectors, so they must run after heap_init().
@@ -790,6 +809,10 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
         .then_some("x86");
     crate::dev::init_devs(boot_arch);
     init_registered_devices();
+
+    #[cfg(target_arch = "sparc64")]
+    init_network();
+
     crate::vfs::init_vfs();
 
     // Install the UART/console read path.  Without this, serial_getchar()
@@ -1110,6 +1133,11 @@ fn scan_pci() {
 
 /// Run the trait-level `init` hooks for every registered device.  This lets
 /// USB (and later storage) drivers consume the PCI list published above.
+fn init_network() {
+    serial::put_bytes(b"[kstart] netdrv::init\n");
+    crate::netstack::init();
+}
+
 fn init_registered_devices() {
     let n = crate::dev::devs().device_count();
     for i in 0..n {

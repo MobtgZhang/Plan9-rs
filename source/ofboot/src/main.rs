@@ -12,6 +12,8 @@ mod clock;
 mod kernel;
 mod payload;
 mod serial;
+#[cfg(target_arch = "sparc64")]
+mod pci;
 
 #[cfg(target_arch = "powerpc64")]
 core::arch::global_asm!(include_str!("power64.S"));
@@ -200,13 +202,19 @@ fn prepare_handoff(firmware: &Firmware, console: &mut Console<'_>, chosen: Cell,
     let root_range = archive.physical_range();
     let modules = [(rootfs.init_module.clone(), c"boot/init"), (root_range.clone(), c"rootfs.cpio")];
     let mut total = 0u64;
+    #[cfg(target_arch = "sparc64")]
+    let (routes, route_len) = pci::sabre_routes(firmware);
+    #[cfg(target_arch = "sparc64")]
+    let routes = &routes[..route_len];
+    #[cfg(not(target_arch = "sparc64"))]
+    let routes = &[];
     let bytes = block.generate(c"Plan 9 Rust Open Firmware", |map| {
         available_memory(firmware, &archive, |range| {
             total = total.checked_add(range.end - range.start)?;
             writeln!(console, "  {:#018x}..{:#018x}", range.start, range.end).ok()?;
             map.push(range)
         })
-    }, modules)?;
+    }, modules, routes)?;
     writeln!(console, "open-firmware {PLATFORM}: {total} bytes available").ok()?;
     writeln!(console, "open-firmware {PLATFORM}: rootfs.cpio {:#x}..{:#x}, {} entries",
         root_range.start, root_range.end, rootfs.entries).ok()?;

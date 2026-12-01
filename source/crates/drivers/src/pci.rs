@@ -184,7 +184,7 @@ pub fn mmio_address(physical: u64) -> u64 {
     physical
 }
 
-pub(crate) fn dma_address(physical: u64) -> u64 {
+pub fn dma_address(physical: u64) -> u64 {
     #[cfg(target_arch = "mips64")]
     return mmio_address(physical);
     #[cfg(not(target_arch = "mips64"))]
@@ -620,6 +620,7 @@ pub mod vendor {
 /// Common device IDs
 pub mod device {
     // Intel
+    pub const INTEL_82544GC: u16 = 0x100C;
     pub const INTEL_82540EM: u16 = 0x100E;  // E1000
     pub const INTEL_82574L: u16 = 0x10D3;  // ICH9
     pub const INTEL_82545EM: u16 = 0x100F;  // E1000
@@ -637,28 +638,383 @@ pub mod device {
 // MSI/MSI-X Support
 // ============================================================================
 
-/// MSI capability structure
-#[derive(Debug, Clone, Copy, Default)]
+const MSI_ID: u8 = 5;
+const MSI_ENABLE: u16 = 1;
+const MSI_MULTIPLE_ENABLE: u16 = 0x70;
+const MSI_ADDRESS_64: u16 = 0x80;
+const MSI_VECTOR_MASK: u16 = 0x100;
+const MSI_EXTENDED_DATA_ENABLE: u16 = 0x400;
+const MSIX_ID: u8 = 0x11;
+const MSIX_TABLE_SIZE: u16 = 0x07ff;
+const MSIX_FUNCTION_MASK: u16 = 1 << 14;
+const MSIX_ENABLE: u16 = 1 << 15;
+const MSIX_ENTRY_SIZE: u64 = 16;
+const MSIX_VECTOR_MASK: u32 = 1;
+
+fn find_capability(config: &impl Fn(u8) -> u32, wanted: u8) -> Option<(u8, u16)> {
+    if config(4) & (1 << 20) == 0 || (config(0x0c) >> 16) & 0x7f > 1 {
+        return None;
+    }
+    let mut offset = config(0x34) as u8;
+    let mut seen = 0u64;
+    while (0x40..=0xfc).contains(&offset) && offset % 4 == 0 {
+        let slot = 1u64 << (offset / 4);
+        if seen & slot != 0 {
+            return None;
+        }
+        seen |= slot;
+        let [id, next, low, high] = config(offset).to_le_bytes();
+        if id == wanted {
+            return Some((offset, u16::from_le_bytes([low, high])));
+        }
+        offset = next;
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct MsiCapability {
-    pub ctrl: u16,
-    pub addr: u32,
-    pub data: u16,
+    offset: u8,
+    address_64: bool,
+    mask_offset: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MsiMessage {
+    pub address: u64,
+    pub data: u32,
 }
 
 impl MsiCapability {
-    /// Read MSI capability
-    pub fn read(bus: u8, dev: u8, func: u8, cap_ptr: u8) -> Self {
-        Self {
-            ctrl: pci_config_read_word(bus, dev, func, cap_ptr + 2),
-            addr: pci_config_read(PciConfigAddr::new(bus, dev, func, cap_ptr + 4)),
-            data: pci_config_read_word(bus, dev, func, cap_ptr + 8),
+    fn find(config: impl Fn(u8) -> u32) -> Option<Self> {
+        let (offset, control) = find_capability(&config, MSI_ID)?;
+        let address_64 = control & MSI_ADDRESS_64 != 0;
+        let data = u16::from(offset) + if address_64 { 12 } else { 8 };
+        let has_mask = control & MSI_VECTOR_MASK != 0;
+        if data + if has_mask { 12 } else { 2 } > 256 {
+            return None;
         }
+        let mask_offset = has_mask.then(|| (data + 4) as u8);
+        Some(Self { offset, address_64, mask_offset })
     }
 
-    /// Enable MSI
-    pub fn enable(&self, irq: u16) {
-        // Write address and data
-        // In a real implementation, this would set up the MSI message
-        let _ = irq;
+    pub fn read(device: &PciDevice) -> Option<Self> {
+        Self::find(|offset| pci_config_read(PciConfigAddr::new(device.bus, device.dev, device.func, offset)))
+    }
+
+    fn program(
+        self,
+        message: MsiMessage,
+        config: impl Fn(u8) -> u32,
+        mut write_word: impl FnMut(u8, u16),
+        mut write_dword: impl FnMut(u8, u32),
+    ) -> Option<()> {
+        if message.address == 0 || message.address & 3 != 0 || (!self.address_64 && message.address >> 32 != 0) {
+            return None;
+        }
+        let data = u16::try_from(message.data).ok()?;
+        let header = config(self.offset);
+        let control = (header >> 16) as u16;
+        if header as u8 != MSI_ID
+            || (control & MSI_ADDRESS_64 != 0) != self.address_64
+            || (control & MSI_VECTOR_MASK != 0) != self.mask_offset.is_some()
+        {
+            return None;
+        }
+        let single_vector = control & !(MSI_ENABLE | MSI_MULTIPLE_ENABLE | MSI_EXTENDED_DATA_ENABLE);
+        write_word(self.offset + 2, single_vector);
+        write_dword(self.offset + 4, message.address as u32);
+        if self.address_64 {
+            write_dword(self.offset + 8, (message.address >> 32) as u32);
+        }
+        write_word(self.offset + if self.address_64 { 12 } else { 8 }, data);
+        if let Some(offset) = self.mask_offset {
+            write_dword(offset, config(offset) & !1);
+        }
+        write_word(self.offset + 2, single_vector | MSI_ENABLE);
+        (config(self.offset) >> 16 & u32::from(MSI_ENABLE) != 0).then_some(())
+    }
+
+    /// Program single-vector MSI; this does not allocate a host interrupt route.
+    ///
+    /// # Safety
+    /// The caller must exclusively own the function and its interrupt configuration,
+    /// disable MSI-X, and install the host route for `message` before enabling MSI.
+    pub unsafe fn enable(device: &PciDevice, message: MsiMessage) -> Option<()> {
+        let addr = |offset| PciConfigAddr::new(device.bus, device.dev, device.func, offset);
+        let config = |offset| pci_config_read(addr(offset));
+        let word = |offset, value| pci_config_write_word(device.bus, device.dev, device.func, offset, value);
+        let dword = |offset, value| pci_config_write(addr(offset), value);
+        Self::find(config)?.program(message, config, word, dword)
+    }
+
+    /// # Safety
+    /// The caller must exclusively own the PCI function and its interrupt configuration.
+    pub unsafe fn disable(device: &PciDevice) -> Option<()> {
+        let offset = Self::read(device)?.offset + 2;
+        let control = pci_config_read_word(device.bus, device.dev, device.func, offset);
+        pci_config_write_word(device.bus, device.dev, device.func, offset, control & !MSI_ENABLE);
+        (pci_config_read_word(device.bus, device.dev, device.func, offset) & MSI_ENABLE == 0).then_some(())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MsixCapability {
+    offset: u8,
+    vectors: u16,
+    table: u32,
+    pending: u32,
+}
+
+impl MsixCapability {
+    fn find(config: &impl Fn(u8) -> u32) -> Option<Self> {
+        let (offset, control) = find_capability(config, MSIX_ID)?;
+        if offset > 0xf4 {
+            return None;
+        }
+        Some(Self {
+            offset,
+            vectors: (control & MSIX_TABLE_SIZE) + 1,
+            table: config(offset + 4),
+            pending: config(offset + 8),
+        })
+    }
+
+    fn table_base(self, bars: &[PciBarResource; 6]) -> Option<u64> {
+        let region = |location: u32, length: u64| {
+            let bar = bars.get((location & 7) as usize)?;
+            let base = bar.raw & !15;
+            let offset = u64::from(location & !7);
+            if !matches!(bar.raw & 7, 0 | 4) || base == 0 || offset.checked_add(length)? > bar.size {
+                return None;
+            }
+            let start = base.checked_add(offset)?;
+            Some(start..start.checked_add(length)?)
+        };
+        let table = region(self.table, u64::from(self.vectors) * MSIX_ENTRY_SIZE)?;
+        let pending = region(self.pending, u64::from(self.vectors).div_ceil(64) * 8)?;
+        (pending.end <= table.start || table.end <= pending.start).then_some(table.start)
+    }
+
+    fn program(
+        self,
+        config: impl Fn(u8) -> u32,
+        mut write_control: impl FnMut(u8, u16),
+        bars: &[PciBarResource; 6],
+        vector: u16,
+        message: MsiMessage,
+        mut read_table: impl FnMut(u64) -> u32,
+        mut write_table: impl FnMut(u64, u32),
+    ) -> Option<()> {
+        let table = self.table_base(bars)?;
+        if vector >= self.vectors || message.address == 0 || message.address & 3 != 0 {
+            return None;
+        }
+        let header = config(self.offset);
+        let control = (header >> 16) as u16;
+        if header as u8 != MSIX_ID || (control & MSIX_TABLE_SIZE) + 1 != self.vectors {
+            return None;
+        }
+        let masked = control | MSIX_ENABLE | MSIX_FUNCTION_MASK;
+        write_control(self.offset + 2, masked);
+        if (config(self.offset) >> 16) as u16 & (MSIX_ENABLE | MSIX_FUNCTION_MASK)
+            != MSIX_ENABLE | MSIX_FUNCTION_MASK
+        {
+            write_control(self.offset + 2, (control | MSIX_FUNCTION_MASK) & !MSIX_ENABLE);
+            return None;
+        }
+        for index in 0..self.vectors {
+            let address = table + u64::from(index) * MSIX_ENTRY_SIZE + 12;
+            let value = read_table(address);
+            write_table(address, value | MSIX_VECTOR_MASK);
+        }
+        let entry = table + u64::from(vector) * MSIX_ENTRY_SIZE;
+        write_table(entry, message.address as u32);
+        write_table(entry + 4, (message.address >> 32) as u32);
+        write_table(entry + 8, message.data);
+        let vector_control = read_table(entry + 12);
+        write_table(entry + 12, vector_control & !MSIX_VECTOR_MASK);
+        let readback = read_table(entry + 12);
+        if readback & MSIX_VECTOR_MASK == 0 {
+            write_control(self.offset + 2, masked & !MSIX_FUNCTION_MASK);
+            if (config(self.offset) >> 16) as u16 & (MSIX_ENABLE | MSIX_FUNCTION_MASK) == MSIX_ENABLE {
+                return Some(());
+            }
+        }
+        write_control(self.offset + 2, masked & !MSIX_ENABLE);
+        None
+    }
+
+    /// Enable one MSI-X table entry and mask every other entry.
+    ///
+    /// # Safety
+    /// The caller must exclusively own the function, disable MSI and device
+    /// interrupt sources, and install the host route before calling. `bars`
+    /// must describe the current hardware. The callbacks must access the device's
+    /// table using ordered little-endian MMIO at the PCI bus addresses supplied.
+    pub unsafe fn enable_single(
+        device: &PciDevice,
+        bars: &[PciBarResource; 6],
+        vector: u16,
+        message: MsiMessage,
+        read_table: impl FnMut(u64) -> u32,
+        write_table: impl FnMut(u64, u32),
+    ) -> Option<()> {
+        let config = |offset| pci_config_read(PciConfigAddr::new(device.bus, device.dev, device.func, offset));
+        let write = |offset, value| pci_config_write_word(device.bus, device.dev, device.func, offset, value);
+        Self::find(&config)?.program(config, write, bars, vector, message, read_table, write_table)
+    }
+
+    /// # Safety
+    /// The caller must exclusively own the function and its interrupt configuration.
+    pub unsafe fn disable(device: &PciDevice) -> Option<()> {
+        let config = |offset| pci_config_read(PciConfigAddr::new(device.bus, device.dev, device.func, offset));
+        let offset = Self::find(&config)?.offset;
+        let control = (config(offset) >> 16) as u16;
+        pci_config_write_word(device.bus, device.dev, device.func, offset + 2,
+            (control | MSIX_FUNCTION_MASK) & !MSIX_ENABLE);
+        ((config(offset) >> 16) as u16 & MSIX_ENABLE == 0).then_some(())
+    }
+}
+
+#[cfg(test)]
+mod msi_tests {
+    use super::{MsiCapability, MsiMessage, MsixCapability, PciBarResource};
+    use core::cell::{Cell, RefCell};
+
+    #[test]
+    fn programs_a_single_message_and_enables_it_last() {
+        let writes = RefCell::new(alloc::vec::Vec::new());
+        let control = Cell::new(0x01f3u16);
+        let config = |offset| match offset {
+            4 => 1 << 20,
+            0x34 => 0x40,
+            0x40 => 0x5009,
+            0x50 => 5 | (u32::from(control.get()) << 16),
+            0x60 => 0xff,
+            _ => 0,
+        };
+        let msi = MsiCapability::find(config).unwrap();
+        assert!(msi.program(MsiMessage { address: 0x10_fee0_0000, data: 0x45 }, config,
+            |offset, value| {
+                writes.borrow_mut().push((offset, u32::from(value)));
+                if offset == 0x52 { control.set(value); }
+            },
+            |offset, value| writes.borrow_mut().push((offset, value))).is_some());
+        assert_eq!(*writes.borrow(), [(0x52, 0x182), (0x54, 0xfee00000), (0x58, 0x10),
+            (0x5c, 0x45), (0x60, 0xfe), (0x52, 0x183)]);
+    }
+
+    #[test]
+    fn programs_32_bit_address_and_disables_extended_data() {
+        let writes = RefCell::new(alloc::vec::Vec::new());
+        let control = Cell::new(0x0671u16);
+        let config = |offset| match offset {
+            4 => 1 << 20,
+            0x34 => 0x40,
+            0x40 => 5 | (u32::from(control.get()) << 16),
+            _ => 0,
+        };
+        let msi = MsiCapability::find(config).unwrap();
+        let message = MsiMessage { address: 0xfee0_0000, data: 0x45 };
+        assert_eq!(msi.program(message, config, |offset, value| {
+            if offset == 0x42 { control.set(value); }
+            writes.borrow_mut().push((offset, u32::from(value)));
+        }, |offset, value| writes.borrow_mut().push((offset, value))), Some(()));
+        assert_eq!(&*writes.borrow(), &[(0x42, 0x200), (0x44, 0xfee0_0000), (0x48, 0x45), (0x42, 0x201)]);
+    }
+
+    #[test]
+    fn rejects_malformed_capabilities_and_truncation() {
+        let config = |offset| match offset {
+            4 => 1 << 20,
+            0x34 => 0x40,
+            0x40 => 5,
+            _ => 0,
+        };
+        let msi = MsiCapability::find(config).unwrap();
+        assert!(msi.program(MsiMessage { address: 1 << 32, data: 0x45 }, config,
+            |_, _| panic!("unexpected word write"), |_, _| panic!("unexpected dword write")).is_none());
+        assert!(msi.program(MsiMessage { address: 0xfee0_0000, data: 1 << 16 }, config,
+            |_, _| panic!("unexpected word write"), |_, _| panic!("unexpected dword write")).is_none());
+        assert!(MsiCapability::find(|offset| match offset {
+            0x40 => 0x4009,
+            _ => config(offset),
+        }).is_none());
+        assert!(MsiCapability::find(|offset| match offset {
+            0x34 => 0xfc,
+            0xfc => 5,
+            _ => config(offset),
+        }).is_none());
+    }
+
+    #[test]
+    fn msix_masks_all_vectors_before_installing_one_message() {
+        let writes = RefCell::new(alloc::vec::Vec::new());
+        let control = Cell::new(1u16);
+        let registers = RefCell::new([0u32; 8]);
+        let config = |offset| match offset {
+            4 => 1 << 20,
+            0x34 => 0x40,
+            0x40 => 0x11 | (u32::from(control.get()) << 16),
+            0x44 => 0x80,
+            0x48 => 0xa0,
+            _ => 0,
+        };
+        let mut bars = [PciBarResource::default(); 6];
+        bars[0] = PciBarResource { raw: 0x1000, size: 0x100 };
+        let index = |address| ((address - 0x1080) / 4) as usize;
+        let write_control = |offset, value| {
+            writes.borrow_mut().push((u64::from(offset), u32::from(value)));
+            control.set(value);
+        };
+        let write_table = |address, value| {
+            writes.borrow_mut().push((address, value));
+            registers.borrow_mut()[index(address)] = value;
+        };
+        let message = MsiMessage { address: 0x10_fee0_0000, data: 0x1234_0045 };
+        assert_eq!(MsixCapability::find(&config).unwrap().program(config, write_control, &bars, 1, message,
+            |address| registers.borrow()[index(address)], write_table), Some(()));
+        assert_eq!(*writes.borrow(), [(0x42, 0xc001), (0x108c, 1), (0x109c, 1),
+            (0x1090, 0xfee0_0000), (0x1094, 0x10), (0x1098, 0x1234_0045), (0x109c, 0), (0x42, 0x8001)]);
+    }
+
+    #[test]
+    fn msix_rejects_missing_overlapping_and_truncated_regions() {
+        let capability = MsixCapability { offset: 0x40, vectors: 65, table: 0, pending: 0x440 };
+        let mut bars = [PciBarResource::default(); 6];
+        bars[0] = PciBarResource { raw: 0x1004, size: 0x450 };
+        assert_eq!(capability.table_base(&bars), Some(0x1000));
+        assert!(MsixCapability { pending: 0x408, ..capability }.table_base(&bars).is_none());
+        assert!(MsixCapability { pending: 0x441, ..capability }.table_base(&bars).is_none());
+        bars[0].size -= 1;
+        assert!(capability.table_base(&bars).is_none());
+        bars[0] = PciBarResource { raw: 0x1001, size: 0x450 };
+        assert!(capability.table_base(&bars).is_none());
+        assert!(MsixCapability::find(&|offset| match offset {
+            4 => 1 << 20,
+            0x34 => 0xf8,
+            0xf8 => 0x11,
+            _ => 0,
+        }).is_none());
+    }
+
+    #[test]
+    fn msix_leaves_function_masked_when_vector_unmask_does_not_stick() {
+        let control = Cell::new(0u16);
+        let config = |offset| match offset {
+            4 => 1 << 20,
+            0x34 => 0x40,
+            0x40 => 0x11 | (u32::from(control.get()) << 16),
+            0x48 => 0x10,
+            _ => 0,
+        };
+        let mut bars = [PciBarResource::default(); 6];
+        bars[0] = PciBarResource { raw: 0x1000, size: 0x20 };
+        let message = MsiMessage { address: 0xfee0_0000, data: 0x45 };
+        let capability = MsixCapability::find(&config).unwrap();
+        assert_eq!(capability.program(config, |_, value| control.set(value), &bars, 0, message,
+            |_| 1, |_, _| {}), None);
+        assert_eq!(control.get(), 0x4000);
     }
 }

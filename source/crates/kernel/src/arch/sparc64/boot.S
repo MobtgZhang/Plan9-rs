@@ -10,6 +10,7 @@
 .equ SPARC_WINDOW_READ, 0x201
 .equ SPARC_KERNEL_CONTEXT, 1
 .equ SPARC_USER_CONTEXT, 2
+.equ SABRE_REGISTERS, 0x01fe00000000
 
 .macro reset_windows
     rdpr %ver, %g1
@@ -64,7 +65,9 @@ _start:
 sparc_kernel_vectors:
 .set slot, 0
 .rept 1024
-    .if (slot & 511) == 0x64
+    .if (slot & 511) == 0x60
+        vector sparc_pci_vector
+    .elseif (slot & 511) == 0x64
         vector sparc_imiss
     .elseif (slot & 511) == 0x68
         vector sparc_dmiss
@@ -85,6 +88,92 @@ sparc_kernel_vectors:
 .endr
 
 .section .text.sparc_trap,"ax",@progbits
+sparc_pci_vector:
+    ldxa [%g0] 0x7f, %g1
+    and %g1, 0x3f, %g1
+    cmp %g1, 0x30
+    bgeu,pn %xcc, sparc_clear_receive
+     clr %g5
+    set sparc_pci_ack, %g2
+    sll %g1, 5, %g3
+    add %g2, %g3, %g2
+    mov 4, %g4
+1:
+    ldxa [%g2] 0x14, %g3
+    brz,pn %g3, 3f
+     btst 1, %g3
+    bz,pn %xcc, 2f
+     srlx %g3, 1, %g3
+    ba 3f
+     lda [%g3] 0x1d, %g5
+2:
+    lduba [%g3] 0x1d, %g5
+3:
+    subcc %g4, 1, %g4
+    bne,pt %xcc, 1b
+     add %g2, 8, %g2
+    set sparc_pci_ack, %g2
+    sll %g1, 5, %g3
+    ldxa [%g2 + %g3] 0x14, %g5
+    brz,pn %g5, 4f
+     sll %g1, 3, %g3
+    set sparc_pci_interrupts, %g2
+    ldxa [%g2 + %g3] 0x14, %g4
+    add %g4, 1, %g4
+    stxa %g4, [%g2 + %g3] 0x14
+4:
+    cmp %g1, 0x20
+    bgeu,pn %xcc, 5f
+     nop
+    brnz,pt %g5, 6f
+     srl %g1, 2, %g3
+    sll %g3, 3, %g3
+    setx SABRE_REGISTERS + 0x0c04, %g4, %g2
+    stwa %g0, [%g2 + %g3] 0x15
+6:
+    sll %g1, 3, %g3
+    setx SABRE_REGISTERS + 0x1404, %g4, %g2
+    ba sparc_clear_pci_vector
+     add %g2, %g3, %g2
+5:
+    sub %g1, 0x20, %g3
+    sll %g3, 3, %g3
+    brnz,pt %g5, 7f
+     nop
+    setx SABRE_REGISTERS + 0x1004, %g4, %g2
+    stwa %g0, [%g2 + %g3] 0x15
+7:
+    setx SABRE_REGISTERS + 0x1804, %g4, %g2
+    add %g2, %g3, %g2
+
+sparc_clear_pci_vector:
+    membar #Sync
+    stxa %g0, [%g0] 0x49
+    membar #Sync
+    stwa %g0, [%g2] 0x15
+    membar #Sync
+    brz,pn %g5, sparc_pci_retry
+     cmp %g1, 0x20
+    bgeu,pn %xcc, sparc_pci_retry
+     nop
+    ldxa [%g0] 0x49, %g4
+    andcc %g4, 0x20, %g0
+    bne,pt %xcc, sparc_pci_retry
+     srl %g1, 2, %g3
+    sll %g3, 3, %g3
+    setx SABRE_REGISTERS + 0x0c04, %g4, %g2
+    add %g2, %g3, %g2
+    lda [%g2] 0x15, %g4
+    stwa %g4, [%g2] 0x15
+    membar #Sync
+sparc_pci_retry:
+    retry
+
+sparc_clear_receive:
+    stxa %g0, [%g0] 0x49
+    membar #Sync
+    retry
+
 .macro refill name, tag_asi, insert_asi, instruction
 \name:
     mov 0x30, %g1

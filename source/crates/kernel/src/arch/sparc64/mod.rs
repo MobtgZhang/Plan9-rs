@@ -13,6 +13,38 @@ const NATIVE_SYSCALL: u64 = 0x100;
 const WINDOW_WRITE: u64 = 0x200;
 const WINDOW_READ: u64 = 0x201;
 
+pub(crate) mod sabre;
+
+pub(crate) struct AtaInterrupts {
+    pstate: u64,
+    pil: u64,
+}
+
+impl AtaInterrupts {
+    pub(crate) fn enable(status_port: u16) -> Option<Self> {
+        if !sabre::io_ack_registered(status_port) {
+            return None;
+        }
+        let pstate: u64;
+        let pil: u64;
+        unsafe {
+            asm!("rdpr %pstate, {pstate}", "rdpr %pil, {pil}",
+                "wrpr %g0, 15, %pil", "or {pstate}, 2, {enabled}", "wrpr {enabled}, 0, %pstate",
+                pstate = out(reg) pstate, pil = out(reg) pil, enabled = out(reg) _, options(nostack, preserves_flags));
+        }
+        Some(Self { pstate, pil })
+    }
+}
+
+impl Drop for AtaInterrupts {
+    fn drop(&mut self) {
+        unsafe {
+            asm!("wrpr {pstate}, 0, %pstate", "wrpr {pil}, 0, %pil",
+                pstate = in(reg) self.pstate, pil = in(reg) self.pil, options(nostack, preserves_flags));
+        }
+    }
+}
+
 #[no_mangle]
 extern "C" fn sparc_boot(info: u64, frequency: u64) -> ! {
     timer::configure(frequency);

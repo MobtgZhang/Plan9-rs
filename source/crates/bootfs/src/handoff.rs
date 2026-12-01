@@ -6,8 +6,49 @@ pub const MODULE: u32 = 3;
 pub const MEMINFO: u32 = 4;
 pub const MEMMAP: u32 = 6;
 pub const RTC_UNIX_NS: u32 = 0x504c_0001;
+pub const SABRE_INTX: u32 = 0x504c_0002;
 pub const USABLE_MEMORY: u32 = 7;
 pub const MAX_REGIONS: usize = 192;
+pub const MAX_SABRE_ROUTES: usize = 64;
+
+#[derive(Clone, Copy, Debug)]
+pub struct SabreRoute {
+    mask: u32,
+    key: u32,
+    pub ino: u8,
+}
+
+impl SabreRoute {
+    pub const SIZE: usize = 12;
+
+    pub fn new(mask: u32, key: u32, ino: u32) -> Option<Self> {
+        if !matches!(mask, 0x00ff_f807 | 0x00ff_ff07) || !(1..=4).contains(&(key & 7)) || ino >= 0x30 {
+            return None;
+        }
+        Some(Self { mask, key: key & mask, ino: ino as u8 })
+    }
+
+    pub fn key(bus: u8, dev: u8, func: u8, pin: u8) -> u32 {
+        (u32::from(bus) << 16) | (u32::from(dev) << 11) | (u32::from(func) << 8) | u32::from(pin)
+    }
+
+    pub fn matches(self, key: u32) -> bool {
+        key & self.mask == self.key
+    }
+
+    pub fn encode(self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        bytes[..4].copy_from_slice(&self.mask.to_ne_bytes());
+        bytes[4..8].copy_from_slice(&self.key.to_ne_bytes());
+        bytes[8..].copy_from_slice(&u32::from(self.ino).to_ne_bytes());
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let cell = |offset| Some(u32::from_ne_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?));
+        Self::new(cell(0)?, cell(4)?, cell(8)?)
+    }
+}
 
 #[repr(C)]
 pub struct MemoryEntry {
@@ -19,18 +60,21 @@ pub struct MemoryEntry {
     pub reserved: u32,
 }
 
+const BLOCK_SIZE: usize = 8 + 8 + MAX_REGIONS * size_of::<MemoryEntry>() + 256 + MAX_SABRE_ROUTES * SabreRoute::SIZE;
+
 #[repr(align(8))]
 pub struct Block {
-    bytes: [u8; 8 + 8 + MAX_REGIONS * size_of::<MemoryEntry>() + 256],
+    bytes: [u8; BLOCK_SIZE],
 }
 
 impl Block {
     pub const fn new() -> Self {
-        Self { bytes: [0; 8 + 8 + MAX_REGIONS * size_of::<MemoryEntry>() + 256] }
+        Self { bytes: [0; BLOCK_SIZE] }
     }
 
     pub fn generate(&mut self, name: &CStr, populate: impl FnOnce(&mut MemoryMap<'_>) -> Option<()>,
         modules: [(Range<u64>, &CStr); 2],
+        sabre_routes: &[u8],
     ) -> Option<&[u8]> {
         const MAP_OFFSET: usize = 8;
         const ENTRIES_OFFSET: usize = MAP_OFFSET + 8;
@@ -56,6 +100,9 @@ impl Block {
         }
         end = tag(&mut self.bytes, end, MEMINFO, &[&0u32.to_ne_bytes(), &ram_kib.to_ne_bytes()])?;
         end = tag(&mut self.bytes, end, LOADER_NAME, &[name.to_bytes_with_nul()])?;
+        if !sabre_routes.is_empty() {
+            end = tag(&mut self.bytes, end, SABRE_INTX, &[sabre_routes])?;
+        }
         end = tag(&mut self.bytes, end, 0, &[])?;
         set_u32(&mut self.bytes, 0, end as u32)?;
         Some(&self.bytes[..end])

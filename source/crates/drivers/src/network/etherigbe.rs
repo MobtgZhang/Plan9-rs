@@ -1,10 +1,10 @@
-//! Intel 82540EM Gigabit Ethernet driver, corresponding to Plan 9 etherigbe.
+//! Intel 82540EM, 82544GC and 82545EM Ethernet driver, corresponding to Plan 9 etherigbe.
 
 use core::sync::atomic::{fence, Ordering};
 use plan9_common::error::{Error, Result};
 use plan9_common::types::PhysAddr;
 
-use super::NetDevice;
+use super::{DmaPage, NetDevice};
 
 /// E1000 registers
 pub mod e1000_reg {
@@ -122,6 +122,7 @@ pub struct E1000 {
     pub rx_size: usize,
     tx_pending: Option<usize>,
     rx_discard: bool,
+    tx_buffer_bus: u64,
 }
 
 // Raw descriptor pointers are safe to share only through the kernel's
@@ -146,19 +147,36 @@ impl E1000 {
             rx_size: 16,
             tx_pending: None,
             rx_discard: false,
+            tx_buffer_bus: 0,
         }
     }
 
     /// Read a 32-bit MMIO register.
     fn read_reg(&self, offset: usize) -> u32 {
-        let addr = crate::pci::mmio_address(self.base_addr.as_u64()) as *const u32;
-        unsafe { core::ptr::read_volatile(addr.add(offset / 4)) }
+        let address = crate::pci::mmio_address(self.base_addr.as_u64()) + offset as u64;
+        #[cfg(target_arch = "sparc64")]
+        {
+            let value: u64;
+            unsafe {
+                core::arch::asm!("lda [{address}] 0x1d, {value}",
+                    address = in(reg) address, value = out(reg) value, options(nostack, preserves_flags));
+            }
+            value as u32
+        }
+        #[cfg(not(target_arch = "sparc64"))]
+        u32::from_le(unsafe { core::ptr::read_volatile(address as *const u32) })
     }
 
     /// Write a 32-bit MMIO register.
     fn write_reg(&self, offset: usize, val: u32) {
-        let addr = crate::pci::mmio_address(self.base_addr.as_u64()) as *mut u32;
-        unsafe { core::ptr::write_volatile(addr.add(offset / 4), val) }
+        let address = crate::pci::mmio_address(self.base_addr.as_u64()) + offset as u64;
+        #[cfg(target_arch = "sparc64")]
+        unsafe {
+            core::arch::asm!("sta {value}, [{address}] 0x1d",
+                address = in(reg) address, value = in(reg) u64::from(val), options(nostack, preserves_flags));
+        }
+        #[cfg(not(target_arch = "sparc64"))]
+        unsafe { core::ptr::write_volatile(address as *mut u32, val.to_le()) }
     }
 
     /// Write a 64-bit MMIO register represented by two consecutive 32-bit
@@ -239,26 +257,22 @@ impl E1000 {
     /// Install physical DMA rings and buffers before enabling RX and TX.
     ///
     /// # Safety
-    /// All addresses must be identity mapped, coherent, distinct DMA pages
-    /// reserved for this device while it can perform DMA.
+    /// Each CPU address must refer to its corresponding bus-mapped DMA page.
+    /// Pages must be coherent, distinct, and reserved while the device can use them.
     pub unsafe fn init_dma(
         &mut self,
-        tx_desc: PhysAddr,
-        rx_desc: PhysAddr,
-        tx_buffer: PhysAddr,
-        rx_buffers: [PhysAddr; 16],
+        [tx_desc, rx_desc, tx_buffer, rx_buffers @ ..]: [DmaPage; 19],
     ) -> Result<()> {
-        self.tx_descs = tx_desc.as_u64() as *mut E1000TxDesc;
-        self.rx_descs = rx_desc.as_u64() as *mut E1000RxDesc;
-        self.tx_buffer = tx_buffer.as_u64() as *mut u8;
-        for i in 0..self.rx_size {
-            self.rx_buffers[i] = rx_buffers[i].as_u64() as *mut u8;
-        }
+        self.tx_descs = tx_desc.cpu as *mut E1000TxDesc;
+        self.rx_descs = rx_desc.cpu as *mut E1000RxDesc;
+        self.tx_buffer = tx_buffer.cpu as *mut u8;
+        self.tx_buffer_bus = tx_buffer.bus;
+        self.rx_buffers = rx_buffers.map(|page| page.cpu as *mut u8);
 
         unsafe {
             for i in 0..self.tx_size {
                 let d = &mut *self.tx_descs.add(i);
-                d.buffer_addr = tx_buffer.as_u64();
+                d.buffer_addr = tx_buffer.bus.to_le();
                 d.length = 0;
                 d.cso = 0;
                 d.cmd = 0;
@@ -268,7 +282,7 @@ impl E1000 {
             }
             for i in 0..self.rx_size {
                 let d = &mut *self.rx_descs.add(i);
-                d.buffer_addr = rx_buffers[i].as_u64();
+                d.buffer_addr = rx_buffers[i].bus.to_le();
                 d.length = 0;
                 d.checksum = 0;
                 d.status = 0;
@@ -278,13 +292,14 @@ impl E1000 {
         }
 
         // Transmit ring
-        self.write64(e1000_reg::E1000_TDBAL, tx_desc.as_u64());
+        fence(Ordering::Release);
+        self.write64(e1000_reg::E1000_TDBAL, tx_desc.bus);
         self.write_reg(e1000_reg::E1000_TDLEN, (self.tx_size * 16) as u32);
         self.write_reg(e1000_reg::E1000_TDH, 0);
         self.write_reg(e1000_reg::E1000_TDT, 0);
 
         // Receive ring
-        self.write64(e1000_reg::E1000_RDBAL, rx_desc.as_u64());
+        self.write64(e1000_reg::E1000_RDBAL, rx_desc.bus);
         self.write_reg(e1000_reg::E1000_RDLEN, (self.rx_size * 16) as u32);
         self.write_reg(e1000_reg::E1000_RDH, 0);
         self.write_reg(e1000_reg::E1000_RDT, (self.rx_size - 1) as u32);
@@ -295,6 +310,12 @@ impl E1000 {
         self.tx_pending = None;
         self.rx_discard = false;
         Ok(())
+    }
+
+    #[cfg(target_arch = "sparc64")]
+    pub fn enable_ring_interrupts(&self) {
+        let _ = self.read_reg(e1000_reg::E1000_ICR);
+        self.write_reg(e1000_reg::E1000_IMS, (1 << 0) | (1 << 7));
     }
 
     pub fn tx_ready(&mut self) -> bool {
@@ -326,8 +347,8 @@ impl E1000 {
         unsafe {
             core::ptr::copy_nonoverlapping(packet.as_ptr(), self.tx_buffer, packet.len());
             let d = &mut *self.tx_descs.add(idx);
-            d.buffer_addr = self.tx_buffer as u64;
-            d.length = packet.len() as u16;
+            d.buffer_addr = self.tx_buffer_bus.to_le();
+            d.length = (packet.len() as u16).to_le();
             d.cso = 0;
             d.cmd = E1000TxDesc::CMD_EOP | E1000TxDesc::CMD_IFCS | E1000TxDesc::CMD_RS;
             d.status = 0;
@@ -358,8 +379,9 @@ impl E1000 {
                 break;
             }
             fence(Ordering::Acquire);
-            let length =
-                unsafe { core::ptr::addr_of!((*descriptor).length).read_volatile() } as usize;
+            let length = usize::from(u16::from_le(unsafe {
+                core::ptr::addr_of!((*descriptor).length).read_volatile()
+            }));
             let errors = unsafe { core::ptr::addr_of!((*descriptor).errors).read_volatile() };
             let end = status & E1000RxDesc::STATUS_EOP != 0;
             let valid = !self.rx_discard

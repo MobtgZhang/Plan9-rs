@@ -261,6 +261,12 @@ impl AtaChannel {
         self.n_ien = true;
     }
 
+    #[cfg(target_arch = "sparc64")]
+    pub fn enable_interrupts(&mut self) {
+        plan9_arch::hal::outb(self.ctrl, 0);
+        self.n_ien = false;
+    }
+
     /// Read ATA status register
     pub fn status(&self) -> u8 {
         plan9_arch::hal::inb(self.base + 7)
@@ -292,7 +298,7 @@ impl AtaChannel {
     /// Poll status register until not busy
     pub fn poll_not_busy(&self, timeout_ms: usize) -> Result<u8> {
         for _ in 0..timeout_ms {
-            let status = self.status();
+            let status = self.alt_status();
             if status & ata_reg::ATA_SR_BSY == 0 {
                 return Ok(status);
             }
@@ -320,7 +326,7 @@ impl AtaChannel {
         self.write_register(ata_reg::ATA_COMMAND, ata_reg::ATA_CMD_IDENTIFY);
 
         // Check if device exists
-        let status = self.status();
+        let status = self.alt_status();
         if status == 0xFF || status == 0x00 {
             return Err(Error::Enodev);
         }

@@ -110,8 +110,11 @@ pub fn snapshot() -> Vec<PciDevice> {
 mod tests {
     use super::*;
 
+    static TEST_TABLE: plan9_common::sync::Spinlock<()> = plan9_common::sync::Spinlock::new(());
+
     #[test]
     fn record_and_find() {
+        let _guard = TEST_TABLE.lock();
         clear();
         assert!(record(PciDevice {
             bdf: PciBdf::new(0, 1, 0),
@@ -130,7 +133,8 @@ mod tests {
     }
 
     #[test]
-    fn find_by_class() {
+    fn finds_sata_by_class() {
+        let _guard = TEST_TABLE.lock();
         clear();
         record(PciDevice {
             bdf: PciBdf::new(0, 2, 0),

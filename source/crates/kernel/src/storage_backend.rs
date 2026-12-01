@@ -4,7 +4,7 @@
 //! adapts those primitives to the kernel's `StorageBackend` trait and
 //! registers the resulting backends with `SdDev`.
 //!
-//! ATA is implemented through the legacy PIO channel.  AHCI is wired
+//! ATA uses polling PIO through legacy or PCI-assigned ports. AHCI is wired
 //! through the driver's MMIO controller.  NVMe is a small, self-contained
 //! controller implementation that submits commands through its admin and
 //! I/O queues.
@@ -15,15 +15,17 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
 use plan9_common::{sync::Spinlock, types::PhysAddr};
+use plan9_drivers::storage::{AtaChannel, AtaDevice};
 
 use crate::devsd::{SdError, SdResult, StorageBackend};
-use crate::dev::{PciDeviceInfo};
+use crate::dev::PciDeviceInfo;
 
 // ============================================================================
 // ATA / IDE backend
 // ============================================================================
 
 pub struct AtaBackend {
+    channel: Arc<Spinlock<AtaChannel>>,
     slave: bool,
     sectors: u64,
     block_size: usize,
@@ -32,72 +34,60 @@ pub struct AtaBackend {
 }
 
 impl AtaBackend {
-    fn new(slave: bool, device: &plan9_drivers::storage::AtaDevice) -> Self {
+    fn new(channel: Arc<Spinlock<AtaChannel>>, device: &AtaDevice) -> Self {
         Self {
-            slave,
+            channel,
+            slave: device.slave,
             sectors: device.sectors,
             block_size: device.block_size.max(512),
             model: device.model,
             serial: device.serial,
         }
     }
+
+    fn transfer_size(&self, lba: u64, count: usize, len: usize) -> SdResult<usize> {
+        if lba.checked_add(count as u64).is_none_or(|end| end > self.sectors) {
+            return Err(SdError::Invalid);
+        }
+        count.checked_mul(self.block_size).filter(|&bytes| bytes <= len).ok_or(SdError::Invalid)
+    }
 }
 
 impl StorageBackend for AtaBackend {
     fn read_sectors(&self, lba: u64, count: usize, buf: &mut [u8]) -> SdResult<usize> {
         let block = self.block_size;
-        let bytes = count * block;
-        if buf.len() < bytes {
-            return Err(SdError::Invalid);
-        }
+        let bytes = self.transfer_size(lba, count, buf.len())?;
 
-        let channel = plan9_drivers::storage::AtaChannel::get_primary();
-        let mut done = 0usize;
-        let mut left = count;
-        while left > 0 {
-            let chunk = left.min(128);
-            let offset = done * block;
-            let chunk_bytes = chunk * block;
-            match channel.read_sectors(
+        let mut channel = self.channel.lock();
+        #[cfg(target_arch = "sparc64")]
+        let _interrupts = crate::sparc64::AtaInterrupts::enable(channel.base + 7);
+        for (index, chunk) in buf[..bytes].chunks_mut(128 * block).enumerate() {
+            channel.read_sectors(
                 self.slave,
-                lba + done as u64,
-                chunk as u8,
-                &mut buf[offset..offset + chunk_bytes],
-            ) {
-                Ok(n) => done += n / block,
-                Err(_) => return Err(SdError::IoError),
-            }
-            left -= chunk;
+                lba + index as u64 * 128,
+                (chunk.len() / block) as u8,
+                chunk,
+            ).map_err(|_| SdError::IoError)?;
         }
-        Ok(done * block)
+        Ok(bytes)
     }
 
     fn write_sectors(&self, lba: u64, count: usize, buf: &[u8]) -> SdResult<usize> {
         let block = self.block_size;
-        let bytes = count * block;
-        if buf.len() < bytes {
-            return Err(SdError::Invalid);
-        }
+        let bytes = self.transfer_size(lba, count, buf.len())?;
 
-        let channel = plan9_drivers::storage::AtaChannel::get_primary();
-        let mut done = 0usize;
-        let mut left = count;
-        while left > 0 {
-            let chunk = left.min(128);
-            let offset = done * block;
-            let chunk_bytes = chunk * block;
-            match channel.write_sectors(
+        let mut channel = self.channel.lock();
+        #[cfg(target_arch = "sparc64")]
+        let _interrupts = crate::sparc64::AtaInterrupts::enable(channel.base + 7);
+        for (index, chunk) in buf[..bytes].chunks(128 * block).enumerate() {
+            channel.write_sectors(
                 self.slave,
-                lba + done as u64,
-                chunk as u8,
-                &buf[offset..offset + chunk_bytes],
-            ) {
-                Ok(n) => done += n / block,
-                Err(_) => return Err(SdError::IoError),
-            }
-            left -= chunk;
+                lba + index as u64 * 128,
+                (chunk.len() / block) as u8,
+                chunk,
+            ).map_err(|_| SdError::IoError)?;
         }
-        Ok(done * block)
+        Ok(bytes)
     }
 
     fn flush(&self) -> SdResult<()> {
@@ -639,24 +629,63 @@ fn read_bar(base: u8, dev: u8, func: u8) -> Option<u64> {
     None
 }
 
-pub fn probe_ata() -> Option<Arc<dyn StorageBackend>> {
-    // Legacy ATA lives behind the ISA port range 0x1F0/0x3F6, which only
-    // exists on port-I/O architectures; aarch64 virt boards have no
-    // IDE/ISA bridge, and the port access would fault.
-    #[cfg(not(target_arch = "x86_64"))]
-    return None;
+#[cfg(any(target_arch = "x86_64", target_arch = "sparc64"))]
+fn probe_ata_channel(mut channel: AtaChannel, backends: &mut Vec<Arc<dyn StorageBackend>>) {
+    use plan9_drivers::storage::AtaDeviceType;
 
-    #[cfg(target_arch = "x86_64")]
+    let devices = {
+        #[cfg(target_arch = "sparc64")]
+        let _interrupts = crate::sparc64::AtaInterrupts::enable(channel.base + 7);
+        [channel.identify(false).ok(), channel.identify(true).ok()]
+    };
+    let channel = Arc::new(Spinlock::new(channel));
+    for device in devices.into_iter().flatten() {
+        if device.device_type == AtaDeviceType::Pata && device.sectors != 0 {
+            backends.push(Arc::new(AtaBackend::new(Arc::clone(&channel), &device)));
+        }
+    }
+}
+
+#[cfg(target_arch = "sparc64")]
+fn probe_sabre_ata(backends: &mut Vec<Arc<dyn StorageBackend>>) {
+    use crate::sparc64::sabre;
+    use plan9_drivers::pci::{pci_config_read_byte, pci_config_read_word, pci_config_write_word};
+
+    for device in crate::dev::pci_iter().filter(|device|
+        (device.vendor_id, device.device_id, device.class_code, device.subclass) == (0x1095, 0x0646, 1, 1))
     {
-        let channel = plan9_drivers::storage::AtaChannel::get_primary();
-        for slave in [false, true] {
-            if let Ok(device) = channel.identify(slave) {
-                if device.present && device.sectors > 0 {
-                    return Some(Arc::new(AtaBackend::new(slave, &device)));
-                }
+        let Some(bars) = crate::devpci::bar_resources(&device) else { continue };
+        let enabled = pci_config_read_byte(device.bus, device.dev, device.func, 0x51);
+        let ino = sabre::intx(&device);
+        for channel in 0..2 {
+            if device.prog_if & (1 << (2 * channel)) == 0 || enabled & (4 << channel) == 0 {
+                continue;
+            }
+            let command = bars[2 * channel];
+            let control = bars[2 * channel + 1];
+            let io_port = |bar: plan9_drivers::pci::PciBarResource, size: u64| {
+                let base = bar.raw & !3;
+                (bar.raw & 1 != 0 && bar.size >= size && base != 0 && base <= 0x10000 - size)
+                    .then_some(base as u16)
+            };
+            let (Some(base), Some(ctrl)) = (io_port(command, 8), io_port(control, 4)) else { continue };
+            let flags = pci_config_read_word(device.bus, device.dev, device.func, 4) | 1;
+            pci_config_write_word(device.bus, device.dev, device.func, 4, flags);
+            let mut ata = AtaChannel::new(base, ctrl + 2);
+            ata.disable_interrupts();
+            ata.status();
+            let interrupt = ino.filter(|&ino| sabre::register_io_ack(ino, base + 7));
+            let before = interrupt.map(sabre::interrupt_count);
+            if interrupt.is_some() {
+                pci_config_write_word(device.bus, device.dev, device.func, 4, flags & !(1 << 10));
+                ata.enable_interrupts();
+            }
+            probe_ata_channel(ata, backends);
+            if interrupt.map(sabre::interrupt_count) != before {
+                crate::serial::put_bytes(b"[sd] Sabre ATA interrupt on channel ");
+                crate::serial::put_bytes(if channel == 0 { b"0\n" } else { b"1\n" });
             }
         }
-        None
     }
 }
 
@@ -877,12 +906,16 @@ pub fn probe_nvme(device: &PciDeviceInfo) -> Option<Arc<dyn StorageBackend>> {
 /// Probe all storage devices on the PCI bus and return the backends.
 pub fn probe_all() -> Vec<Arc<dyn StorageBackend>> {
     let mut out = Vec::new();
-    if cfg!(target_arch = "sparc64") {
-        return out;
+    #[cfg(target_arch = "sparc64")]
+    probe_sabre_ata(&mut out);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut channel = AtaChannel::primary();
+        channel.disable_interrupts();
+        probe_ata_channel(channel, &mut out);
     }
-    if let Some(be) = probe_ata() {
-        out.push(be);
-    }
+
+    #[cfg(not(target_arch = "sparc64"))]
     for d in crate::dev::pci_iter() {
         if d.class_code == 0x01 {
             if d.subclass == 0x06 {

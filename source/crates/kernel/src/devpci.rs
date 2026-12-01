@@ -25,6 +25,10 @@ pub(crate) fn record_bars(device: &PciDevice) {
     BARS.lock().insert(path(device.bus, device.dev, device.func), bars);
 }
 
+pub(crate) fn bar_resources(device: &PciDeviceInfo) -> Option<[PciBarResource; 6]> {
+    BARS.lock().get(&path(device.bus, device.dev, device.func)).copied()
+}
+
 fn device(qid: Qid) -> Result<PciDeviceInfo, Error> {
     dev::pci_iter().find(|device| path(device.bus, device.dev, device.func) == qid.path & !15)
         .ok_or(Error::Enoent)

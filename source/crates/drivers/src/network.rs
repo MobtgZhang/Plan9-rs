@@ -7,6 +7,12 @@ pub mod etherigbe;
 pub mod ethervirtio;
 pub use etherigbe::{e1000_reg, E1000RxDesc, E1000TxDesc, E1000};
 
+#[derive(Clone, Copy)]
+pub struct DmaPage {
+    pub cpu: u64,
+    pub bus: u64,
+}
+
 // ============================================================================
 // Network Device Interface
 // ============================================================================
