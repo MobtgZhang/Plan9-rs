@@ -5,8 +5,6 @@ use crate::user_regs::Note;
 use alloc::vec;
 use core::ops::Range;
 
-pub(crate) mod segment;
-
 #[cfg(target_arch = "x86_64")]
 pub(crate) const TEXT_BASE: u64 = 0x0020_0000;
 #[cfg(target_arch = "x86")]
@@ -235,7 +233,7 @@ pub(crate) fn resize_bss(proc: &mut Proc, segment_address: Option<u64>, new_brea
         return Err(Error::Enomem);
     }
     let new_top = new_break.max(base).next_multiple_of(PAGE_SIZE);
-    segment::resize_backing(proc, index, new_top)
+    crate::usersegment::resize_backing(proc, index, new_top)
 }
 
 #[repr(C)]

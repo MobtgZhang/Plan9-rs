@@ -154,6 +154,9 @@ pub const SEL_TSS:         u16 = 0x30;
 /// first use, then never written again.
 static mut GDT: GdtTable = GdtTable::new();
 
+const MAX_CPUS: usize = plan9_common::sync::MAX_CPUS;
+static mut AP_GDTS: [GdtTable; MAX_CPUS] = [const { GdtTable::new() }; MAX_CPUS];
+
 /// Load the kernel GDT into the CPU.
 ///
 /// # Safety
@@ -163,9 +166,13 @@ static mut GDT: GdtTable = GdtTable::new();
 /// still point at the OLD descriptors; the caller is responsible for
 /// reloading them with `reload_segments()` before any data access.
 pub unsafe fn gdt_init() {
+    load_gdt(&raw mut GDT);
+}
+
+unsafe fn load_gdt(table: *mut GdtTable) {
     let gdt_ptr = GdtPointer {
         limit: (size_of::<GdtTable>() - 1) as u16,
-        base: &raw const GDT as u64,
+        base: table as u64,
     };
     lgdt(&gdt_ptr as *const _ as u64);
 }
@@ -220,20 +227,27 @@ impl Tss {
             ist: [0; 7],
             reserved3: 0,
             reserved4: 0,
-            iomap_base: 0,
+            iomap_base: size_of::<Self>() as u16,
         }
     }
 }
 
 /// Static TSS. Lives in the kernel image's low (identity-mapped) region.
-#[no_mangle]
 static mut X86_TSS: Tss = Tss::new();
+static mut AP_TSS: [Tss; MAX_CPUS] = [const { Tss::new() }; MAX_CPUS];
 
-const _: () = assert!(core::mem::offset_of!(Tss, rsp0) == 4);
+#[repr(C)]
+struct SyscallStack {
+    kernel_top: u64,
+    user_rsp: u64,
+}
+
+static mut SYSCALL_STACKS: [SyscallStack; MAX_CPUS] =
+    [const { SyscallStack { kernel_top: 0, user_rsp: 0 } }; MAX_CPUS];
 
 /// Kernel stack used by interrupts that enter from ring 3. The CPU loads
 /// RSP0 from the TSS whenever it switches from user mode to kernel mode.
-const INTERRUPT_STACK_SIZE: usize = 16384;
+pub const INTERRUPT_STACK_SIZE: usize = 16384;
 static mut INTERRUPT_STACK: [u8; INTERRUPT_STACK_SIZE] = [0; INTERRUPT_STACK_SIZE];
 static mut EMERGENCY_STACKS: [[u8; INTERRUPT_STACK_SIZE]; 3] = [[0; INTERRUPT_STACK_SIZE]; 3];
 
@@ -243,13 +257,13 @@ pub fn interrupt_stack_range() -> core::ops::Range<usize> {
 }
 
 /// Write the 16-byte TSS descriptor at GDT slots 6 and 7.
-unsafe fn set_tss_descriptor(base: u64) {
+unsafe fn set_tss_descriptor(table: *mut GdtTable, base: u64) {
     // TSS limit = 103 (0x67); descriptor bytes are:
     //   limit[15:0], base[15:0], base[23:16], access (0x89 = present,
     //   DPL 0, type 1001b = available 64-bit TSS), limit[19:16], base[31:24]
     //   base[63:32], reserved.
     let limit = 0x0067u16;
-    GDT.entries[6] = GdtEntry {
+    (*table).entries[6] = GdtEntry {
         limit_low: limit,
         base_low: base as u16,
         base_mid: ((base >> 16) & 0xFF) as u8,
@@ -257,7 +271,7 @@ unsafe fn set_tss_descriptor(base: u64) {
         flags_limit: 0,
         base_high: ((base >> 24) & 0xFF) as u8,
     };
-    GDT.entries[7] = GdtEntry {
+    (*table).entries[7] = GdtEntry {
         limit_low: (base >> 32) as u16,
         base_low: ((base >> 48) & 0xFFFF) as u16,
         base_mid: 0,
@@ -274,20 +288,37 @@ unsafe fn set_tss_descriptor(base: u64) {
 /// causes an invalid-TSS fault because the CPU cannot switch stacks.
 pub unsafe fn tss_init() {
     let stack_top = (&raw mut INTERRUPT_STACK) as u64 + INTERRUPT_STACK_SIZE as u64 - 16;
-    X86_TSS.rsp0 = stack_top;
-    X86_TSS.rsp1 = stack_top;
-    X86_TSS.rsp2 = stack_top;
     let emergency = &raw mut EMERGENCY_STACKS as u64;
-    X86_TSS.ist = [
+    load_tss(0, &raw mut GDT, &raw mut X86_TSS, stack_top, emergency);
+}
+
+/// Install this AP's descriptors and stacks before enabling interrupts.
+pub unsafe fn init_ap(cpu: usize, stacks: u64) {
+    let gdt = (&raw mut AP_GDTS).cast::<GdtTable>().add(cpu);
+    let tss = (&raw mut AP_TSS).cast::<Tss>().add(cpu);
+    load_gdt(gdt);
+    reload_segments();
+    let emergency = stacks + INTERRUPT_STACK_SIZE as u64;
+    load_tss(cpu, gdt, tss, emergency, emergency);
+}
+
+unsafe fn load_tss(cpu: usize, gdt: *mut GdtTable, tss: *mut Tss, stack_top: u64, emergency: u64) {
+    (*tss).rsp0 = stack_top;
+    (*tss).ist = [
         emergency + INTERRUPT_STACK_SIZE as u64,
         emergency + 2 * INTERRUPT_STACK_SIZE as u64,
         emergency + 3 * INTERRUPT_STACK_SIZE as u64,
         0, 0, 0, 0,
     ];
 
-    let base = &raw mut X86_TSS as u64;
-    set_tss_descriptor(base);
+    set_tss_descriptor(gdt, tss as u64);
     ltr(SEL_TSS);
+
+    let syscall_stack = (&raw mut SYSCALL_STACKS).cast::<SyscallStack>().add(cpu);
+    (*syscall_stack).kernel_top = stack_top;
+    let base = syscall_stack as u64;
+    core::arch::asm!("wrmsr", in("ecx") 0xc000_0102u32, in("eax") base as u32,
+        in("edx") (base >> 32) as u32, options(nostack, preserves_flags));
 }
 
 /// Public re-exports so the rest of the kernel can refer to GDT symbols

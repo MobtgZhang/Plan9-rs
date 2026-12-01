@@ -153,6 +153,14 @@ __isr_stub_num_stubs:
     IRQ_STUB __irq_stub_45, 45
     IRQ_STUB __irq_stub_46, 46
     IRQ_STUB __irq_stub_47, 47
+    IRQ_STUB __irq_stub_tlb, 0xf1
+    IRQ_STUB __irq_stub_apic_timer, 0x40
+
+    .global __irq_stub_apic_spurious
+    .type __irq_stub_apic_spurious, @function
+__irq_stub_apic_spurious:
+    iretq
+    .size __irq_stub_apic_spurious, . - __irq_stub_apic_spurious
 
 /* --------------------------------------------------------------------------
  * syscall_stub_entry
@@ -169,10 +177,12 @@ __isr_stub_num_stubs:
     .global plan9_amd64_syscall_entry
     .type   plan9_amd64_syscall_entry, @function
 plan9_amd64_syscall_entry:
-    movq    %rsp, .Luser_syscall_rsp(%rip)
-    movq    X86_TSS+4(%rip), %rsp
+    swapgs
+    movq    %rsp, %gs:8
+    movq    %gs:0, %rsp
     pushq   $0x2b
-    pushq   .Luser_syscall_rsp(%rip)
+    pushq   %gs:8
+    swapgs
     pushq   %r11
     pushq   $0x23
     pushq   %rcx
@@ -227,8 +237,3 @@ syscall_stub_entry:
 
     iretq
     .size syscall_stub_entry, . - syscall_stub_entry
-
-    .section .bss, "aw", @nobits
-    .p2align 3
-.Luser_syscall_rsp:
-    .quad 0

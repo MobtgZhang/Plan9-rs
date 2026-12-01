@@ -6,14 +6,87 @@
 //! `AP_TRAMPOLINE` (see `arch::x86_64::ap_trampoline.S`), which switches on
 //! paging with a fresh AP page table and calls [`ap_main`] in long mode.
 //!
-//! APs currently park in a halt loop after announcing themselves: parallel
-//! scheduling is a follow-up step.  Bringing the CPUs online is the core of
-//! the milestone — after this, `online_cpus()` reports the real core count.
+//! APs run user processes and service TLB invalidations.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(target_arch = "x86_64")]
-use crate::{frame_alloc, plan9_arch::hal::paging::PAGESIZE};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
+#[cfg(target_arch = "x86_64")]
+use crate::{frame_alloc, plan9_arch::hal::{idt, mmu, paging::PAGESIZE}};
+
+#[cfg(target_arch = "x86_64")]
+static LAPIC_BASE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "x86_64")]
+static ONLINE: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+#[cfg(target_arch = "x86_64")]
+static APIC_IDS: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
+#[cfg(target_arch = "x86_64")]
+static TLB_ADDRESS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_arch = "x86_64")]
+static TLB_GENERATION: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_arch = "x86_64")]
+static TLB_SEEN: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+#[cfg(target_arch = "x86_64")]
+static NEXT_TICKET: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "x86_64")]
+static SERVING: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "x86_64")]
+static SCHEDULING: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "x86_64")]
+static QUANTUM: [AtomicUsize; 256] = [const { AtomicUsize::new(0) }; 256];
+#[cfg(target_arch = "x86_64")]
+static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn enter_kernel() {
+    let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
+    while SERVING.load(Ordering::Acquire) != ticket {
+        service_tlb();
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn leave_kernel() {
+    SERVING.fetch_add(1, Ordering::Release);
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn scheduling() -> bool {
+    SCHEDULING.load(Ordering::Acquire)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn start_scheduling() {
+    unsafe { core::arch::asm!("cli", options(nostack)) };
+    enter_kernel();
+    SCHEDULING.store(true, Ordering::Release);
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn use_kernel_root() {
+    mmu::cr3_write(plan9_common::types::PhysAddr::new(KERNEL_ROOT.load(Ordering::Relaxed)));
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn advance_quantum() -> bool {
+    QUANTUM[current_cpu()].fetch_add(1, Ordering::Relaxed) % crate::sched::SCHED_QUANTUM as usize == 0
+}
+
+pub(crate) fn current_cpu() -> usize {
+    #[cfg(target_arch = "x86_64")]
+    return plan9_arch::x86_64::smp::current_cpu_id();
+    #[cfg(target_arch = "mips64")]
+    return plan9_arch::mips64::cpu::cpu_id();
+    #[cfg(not(any(target_arch = "mips64", target_arch = "x86_64")))]
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn is_online(cpu: usize) -> bool {
+    ONLINE.get(cpu).is_some_and(|online| online.load(Ordering::Acquire))
+}
 
 /// Physical page the trampoline binary is linked at (SIPI vector 0x50).
 const AP_TRAMPOLINE: u64 = 0x50000;
@@ -38,7 +111,9 @@ pub fn online_cpus() -> usize {
 #[cfg(target_arch = "mips64")]
 pub(crate) mod mips {
     use super::{CPUS_ONLINE, CPU_COUNT, AtomicUsize, Ordering};
+    use core::sync::atomic::AtomicU64;
     use plan9_arch::mips64::{cpu, mmu, timer, MAX_CPUS};
+    use plan9_common::types::VirtAddr;
 
     const FW_CFG: u64 = 0x1008_0100;
     const MAILBOX_BASE: u64 = 0x3ff0_1000;
@@ -48,10 +123,45 @@ pub(crate) mod mips {
     static SERVING: AtomicUsize = AtomicUsize::new(0);
     static ONLINE_MASK: AtomicUsize = AtomicUsize::new(0);
     static QUANTUM: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+    static TLB_ADDRESS: AtomicU64 = AtomicU64::new(0);
+    static TLB_GENERATION: AtomicUsize = AtomicUsize::new(0);
+    static TLB_SEEN: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
 
     pub fn enter_kernel() {
         let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
         while SERVING.load(Ordering::Acquire) != ticket {
+            service_tlb();
+            core::hint::spin_loop();
+        }
+    }
+
+    pub fn service_tlb() {
+        let generation = TLB_GENERATION.load(Ordering::Acquire);
+        let seen = &TLB_SEEN[cpu::cpu_id()];
+        if generation != seen.load(Ordering::Relaxed) {
+            mmu::invlpg(VirtAddr::new(TLB_ADDRESS.load(Ordering::Relaxed)));
+            seen.store(generation, Ordering::Release);
+        }
+    }
+
+    pub fn invalidate_page(address: u64) {
+        mmu::invlpg(VirtAddr::new(address));
+        let current = cpu::cpu_id();
+        let targets = ONLINE_MASK.load(Ordering::Acquire) & !(1 << current);
+        if targets == 0 {
+            return;
+        }
+
+        TLB_ADDRESS.store(address, Ordering::Relaxed);
+        let generation = TLB_GENERATION.load(Ordering::Relaxed).wrapping_add(1);
+        TLB_SEEN[current].store(generation, Ordering::Relaxed);
+        TLB_GENERATION.store(generation, Ordering::Release);
+        let start = timer::counter() as u32;
+        while TLB_SEEN.iter().enumerate().any(|(id, seen)|
+            targets & (1 << id) != 0 && seen.load(Ordering::Acquire) != generation)
+        {
+            assert!((timer::counter() as u32).wrapping_sub(start) < 400_000_000,
+                "timed out waiting for MIPS64EL TLB shootdown");
             core::hint::spin_loop();
         }
     }
@@ -331,6 +441,8 @@ fn parse_madt(madt: u64) -> Option<alloc::vec::Vec<u8>> {
 /// after the frame allocator, heap and scheduler are initialised.
 #[cfg(target_arch = "x86_64")]
 pub fn init_aps() {
+    KERNEL_ROOT.store(mmu::cr3_read().as_u64(), Ordering::Relaxed);
+    ONLINE[0].store(true, Ordering::Relaxed);
     let cpus = unsafe {
         let rsdp = match find_rsdp() {
             Some(a) => a,
@@ -366,6 +478,26 @@ pub fn init_aps() {
     }
     crate::serial::put_bytes(b"\n");
 
+    if cpus.len() < 2 {
+        return;
+    }
+    let apic_low: u32;
+    let apic_high: u32;
+    unsafe {
+        core::arch::asm!("rdmsr", in("ecx") 0x1bu32, out("eax") apic_low,
+            out("edx") apic_high, options(nostack, preserves_flags));
+    }
+    if apic_low & (3 << 10) != 1 << 11 {
+        crate::serial::put_bytes(b"[smp] xAPIC unavailable\n");
+        return;
+    }
+    let physical = ((u64::from(apic_high) << 32) | u64::from(apic_low)) & 0x000f_ffff_ffff_f000;
+    let lapic = unsafe { crate::vm::map_phys_range(physical, PAGESIZE as u64) };
+    if lapic.is_null() {
+        return;
+    }
+    LAPIC_BASE.store(lapic as usize, Ordering::Release);
+
     // Copy the trampoline into low memory.  The page is identity-mapped
     // in both the boot page tables (0..1 GiB) and every AP page table.
     let tramp = AP_TRAMPOLINE as *mut u8;
@@ -381,16 +513,16 @@ pub fn init_aps() {
     frame_alloc::reserve_range_pub(AP_TRAMPOLINE, AP_TRAMPOLINE + PAGESIZE as u64);
 
     // BSP LAPIC id (MSR-free: read the LAPIC ID register directly).
-    let bsp_id = bsp_lapic_id();
+    let bsp_id = (lapic_read(0x20) >> 24) as u8;
+    APIC_IDS[0].store(bsp_id, Ordering::Relaxed);
+    plan9_arch::x86_64::smp::init_smp_bsp();
 
     let mut started = 0usize;
-    for &id in &cpus {
-        if id == bsp_id {
-            continue;
+    for (index, id) in cpus.into_iter().filter(|&id| id != bsp_id).take(255).enumerate() {
+        if !start_ap(id, (index + 1) as u8) {
+            break;
         }
-        if start_ap(id) {
-            started += 1;
-        }
+        started += 1;
     }
 
     crate::serial::put_bytes(b"[smp] ");
@@ -398,14 +530,76 @@ pub fn init_aps() {
     crate::serial::put_bytes(b" AP(s) started, online=");
     crate::serial::put_hex_u32(CPUS_ONLINE.load(Ordering::SeqCst) as u32);
     crate::serial::put_bytes(b"\n");
+    if started != 0 {
+        invalidate_page(AP_TRAMPOLINE);
+        crate::serial::put_bytes(b"[smp] TLB shootdown acknowledged by all online APs\n");
+    }
 }
 
-/// Read the BSP's APIC id from the LAPIC ID register (0xFEE00020).  The
-/// MMIO window sits in the boot identity map, so a plain pointer read works.
 #[cfg(target_arch = "x86_64")]
-fn bsp_lapic_id() -> u8 {
-    let id_reg = unsafe { *(0xFEE00020usize as *const u32) };
-    (id_reg >> 24) as u8
+fn lapic_read(register: usize) -> u32 {
+    let addr = LAPIC_BASE.load(Ordering::Acquire) + register;
+    unsafe { (addr as *const u32).read_volatile() }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn lapic_write(register: usize, value: u32) {
+    let addr = LAPIC_BASE.load(Ordering::Acquire) + register;
+    unsafe { (addr as *mut u32).write_volatile(value) }
+}
+
+/// Invalidate a page on every online CPU before reclaiming its old frame.
+/// The kernel lock serializes page-table updates after user scheduling starts.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn invalidate_page(address: u64) {
+    mmu::invlpg(plan9_common::types::VirtAddr::new(address));
+    if online_cpus() <= 1 {
+        return;
+    }
+
+    let current = current_cpu();
+    let mut targets = [false; 256];
+    for (id, target) in targets.iter_mut().enumerate() {
+        *target = id != current && is_online(id);
+    }
+    TLB_ADDRESS.store(address, Ordering::Relaxed);
+    let generation = TLB_GENERATION.load(Ordering::Relaxed).wrapping_add(1);
+    TLB_SEEN[current].store(generation, Ordering::Relaxed);
+    TLB_GENERATION.store(generation, Ordering::Release);
+    for (id, &target) in targets.iter().enumerate() {
+        if target {
+            icr_write(APIC_IDS[id].load(Ordering::Relaxed), u32::from(idt::TLB_VECTOR));
+        }
+    }
+
+    let start = plan9_arch::hal::timer::ms_since_boot();
+    while targets.iter().zip(&TLB_SEEN).any(|(&target, seen)| target && seen.load(Ordering::Acquire) != generation) {
+        assert!(plan9_arch::hal::timer::ms_since_boot().wrapping_sub(start) < 1000,
+            "timed out waiting for AMD64 TLB shootdown");
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn acknowledge_tlb() {
+    service_tlb();
+    acknowledge_lapic();
+}
+
+#[cfg(target_arch = "x86_64")]
+fn service_tlb() {
+    let seen = &TLB_SEEN[current_cpu()];
+    let generation = TLB_GENERATION.load(Ordering::Acquire);
+    if seen.load(Ordering::Relaxed) != generation {
+        let address = TLB_ADDRESS.load(Ordering::Relaxed);
+        mmu::invlpg(plan9_common::types::VirtAddr::new(address));
+        seen.store(generation, Ordering::Release);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn acknowledge_lapic() {
+    lapic_write(0xb0, 0);
 }
 
 /// Minimal GDT for the AP's real->long transition.  The far jump in the
@@ -431,28 +625,20 @@ static mut AP_GDT: ApGdt = ApGdt {
 
 /// Start one AP by APIC id.  Returns whether it reported online.
 #[cfg(target_arch = "x86_64")]
-fn start_ap(apic_id: u8) -> bool {
-    // AP page tables: kernel-half mirror + the 0..1 GiB identity map.
-    let ap_pml4 = match frame_alloc::frame_alloc_zeroed() {
-        Some(f) => f,
-        None => return false,
-    };
-    unsafe {
-        if crate::init_loader::copy_kernel_pml4_into(ap_pml4).is_none() {
-            return false;
-        }
-    }
+fn start_ap(apic_id: u8, logical_id: u8) -> bool {
+    use plan9_arch::hal::gdt::INTERRUPT_STACK_SIZE;
 
     // AP kernel stack (32 KiB).  Use the identity-mapped virtual address:
     // the AP page tables keep the 0..1 GiB identity map, while the
     // high-half mirror (phys_to_virt) is not guaranteed to cover this
     // freshly allocated frame in every page-table generation.
-    const AP_STACK_PAGES: u64 = 8;
-    let stack_phys = match crate::vm::alloc_frames(AP_STACK_PAGES as usize) {
+    const BOOT_STACK_PAGES: usize = 8;
+    const STACK_PAGES: usize = BOOT_STACK_PAGES + 4 * INTERRUPT_STACK_SIZE / PAGESIZE;
+    let stack_phys = match crate::vm::alloc_frames(STACK_PAGES) {
         Some(p) => p,
         None => return false,
     };
-    let stack_top_virt = stack_phys.as_u64() + AP_STACK_PAGES * PAGESIZE as u64;
+    let stack_top_virt = stack_phys.as_u64() + (BOOT_STACK_PAGES * PAGESIZE) as u64;
 
     // Fill the mailbox.
     let mb = AP_MAILBOX as *mut u8;
@@ -462,7 +648,7 @@ fn start_ap(apic_id: u8) -> bool {
         // +0x10 u64 ap_entry
         (mb.add(0x10) as *mut u64).write_volatile(ap_main as *const () as usize as u64);
         // +0x18 u32 ap_cr3
-        (mb.add(0x18) as *mut u32).write_volatile(ap_pml4.as_u64() as u32);
+        (mb.add(0x18) as *mut u32).write_volatile(KERNEL_ROOT.load(Ordering::Relaxed) as u32);
         // +0x28 lgdt operand: limit16, base32 (linear == physical for the
         // low GDT in every page table).
         let gdt_addr = (&raw const AP_GDT) as *const u8 as u64;
@@ -470,31 +656,22 @@ fn start_ap(apic_id: u8) -> bool {
         (mb.add(0x28) as *mut u16).write_volatile((core::mem::size_of::<ApGdt>() - 1) as u16);
         (mb.add(0x2A) as *mut u32).write_volatile(gdt_addr as u32);
         // +0x30 u32 ap_cpu_id
-        (mb.add(0x30) as *mut u32).write_volatile(apic_id as u32);
+        (mb.add(0x30) as *mut u32).write_volatile(u32::from(logical_id));
     }
 
-    // Mark the AP stack frames reserved so they are not handed out again.
-    frame_alloc::reserve_range_pub(
-        stack_phys.as_u64(),
-        stack_phys.as_u64() + AP_STACK_PAGES * PAGESIZE as u64,
-    );
-    frame_alloc::reserve_range_pub(ap_pml4.as_u64(), ap_pml4.as_u64() + PAGESIZE as u64);
-
-    let online_before = CPUS_ONLINE.load(Ordering::SeqCst);
+    APIC_IDS[usize::from(logical_id)].store(apic_id, Ordering::Release);
 
     // INIT + SIPI sequence (Intel SDM vol.3 §11.6, "typical startup").
-    unsafe {
-        icr_write(apic_id, 0x0000_4500); // INIT with assert, physical dest
-        delay();
-        let vector = (AP_TRAMPOLINE >> 12) as u8;
-        icr_write(apic_id, 0x0000_0600 | vector as u32); // SIPI #1
-        delay();
-        icr_write(apic_id, 0x0000_0600 | vector as u32); // SIPI #2
-    }
+    icr_write(apic_id, 0x0000_4500); // INIT with assert, physical dest
+    delay();
+    let vector = (AP_TRAMPOLINE >> 12) as u8;
+    icr_write(apic_id, 0x0000_0600 | vector as u32); // SIPI #1
+    delay();
+    icr_write(apic_id, 0x0000_0600 | vector as u32); // SIPI #2
 
     // Wait for the AP to report online (bounded).
     for _ in 0..2_000_000 {
-        if CPUS_ONLINE.load(Ordering::SeqCst) != online_before {
+        if is_online(usize::from(logical_id)) {
             return true;
         }
         unsafe { core::arch::asm!("pause", options(nostack, preserves_flags)); }
@@ -507,28 +684,19 @@ fn start_ap(apic_id: u8) -> bool {
 
 /// Write one ICR command (destination APIC id + command word).
 ///
-/// # Safety
-/// The LAPIC MMIO window must be mapped (it is: the boot identity map
-/// covers 0x80000000..0xC0000000).
 #[inline]
 #[cfg(target_arch = "x86_64")]
-unsafe fn icr_write(dest_apic_id: u8, command: u32) {
-    // LAPIC MMIO base 0xFEE00000: ICR low at +0x300, ICR2 (destination) at
-    // +0x310.  Beware the hex digit count: 0xFEE00300 (32-bit) is correct;
-    // 0xFEE000300 is a 36-bit typo that lands on unassigned memory.
-    let icr_low = 0xFEE00300usize as *mut u32;
-    let icr_high = 0xFEE00310usize as *mut u32;
-    // The high dword must be written first (it arms the destination).
-    icr_high.write_volatile((dest_apic_id as u32) << 24);
-    icr_low.write_volatile(command);
+fn icr_write(dest_apic_id: u8, command: u32) {
+    lapic_write(0x310, u32::from(dest_apic_id) << 24);
+    lapic_write(0x300, command);
     // Wait for the send to complete.  The delivery-status bit (12) is only
     // meaningful on older APICs; QEMU stores the ICR verbatim so the bit
     // never self-clears.  Poll a bounded number of times, then move on.
     for _ in 0..1000 {
-        if icr_low.read_volatile() & (1 << 12) == 0 {
+        if lapic_read(0x300) & (1 << 12) == 0 {
             break;
         }
-        core::arch::asm!("pause", options(nostack, preserves_flags));
+        core::hint::spin_loop();
     }
 }
 
@@ -544,32 +712,48 @@ fn delay() {
 /// AP entry point, called in long mode with the CPU id in the first
 /// argument register.  Never returns.
 #[cfg(target_arch = "x86_64")]
-pub extern "C" fn ap_main(cpu_id: u32) -> ! {
+pub extern "C" fn ap_main(cpu_id: u32, stacks: u64) -> ! {
+    plan9_arch::x86_64::smp::init_cpu(cpu_id as u8);
     unsafe {
-        // Per-CPU id for current_cpu_id() (TSC_AUX based).
-        crate::plan9_arch::hal::write_tsc_aux(cpu_id);
-
-        // Load the kernel GDT and reload segment registers (the
-        // trampoline's CS refers to the minimal AP GDT).
-        crate::plan9_arch::hal::gdt::gdt_init();
-        crate::plan9_arch::hal::gdt::reload_segments();
-
-        // Shared IDT: every CPU handles the same vectors.  The arch crate
-        // owns the IDT (the kernel's trap::init_idt is unreferenced).
-        crate::plan9_arch::hal::idt::load_idt();
+        plan9_arch::hal::gdt::init_ap(cpu_id as usize, stacks);
+        idt::load_idt();
+        idt::enable_syscall_instruction();
+        crate::userfp::init_boot();
     }
 
     crate::serial::put_bytes(b"[smp] cpu ");
     crate::serial::put_hex_u32(cpu_id);
     crate::serial::put_bytes(b" online\n");
 
+    lapic_write(0x80, 0);
+    lapic_write(0xf0, (1 << 8) | u32::from(idt::APIC_SPURIOUS_VECTOR));
+    start_local_timer();
     CPUS_ONLINE.fetch_add(1, Ordering::SeqCst);
-
-    // Park with interrupts off.  Parallel scheduling is a follow-up; the
-    // AP must not run the (single-CPU) scheduler yet.
-    unsafe {
-        loop {
-            core::arch::asm!("cli", "hlt", options(nostack));
-        }
+    ONLINE[cpu_id as usize].store(true, Ordering::Release);
+    while !scheduling() {
+        idle();
     }
+    enter_kernel();
+    crate::syscall::resume_next(None);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn start_local_timer() {
+    use plan9_arch::hal::timer;
+    let vector = u32::from(idt::APIC_TIMER_VECTOR);
+    lapic_write(0x3e0, 0x3);
+    lapic_write(0x320, (1 << 16) | vector);
+    lapic_write(0x380, u32::MAX);
+    let start = timer::counter();
+    while timer::counter().wrapping_sub(start) < timer::frequency() / timer::HZ {
+        core::hint::spin_loop();
+    }
+    let ticks = u32::MAX - lapic_read(0x390);
+    lapic_write(0x320, (1 << 17) | vector);
+    lapic_write(0x380, ticks.max(1));
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn idle() {
+    unsafe { core::arch::asm!("sti", "hlt", "cli", options(nostack, preserves_flags)) };
 }

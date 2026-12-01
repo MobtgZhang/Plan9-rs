@@ -68,6 +68,7 @@ pub mod devtype {
     pub const VIRTIO: usize = 21; // virtio
     pub const ETHER: usize = 22;
     pub const FD: usize = 23;      // 'd' - open file descriptors
+    pub const PCI: usize = 24;
 
     /// User mountable devices start here
     pub const USER: usize = 64;
@@ -1406,6 +1407,7 @@ impl DevTable {
         // Register srv device - service access device
         self.register(Box::new(crate::devsrv::SrvDev::new()));
         self.register(Box::new(crate::devfd::FdDev));
+        self.register(Box::new(crate::devpci::PciDev));
     }
 }
 

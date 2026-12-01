@@ -1163,7 +1163,7 @@ impl ProcFsDev {
             }
             "kill" => {
                 let current = crate::proc::curproc().is_some_and(|current| current.pid == proc.pid);
-                #[cfg(target_arch = "mips64")]
+                #[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
                 let current = current || proc.state == State::Running;
                 if current {
                     proc.notify = None;
@@ -1175,7 +1175,7 @@ impl ProcFsDev {
                 }
             }
             "stop" => {
-                #[cfg(target_arch = "mips64")]
+                #[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
                 if proc.state == State::Running
                     && crate::proc::curproc().is_none_or(|current| current.pid != proc.pid)
                 {
@@ -1226,17 +1226,21 @@ impl ProcFsDev {
             }
             "wired" => {
                 let cpu = argument.unwrap().parse::<i32>().map_err(|_| DevError::Einval)?;
-                #[cfg(target_arch = "mips64")]
+                #[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
                 {
+                    #[cfg(target_arch = "mips64")]
+                    use crate::smp::mips::is_online;
+                    #[cfg(target_arch = "x86_64")]
+                    use crate::smp::is_online;
                     if cpu < 0 {
                         proc.wired.unwire();
-                    } else if crate::smp::mips::is_online(cpu as usize) {
+                    } else if is_online(cpu as usize) {
                         proc.wired.wire_to(cpu as usize);
                     } else {
                         return Err(DevError::Einval);
                     }
                 }
-                #[cfg(not(target_arch = "mips64"))]
+                #[cfg(not(any(target_arch = "mips64", target_arch = "x86_64")))]
                 {
                     let _ = cpu;
                     proc.wired.wire_to(0);

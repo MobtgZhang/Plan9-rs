@@ -11,7 +11,6 @@ use crate::proc::{
     EdfScheduler,
 };
 use crate::proc::rfork;
-#[cfg(plan9_aout)]
 use crate::proc::SegType;
 use crate::plan9_common::sync::{Spinlock, Mutex};
 use crate::plan9_arch::hal::context::Context;
@@ -909,25 +908,23 @@ impl Scheduler {
             for (i, seg) in p.seg.iter().enumerate() {
                 if let Some(s) = seg {
                     proc.set_segment_info(i, s.segtype, s.base, s.top);
-                    #[cfg(plan9_aout)]
-                    {
-                        let segment = proc.seg[i].as_mut()?;
-                        segment.fstart = s.fstart;
-                        segment.flen = s.flen;
-                        if let Some(attachment) = &s.attachment {
-                            let share = s.segtype == SegType::Shared || (flags & rfork::FLAGFMEM != 0
-                                && matches!(s.segtype, SegType::Data | SegType::Bss));
-                            segment.attachment = Some(attachment.fork(share)?);
-                        }
+                    let segment = proc.seg[i].as_mut()?;
+                    segment.fstart = s.fstart;
+                    segment.flen = s.flen;
+                    if let Some(attachment) = &s.attachment {
+                        let share = s.segtype == SegType::Shared || (flags & rfork::FLAGFMEM != 0
+                            && matches!(s.segtype, SegType::Data | SegType::Bss));
+                        segment.attachment = Some(attachment.fork(share)?);
                     }
                 }
             }
 
             if p.mmupdb.as_u64() != 0 {
                 let child_root = crate::frame_alloc::frame_alloc_zeroed()?;
+                let share_elf = !p.native_plan9 && flags & rfork::FLAGFMEM != 0;
                 unsafe {
                     if crate::init_loader::copy_kernel_pml4_into(child_root).is_none()
-                        || crate::init_loader::copy_user_mappings(p, child_root).is_none()
+                        || crate::init_loader::copy_user_mappings(p, child_root, share_elf).is_none()
                     {
                         crate::init_loader::release_user_root(child_root);
                         return None;

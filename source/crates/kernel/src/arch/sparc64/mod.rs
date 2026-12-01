@@ -69,7 +69,7 @@ unsafe extern "C" fn sparc_trap(saved: &mut SavedUserFrame) -> ! {
 
 unsafe fn memory_fault(saved: &SavedUserFrame, address: u64, write: bool, execute: bool) -> ! {
     let proc = curproc_mut().expect("fault without a process");
-    if proc.native_plan9 && crate::plan9native::segment::fault(proc, address, write, execute).is_ok() {
+    if crate::usersegment::fault(proc, address, write, execute).is_ok() {
         proc.user_frame = Some(*saved);
         crate::userfp::resume(proc)
     }

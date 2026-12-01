@@ -6,8 +6,8 @@
 // The BSP fills the mailbox before sending the INIT + SIPI sequence:
 //
 //   0x08  u64    ap_stack_top   (kernel virtual address)
-//   0x10  u64    ap_entry       (Rust fn: ap_main(cpu_id))
-//   0x18  u32    ap_cr3         (AP PML4 physical address)
+//   0x10  u64    ap_entry       (Rust fn: ap_main(cpu_id, interrupt_stacks))
+//   0x18  u32    ap_cr3         (kernel PML4 physical address)
 //   0x28  u8[6]  lgdt operand   (limit16, base32 linear address)
 //   0x30  u32    ap_cpu_id
 //
@@ -49,6 +49,7 @@ ap_trampoline_start:
 .code64
 stub64:
     mov 0x08(%rbx), %rsp
+    mov %rsp, %rsi
     mov 0x30(%rbx), %edi
     callq *0x10(%rbx)
 park:

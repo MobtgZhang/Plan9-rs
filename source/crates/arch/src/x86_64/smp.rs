@@ -17,10 +17,13 @@ pub fn install_cpu_id_provider() {
 }
 
 #[cfg(target_arch = "x86_64")]
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 #[cfg(target_arch = "x86_64")]
-static CURRENT_CPU_OVERRIDE: AtomicU32 = AtomicU32::new(0);
+static CURRENT_CPU_OVERRIDE: AtomicU32 = AtomicU32::new(u32::MAX);
+static SMP_ENABLED: AtomicBool = AtomicBool::new(false);
+static HAS_RDTSCP: AtomicBool = AtomicBool::new(false);
+static CPU_IDS: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
 
 /// Return the logical id of the CPU executing this code.
 ///
@@ -40,7 +43,14 @@ pub fn current_cpu_id() -> usize {
         if override_val != u32::MAX {
             return override_val as usize;
         }
-        crate::x86_64::read_tsc_aux() as usize
+        if !SMP_ENABLED.load(Ordering::Acquire) {
+            return 0;
+        }
+        if HAS_RDTSCP.load(Ordering::Relaxed) {
+            return crate::x86_64::read_tsc_aux() as usize;
+        }
+        let apic_id = core::arch::x86_64::__cpuid(1).ebx >> 24;
+        usize::from(CPU_IDS[apic_id as usize].load(Ordering::Relaxed))
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -62,10 +72,21 @@ pub fn set_current_cpu_override(id: u32) {
 /// SMP trampoline is in place.
 #[cfg(target_arch = "x86_64")]
 pub fn init_smp_bsp() {
-    use crate::x86_64;
-    // Mark the BSP as CPU 0. Subsequent APs assign themselves
-    // monotonically increasing ids in `init_smp_aps`.
-    x86_64::write_tsc_aux(0);
+    use core::arch::x86_64::__cpuid;
+    let has_rdtscp = __cpuid(0x8000_0000).eax >= 0x8000_0001
+        && __cpuid(0x8000_0001).edx & (1 << 27) != 0;
+    HAS_RDTSCP.store(has_rdtscp, Ordering::Relaxed);
+    init_cpu(0);
+    SMP_ENABLED.store(true, Ordering::Release);
+}
+
+pub fn init_cpu(id: u8) {
+    if HAS_RDTSCP.load(Ordering::Relaxed) {
+        crate::x86_64::write_tsc_aux(u32::from(id));
+    } else {
+        let apic_id = core::arch::x86_64::__cpuid(1).ebx >> 24;
+        CPU_IDS[apic_id as usize].store(id, Ordering::Relaxed);
+    }
 }
 
 // ============================================================================

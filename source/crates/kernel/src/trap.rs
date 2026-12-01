@@ -490,7 +490,7 @@ pub unsafe extern "C" fn aarch64_el0_sync_handler(fp: *mut u64) -> u64 {
         return aarch64_svc_handler(fp, saved);
     }
     if matches!(ec, 0x20 | 0x24) && matches!(esr & 0x3f, 4..=7) && esr & (1 << 10) == 0
-        && curproc().is_some_and(|proc| crate::plan9native::segment::fault(
+        && curproc().is_some_and(|proc| crate::usersegment::fault(
             proc, read_far_el1(), ec == 0x24 && esr & (1 << 6) != 0, ec == 0x20).is_ok())
     {
         return fp as u64;
@@ -1033,7 +1033,10 @@ pub extern "C" fn kernel_syscall_from_user(
     user_frame_ptr: u64,
     native_gate: u64,
 ) -> i64 {
-    syscall_handler(num as usize, a0, a1, a2, user_frame_ptr, native_gate != 0)
+    crate::smp::enter_kernel();
+    let result = syscall_handler(num as usize, a0, a1, a2, user_frame_ptr, native_gate != 0);
+    crate::smp::leave_kernel();
+    result
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1058,6 +1061,7 @@ pub unsafe extern "C" fn kernel_exception_from_user(
     registers: *const u64,
     has_error_code: usize,
 ) -> ! {
+    crate::smp::enter_kernel();
     crate::userfp::capture();
     let mut saved = SavedUserFrame::default();
     let frame = core::ptr::addr_of_mut!(saved).cast::<u64>();
@@ -1075,7 +1079,7 @@ pub unsafe extern "C" fn kernel_exception_from_user(
             let error = *registers.add(15);
             if error & 9 == 0 {
                 if let Some(proc) = crate::proc::curproc_mut() {
-                    if crate::plan9native::segment::fault(proc, address, error & 2 != 0, error & 16 != 0).is_ok() {
+                    if crate::usersegment::fault(proc, address, error & 2 != 0, error & 16 != 0).is_ok() {
                         proc.user_frame = Some(saved);
                         crate::syscall::resume_user(proc);
                     }
@@ -1102,17 +1106,40 @@ pub unsafe extern "C" fn kernel_exception_from_user(
 #[cfg(target_arch = "x86_64")]
 #[no_mangle]
 pub unsafe extern "C" fn kernel_interrupt_from_user(vector: u64, registers: *const u64) {
-    handle_interrupt(vector as usize);
+    use plan9_arch::hal::idt::{TLB_VECTOR, APIC_TIMER_VECTOR};
+    if vector == u64::from(TLB_VECTOR) {
+        crate::smp::acknowledge_tlb();
+        return;
+    }
+    let local_timer = vector == u64::from(APIC_TIMER_VECTOR);
+    let legacy_timer = vector == irq::TIMER as u64;
+    let from_user = *registers.add(16) & 3 == 3;
+    let scheduling = crate::smp::scheduling();
+    if local_timer {
+        crate::smp::acknowledge_lapic();
+        if !from_user {
+            return;
+        }
+    }
+    if scheduling {
+        crate::smp::enter_kernel();
+    }
+    if !local_timer {
+        handle_interrupt(vector as usize);
+    }
 
     // The boot timer is normally IRQ0 / vector 32.  Acknowledge the
     // legacy 8259 PIC so a pending timer interrupt is not held forever.
-    if vector == irq::TIMER as u64 {
+    if legacy_timer {
         // Acknowledge the legacy 8259 PIC (master EOI, port 0x20).
         crate::plan9_arch::hal::io::outb(0x20, 0x20);
-        if *registers.add(16) & 3 == 3 {
-            crate::userfp::capture();
-            crate::syscall::user_tick(registers.cast::<SavedUserFrame>().read());
-        }
+    }
+    if (local_timer || legacy_timer) && from_user {
+        crate::userfp::capture();
+        crate::syscall::user_tick(registers.cast::<SavedUserFrame>().read());
+    }
+    if scheduling {
+        crate::smp::leave_kernel();
     }
 }
 
@@ -1212,6 +1239,11 @@ pub unsafe extern "C" fn riscv64_user_trap_handler(fp: *mut u64) -> u64 {
         panic!("RISC-V trap: scause={scause:#x} sepc={:#x} stval={:#x}", saved.pc, read_stval());
     }
     if code != 8 {
+        if matches!(code, 12 | 13 | 15) && curproc().is_some_and(|proc|
+            crate::usersegment::fault(proc, read_stval(), code == 15, code == 12).is_ok())
+        {
+            return fp as u64;
+        }
         let (reason, address) = match code {
             0 | 4 | 6 => ("alignment fault", Some(read_stval())),
             1 | 12 => ("fault execute", Some(read_stval())),
@@ -1347,11 +1379,17 @@ pub unsafe extern "C" fn loongarch64_user_trap_handler(fp: *mut u64) -> u64 {
     }
     if code != 11 {
         let badv = csr_read::<{ csr::BADV }>();
+        if matches!(code, 1..=3) && curproc().is_some_and(|proc|
+            crate::usersegment::fault(proc, badv, code == 2, code == 3).is_ok())
+        {
+            return fp as u64;
+        }
         let (reason, address) = match code {
             1 | 5 => ("fault read", Some(badv)),
-            2 | 4 | 6 => ("fault write", Some(badv)),
-            3 => ("fault execute", Some(badv)),
-            7 | 8 | 9 => ("address or alignment fault", Some(badv)),
+            2 | 4 => ("fault write", Some(badv)),
+            3 | 6 => ("fault execute", Some(badv)),
+            7 => ("protection fault", Some(badv)),
+            8 | 9 => ("address or alignment fault", Some(badv)),
             12 => ("breakpoint", None),
             _ => ("illegal instruction", None),
         };
@@ -1431,6 +1469,7 @@ pub unsafe extern "C" fn loongarch64_user_trap_handler(fp: *mut u64) -> u64 {
 #[cfg(target_arch = "mips64")]
 #[no_mangle]
 pub unsafe extern "C" fn mips_trap(saved: &mut SavedUserFrame) {
+    use crate::proc::curproc;
     use plan9_arch::mips64::{cpu::read_cp0, mmu, timer};
 
     let cause = read_cp0::<13, 0>() as u32;
@@ -1440,7 +1479,10 @@ pub unsafe extern "C" fn mips_trap(saved: &mut SavedUserFrame) {
     if user {
         crate::smp::mips::enter_kernel();
     }
-    if (code == 2 || code == 3) && mmu::refill(address, code == 3) {
+    if matches!(code, 2 | 3) && (mmu::refill(address, code == 3) || (user
+        && curproc().is_some_and(|proc| crate::usersegment::fault(proc, address, code == 3, false).is_ok())
+        && mmu::refill(address, code == 3)))
+    {
         if user {
             crate::smp::mips::leave_kernel();
         }

@@ -74,11 +74,11 @@ pub(crate) unsafe fn resume(proc: &Proc) -> ! {
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "powerpc64")))]
     {
-    #[cfg(target_arch = "mips64")]
+    #[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
     let local_frame = *proc.user_frame.as_ref().expect("missing user frame");
-    #[cfg(target_arch = "mips64")]
+    #[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
     let frame = &raw const local_frame as u64;
-    #[cfg(not(target_arch = "mips64"))]
+    #[cfg(not(any(target_arch = "mips64", target_arch = "x86_64")))]
     let frame = proc.user_frame.as_ref().expect("missing user frame") as *const _ as u64;
     let root = proc.mmupdb.as_u64();
     #[cfg(not(target_arch = "aarch64"))]
@@ -90,6 +90,11 @@ pub(crate) unsafe fn resume(proc: &Proc) -> ! {
         plan9_arch::mips64::mmu::cr3_write(plan9_common::types::PhysAddr::new(root));
         plan9_arch::mips64::cache::sync_local_text();
         crate::smp::mips::leave_kernel();
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        plan9_arch::hal::mmu::cr3_write(plan9_common::types::PhysAddr::new(root));
+        crate::smp::leave_kernel();
     }
     plan9_arch::hal::switch_to_user::kernel_resume_user(frame, root)
     }

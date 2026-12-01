@@ -705,9 +705,6 @@ fn sys_internalrfork(frame: &SyscallFrame) -> Result<usize> {
     if flags & rfork::RFPROC != 0 {
         let mut group_flags = groups::FLAGFPROC;
         if flags & rfork::RFMEM != 0 {
-            if !curproc().is_some_and(|proc| proc.native_plan9) {
-                return Err(Error::Einval);
-            }
             group_flags |= groups::FLAGFMEM;
         }
         if flags & rfork::RFFDG == 0 {
@@ -932,8 +929,7 @@ static BROKEN_PROCS: Spinlock<VecDeque<Pid>> = Spinlock::new(VecDeque::new());
 const MAX_BROKEN_PROCS: usize = 4;
 
 pub(crate) fn resume_user(proc: &'static mut Proc) -> ! {
-    #[cfg(target_arch = "mips64")]
-    if !proc.wired.can_run_on(plan9_arch::mips64::cpu::cpu_id()) {
+    if !proc.wired.can_run_on(crate::smp::current_cpu()) {
         set_user_ready(proc);
         resume_next(ready_user(proc.pid));
     }
@@ -989,6 +985,11 @@ pub(crate) fn resume_user(proc: &'static mut Proc) -> ! {
 }
 
 pub(crate) fn resume_next(next: Option<crate::proc::Pid>) -> ! {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::proc::clear_curproc();
+        crate::smp::use_kernel_root();
+    }
     #[cfg(target_arch = "mips64")]
     {
         crate::proc::clear_curproc();
@@ -1013,10 +1014,18 @@ pub(crate) fn resume_next(next: Option<crate::proc::Pid>) -> ! {
         if next.is_none() {
             unsafe { core::arch::asm!("sti", "hlt", "cli", options(nostack, preserves_flags)) };
         }
+        #[cfg(target_arch = "x86_64")]
+        if next.is_none() {
+            crate::smp::leave_kernel();
+            crate::smp::idle();
+            crate::smp::enter_kernel();
+            next = ready_user(0);
+        }
         #[cfg(target_arch = "mips64")]
         if next.is_none() {
             crate::smp::mips::leave_kernel();
             while plan9_arch::hal::timer::ms_since_boot() == now {
+                crate::smp::mips::service_tlb();
                 core::hint::spin_loop();
             }
             crate::smp::mips::enter_kernel();
@@ -1027,10 +1036,7 @@ pub(crate) fn resume_next(next: Option<crate::proc::Pid>) -> ! {
 
 fn ready_user(excluding: crate::proc::Pid) -> Option<crate::proc::Pid> {
     let now = plan9_arch::hal::timer::ms_since_boot();
-    #[cfg(target_arch = "mips64")]
-    let cpu = plan9_arch::mips64::cpu::cpu_id();
-    #[cfg(not(target_arch = "mips64"))]
-    let cpu = 0;
+    let cpu = crate::smp::current_cpu();
     scheduler().procs.iter_mut().filter(|proc| proc.pid != excluding && proc.state == State::Ready
         && proc.user_frame.is_some() && proc.wired.can_run_on(cpu))
         .filter_map(|proc| {
@@ -1606,7 +1612,7 @@ fn install_exec(image: ExecImage, proc: &mut Proc) -> Result<()> {
             segment.flen = file.len() as u64;
             #[cfg(plan9_aout)]
             if matches!(kind, SegType::Data | SegType::Bss) {
-                segment.attachment = Some(crate::plan9native::segment::Attachment::from_image(root, base, top));
+                segment.attachment = Some(crate::usersegment::Attachment::from_image(root, base, top));
             }
         }
     }
@@ -1994,10 +2000,7 @@ fn ensure_user_page(proc: &Proc, address: u64, writable: bool) -> Result<()> {
     if unsafe { translate_user_page(proc.mmupdb.as_u64(), address, writable) } != 0 {
         return Ok(());
     }
-    #[cfg(plan9_aout)]
-    return crate::plan9native::segment::fault(proc, address, writable, false);
-    #[cfg(not(plan9_aout))]
-    Err(Error::Efault)
+    crate::usersegment::fault(proc, address, writable, false)
 }
 
 pub(crate) fn writable_user_pointer(proc: &Proc, address: u64, length: usize) -> Result<*mut u8> {
@@ -3404,8 +3407,7 @@ pub(crate) fn user_return(result: i64) {
     if proc.state == State::Stopped {
         resume_next(ready_user(proc.pid));
     }
-    #[cfg(target_arch = "mips64")]
-    if !proc.wired.can_run_on(plan9_arch::mips64::cpu::cpu_id()) {
+    if !proc.wired.can_run_on(crate::smp::current_cpu()) {
         set_user_ready(proc);
         resume_next(ready_user(proc.pid));
     }
@@ -3424,7 +3426,7 @@ pub(crate) fn user_tick(frame: crate::proc::SavedUserFrame) {
     if proc.state != State::Running || proc.insyscall {
         return;
     }
-    #[cfg(target_arch = "mips64")]
+    #[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
     if core::mem::take(&mut proc.stop_on_return) {
         proc.user_frame = Some(frame);
         proc.stopped_from = Some(State::Ready);
@@ -3445,7 +3447,9 @@ pub(crate) fn user_tick(frame: crate::proc::SavedUserFrame) {
     }
     #[cfg(target_arch = "mips64")]
     let quantum_expired = crate::smp::mips::advance_quantum();
-    #[cfg(not(target_arch = "mips64"))]
+    #[cfg(target_arch = "x86_64")]
+    let quantum_expired = crate::smp::advance_quantum();
+    #[cfg(not(any(target_arch = "mips64", target_arch = "x86_64")))]
     let quantum_expired = scheduler().should_preempt();
     if quantum_expired {
         let current_pid = proc.pid;
@@ -3472,10 +3476,7 @@ pub(crate) fn user_tick(frame: crate::proc::SavedUserFrame) {
 
 fn reschedule_user(proc: &mut Proc, frame: Option<crate::proc::SavedUserFrame>, quantum_expired: bool) {
     let rank = crate::useredf::rank(proc);
-    #[cfg(target_arch = "mips64")]
-    let migrate = !proc.wired.can_run_on(plan9_arch::mips64::cpu::cpu_id());
-    #[cfg(not(target_arch = "mips64"))]
-    let migrate = false;
+    let migrate = !proc.wired.can_run_on(crate::smp::current_cpu());
     let next = ready_user(proc.pid);
     let preempt = next.and_then(crate::proc::find_proc).as_deref().and_then(crate::useredf::rank).is_some_and(|other| {
         rank.is_some_and(|current| other < current || (current.0 != 0 && quantum_expired && !proc.fixedpri))
@@ -4078,325 +4079,35 @@ fn sys_internalyield(_frame: &SyscallFrame) -> Result<usize> {
     Ok(0)
 }
 
-/// SEGBRK - change memory segment
-///
-/// Changes the size of the data segment for the current process.
-/// This is Plan 9's segbrk syscall for growing/shrinking data segment.
 fn sys_internalsegbrk(frame: &SyscallFrame) -> Result<usize> {
-    let new_addr = frame.arg(0);
-
-    #[cfg(plan9_aout)]
-    if let Some(proc) = curproc_mut().filter(|proc| proc.native_plan9) {
-        return crate::plan9native::segment::resize(proc, new_addr, frame.arg(1));
-    }
-    
-    let proc = curproc().ok_or(Error::Eperm)?;
-    
-    // Find the data/bss segment (SG_DATA or SG_BSS)
-    let seg = proc.seg.iter()
-        .find(|s| {
-            if let Some(seg) = s {
-                matches!(seg.segtype, SegType::Data | SegType::Bss)
-            } else {
-                false
-            }
-        });
-    
-    if let Some(Some(_segment)) = seg {
-        // Validate new address is within reasonable bounds
-        if new_addr < USER_BASE || new_addr > USER_STACK_BASE {
-            return Err(Error::Einval);
-        }
-        
-        // Check for overlap with other segments
-        for (_i, opt_seg) in proc.seg.iter().enumerate() {
-            if let Some(ref s) = opt_seg {
-                if s.base <= new_addr && new_addr < s.top {
-                    // Overlaps with existing segment
-                    return Err(Error::Einval);
-                }
-            }
-        }
-        
-        // In a full implementation, this would:
-        // 1. If growing: allocate new pages up to new_addr
-        // 2. If shrinking: free pages above new_addr
-        // 3. Update the segment's top
-        
-        // For now, just return the new address
-        return Ok(new_addr as usize);
-    }
-    
-    Err(Error::Einval)
+    let proc = curproc_mut().ok_or(Error::Eperm)?;
+    crate::usersegment::resize(proc, frame.arg(0), frame.arg(1))
 }
 
-/// SEGATTACH - attach shared memory
-///
-/// Attaches a region of memory to the process's address space.
-/// The memory can be from an existing segment or anonymous.
-///
-/// # Arguments
-/// * `arg0` - Segment type (SG_TEXT, SG_DATA, SG_BSS, SG_STACK, SG_SHARED)
-/// * `arg1` - Virtual address (0 = find any hole)
-/// * `arg2` - Length in bytes
-/// * `arg3` - File descriptor (for file-backed segments, -1 for anonymous)
 fn sys_internalsegattach(frame: &SyscallFrame) -> Result<usize> {
     #[cfg(plan9_aout)]
     if curproc().is_some_and(|proc| proc.native_plan9) {
         let name = copy_cstring_from_user(frame.arg(1))?;
         let proc = curproc_mut().ok_or(Error::Eperm)?;
-        return crate::plan9native::segment::attach(proc, frame.arg(0), &name, frame.arg(2), frame.arg(3));
+        return crate::usersegment::attach_native(proc, frame.arg(0), &name, frame.arg(2), frame.arg(3));
     }
-    let seg_type = frame.arg(0) as u32;
-    let addr = frame.arg(1);
-    let len = frame.arg(2);
-    let _fd = frame.arg(3) as i32;
-    
     let proc = curproc_mut().ok_or(Error::Eperm)?;
-
-    // Validate length
-    if len == 0 {
-        return Err(Error::Einval);
-    }
-
-    // Find a free segment slot
-    let seg_idx = proc.seg.iter().position(|s| s.is_none())
-        .ok_or(Error::Enomem)?;
-    
-    // Calculate the base address
-    let base = if addr == 0 {
-        // Find a hole in the address space
-        find_free_segment_hole(len, &proc.seg)?
-    } else {
-        // Use the specified address
-        addr
-    };
-    
-    // Check for overlap with existing segments
-    let top = base + len;
-    for opt_seg in &proc.seg {
-        if let Some(ref seg) = opt_seg {
-            if !(top <= seg.base || base >= seg.top) {
-                // Overlaps
-                return Err(Error::Einval);
-            }
-        }
-    }
-    
-    // Validate address is in user space
-    if base > MAX_VADDR || top > MAX_VADDR {
-        return Err(Error::Einval);
-    }
-    
-    // Create the segment
-    let segtype = match seg_type {
-        1 => SegType::Text,
-        2 => SegType::Data,
-        3 => SegType::Bss,
-        4 => SegType::Stack,
-        5 => SegType::Shared,
-        6 => SegType::Physical,
-        _ => return Err(Error::Einval),
-    };
-    
-    let segment = ProcSegment::new(segtype, base, len as usize);
-    let _ = segment;
-
-    // If file-backed (fd >= 0), this would load the file
-    // For now, anonymous segments are zero-filled on demand
-    
-    // Store in process's segment table
-    proc.seg[seg_idx] = Some(segment);
-    
-    Ok(base as usize)
+    crate::usersegment::attach_elf(proc, frame.arg(0), frame.arg(1), frame.arg(2), frame.arg(3))
 }
 
-/// Find a hole in the address space for a new segment
-fn find_free_segment_hole(len: u64, segments: &[Option<ProcSegment>]) -> Result<u64> {
-    let mut start = USER_BASE;
-    let end = USER_STACK_BASE - (8 * 1024 * 1024); // Leave space for stack
-    
-    // Sort segments by base address and find gaps
-    let mut sorted: Vec<(u64, u64)> = segments.iter()
-        .filter_map(|s| s.as_ref().map(|seg| (seg.base, seg.top)))
-        .collect();
-    sorted.sort_by_key(|k| k.0);
-    
-    for (seg_base, seg_top) in sorted {
-        if start + len <= seg_base {
-            // Found a hole
-            return Ok(start);
-        }
-        start = seg_top;
-        if start >= end {
-            break;
-        }
-    }
-    
-    // Check final gap
-    if start + len <= end {
-        Ok(start)
-    } else {
-        Err(Error::Enomem)
-    }
-}
-
-/// SEGDETACH - detach shared memory
-///
-/// Detaches a segment from the process's address space.
 fn sys_internalsegdetach(frame: &SyscallFrame) -> Result<usize> {
-    let addr = frame.arg(0);
-
-    #[cfg(plan9_aout)]
-    if let Some(proc) = curproc_mut().filter(|proc| proc.native_plan9) {
-        return crate::plan9native::segment::detach(proc, addr);
-    }
-    
-    let proc = curproc().ok_or(Error::Eperm)?;
-
-    // Find the segment containing this address
-    let seg_idx = proc.seg.iter().position(|opt_seg| {
-        if let Some(ref seg) = opt_seg {
-            seg.base <= addr && addr < seg.top
-        } else {
-            false
-        }
-    }).ok_or(Error::Einval)?;
-    
-    // Cannot detach stack segment - check with raw pointer to avoid borrow conflict
-    let seg_is_stack = unsafe {
-        let seg_arr_ptr = proc.seg.as_ptr();
-        if let Some(ref seg) = *seg_arr_ptr.add(seg_idx) {
-            seg.segtype == SegType::Stack
-        } else {
-            false
-        }
-    };
-    if seg_is_stack {
-        return Err(Error::Einval);
-    }
-    
-    // Get segment pointer and flush TLB before detaching
-    let seg_base;
-    let seg_top;
-    unsafe {
-        let seg_arr_ptr = proc.seg.as_ptr() as *mut Option<ProcSegment>;
-        if let Some(ref mut seg) = &mut *seg_arr_ptr.add(seg_idx) {
-            seg_base = seg.base;
-            seg_top = seg.top;
-            crate::segment::tlb_flush_range(seg_base, seg_top - seg_base);
-            seg.decref();
-        } else {
-            return Err(Error::Einval);
-        }
-        // Now detach - seg_arr_ptr is no longer needed
-        (*seg_arr_ptr.add(seg_idx)) = None;
-    }
-    
-    Ok(0)
+    let proc = curproc_mut().ok_or(Error::Eperm)?;
+    crate::usersegment::detach(proc, frame.arg(0))
 }
 
-/// SEGFREE - free shared memory
-///
-/// Frees a portion of a shared memory segment.
 fn sys_internalsegfree(frame: &SyscallFrame) -> Result<usize> {
-    let addr = frame.arg(0);
-    let len = frame.arg(1);
-    
     let proc = curproc().ok_or(Error::Eperm)?;
-    #[cfg(plan9_aout)]
-    if proc.native_plan9 {
-        return crate::plan9native::segment::free(proc, addr, len);
-    }
-    
-    // Find the segment containing this address
-    let seg_idx = proc.seg.iter().position(|opt_seg| {
-        if let Some(ref seg) = opt_seg {
-            seg.base <= addr && addr < seg.top
-        } else {
-            false
-        }
-    }).ok_or(Error::Einval)?;
-    
-    // Align addresses to page boundaries
-    let start_page = addr & !(PAGE_SIZE - 1);
-    let end_addr = addr.saturating_add(len);
-    let end_page = page_align_up(end_addr);
-    
-    // Validate range is within segment
-    if let Some(ref seg) = proc.seg[seg_idx] {
-        if end_page > seg.top {
-            return Err(Error::Einval);
-        }
-    }
-    
-    // Flush TLB for the range being freed
-    if end_page > start_page {
-        crate::segment::tlb_flush_range(start_page, end_page - start_page);
-    }
-    
-    // In a full implementation, this would:
-    // 1. Walk the page table
-    // 2. For each valid PTE, free the physical frame
-    // 3. Clear the PTE entries
-    // 4. The TLB flush is done above
-    
-    Ok(0)
+    crate::usersegment::free(proc, frame.arg(0), frame.arg(1))
 }
 
-/// SEGFLUSH - flush instruction cache
-///
-/// Flushes the instruction cache and TLB for a memory region.
-/// This is necessary after writing code to memory or modifying page tables.
-///
-/// On x86_64, the instruction cache is automatically coherent with the
-/// data cache, but we need to invalidate the TLB entries.
 fn sys_internalsegflush(frame: &SyscallFrame) -> Result<usize> {
-    let addr = frame.arg(0);
-    let len = frame.arg(1);
-
-    #[cfg(plan9_aout)]
-    if let Some(proc) = curproc().filter(|proc| proc.native_plan9) {
-        return crate::plan9native::segment::flush(proc, addr, len);
-    }
-    
-    // Validate address
-    if !is_user_addr(addr) {
-        return Err(Error::Einval);
-    }
-    
-    // Validate length
-    if len == 0 {
-        return Ok(0);
-    }
-    
-    // Find the segment containing this address
     let proc = curproc().ok_or(Error::Eperm)?;
-    
-    // Check if address is in a valid segment
-    let _seg = proc.seg.iter().find(|opt_seg| {
-        if let Some(ref seg) = opt_seg {
-            seg.base <= addr && addr < seg.top
-        } else {
-            false
-        }
-    }).ok_or(Error::Einval)?;
-    
-    // Calculate page-aligned range
-    let page_size = PAGE_SIZE;
-    let start_page = addr & !(page_size - 1);
-    let end_addr = addr.saturating_add(len);
-    let end_page = page_align_up(end_addr);
-    
-    // Flush TLB for each page in the range using the segment module's tlb_flush_range
-    // This will use INVLPG on x86_64 for each page
-    crate::segment::tlb_flush_range(start_page, end_page - start_page);
-    
-    // On x86_64, instruction cache and data cache are coherent,
-    // so we don't need to flush the icache.
-    // We only need to invalidate TLB entries.
-    
-    Ok(0)
+    crate::usersegment::flush(proc, frame.arg(0), frame.arg(1))
 }
 
 fn terminate_errstr(bytes: &mut [u8]) -> &[u8] {
@@ -4659,13 +4370,9 @@ fn sys_internalprocctl(frame: &SyscallFrame) -> Result<usize> {
 // ELF Loading Support Functions
 // ============================================================================
 
-#[cfg(plan9_aout)]
 fn keep_during_exec(segment: &ProcSegment) -> bool {
     segment.attachment.as_ref().is_some_and(|attachment| !attachment.close_on_exec())
 }
-
-#[cfg(not(plan9_aout))]
-fn keep_during_exec(_segment: &ProcSegment) -> bool { false }
 
 /// Load a single ELF segment into memory
 ///

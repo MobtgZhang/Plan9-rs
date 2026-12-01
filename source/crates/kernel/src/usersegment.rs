@@ -4,7 +4,11 @@ use core::fmt;
 use plan9_common::sync::Spinlock;
 use plan9_common::types::PhysAddr;
 
-use crate::init_loader::{map_attached_page, map_user_page, mapped_user_range, retain_user_page, unmap_owned_user_page, PTE_NX};
+use crate::init_loader::{map_attached_page, mapped_user_range, unmap_owned_user_page, PTE_NX};
+#[cfg(plan9_aout)]
+use crate::init_loader::{map_user_page, retain_user_page};
+#[cfg(plan9_aout)]
+use crate::plan9native;
 use crate::proc::{Proc, ProcSegment, SegType};
 use crate::segment::PAGE_SIZE;
 use crate::syscall::{Error, Result};
@@ -47,6 +51,7 @@ impl Attachment {
         Arc::as_ptr(&self.pages) as usize
     }
 
+    #[cfg(plan9_aout)]
     pub(crate) fn from_image(root: PhysAddr, base: u64, top: u64) -> Self {
         let pages = (base..top).step_by(PAGE_SIZE as usize)
             .filter_map(|address| retain_user_page(root, address).map(|page| (address, page)))
@@ -84,23 +89,24 @@ pub(crate) fn is_attached(proc: &Proc, address: u64) -> bool {
 
 pub(crate) fn resize(proc: &mut Proc, address: u64, new_break: u64) -> Result<usize> {
     let index = proc.seg.iter().position(|slot| slot.as_ref().is_some_and(|segment| {
-        (segment.base..segment.top).contains(&address)
+        address == segment.base || (segment.base..segment.top).contains(&address)
     })).ok_or(Error::Einval)?;
     let segment = proc.seg[index].as_ref().unwrap();
     if segment.attachment.as_ref().is_none_or(|attachment| attachment.image) {
-        return super::resize_bss(proc, Some(address), new_break);
+        #[cfg(plan9_aout)]
+        if proc.native_plan9 {
+            return plan9native::resize_bss(proc, Some(address), new_break);
+        }
+        return Err(Error::Einval);
     }
     if new_break == 0 {
         return Ok(segment.base as usize);
     }
 
     let new_top = new_break.checked_next_multiple_of(PAGE_SIZE).ok_or(Error::Enomem)?;
-    let stack_floor = crate::syscall::exec_stack_range(true).start - PAGE_SIZE;
-    let limit = if cfg!(any(target_arch = "x86", target_arch = "sparc64")) && segment.base < crate::USER_BASE {
-        super::IMAGE_LIMIT
-    } else {
-        stack_floor
-    };
+    let limit = crate::syscall::exec_stack_range(proc.native_plan9).start - PAGE_SIZE;
+    #[cfg(any(target_arch = "x86", target_arch = "sparc64"))]
+    let limit = if proc.native_plan9 && segment.base < crate::USER_BASE { plan9native::IMAGE_LIMIT } else { limit };
     if new_break < segment.base || new_top > limit || new_top - segment.base > MAX_SIZE {
         return Err(Error::Enomem);
     }
@@ -145,13 +151,34 @@ pub(crate) fn resize_backing(proc: &mut Proc, index: usize, new_top: u64) -> Res
     Ok(0)
 }
 
-pub(crate) fn attach(proc: &mut Proc, flags: u64, name: &[u8], address: u64, len: u64) -> Result<usize> {
+#[cfg(plan9_aout)]
+pub(crate) fn attach_native(proc: &mut Proc, flags: u64, name: &[u8], address: u64, len: u64) -> Result<usize> {
     let kind = match name {
         b"memory" => SegType::Bss,
         b"shared" => SegType::Shared,
         _ => return Err(Error::Einval),
     };
+    attach(proc, kind, flags, address, len)
+}
+
+pub(crate) fn attach_elf(proc: &mut Proc, kind: u64, address: u64, len: u64, fd: u64) -> Result<usize> {
+    if fd != u64::MAX && !(cfg!(target_arch = "x86") && fd == u32::MAX as u64) {
+        return Err(Error::Einval);
+    }
+    let kind = match kind {
+        2 => SegType::Data,
+        3 => SegType::Bss,
+        5 => SegType::Shared,
+        _ => return Err(Error::Einval),
+    };
+    attach(proc, kind, NO_EXECUTE | CLOSE_ON_EXEC, address, len)
+}
+
+fn attach(proc: &mut Proc, kind: SegType, flags: u64, address: u64, len: u64) -> Result<usize> {
     let slot = proc.seg.iter().position(Option::is_none).ok_or(Error::Enomem)?;
+    if len == 0 {
+        return Err(Error::Einval);
+    }
     let base = address & !(PAGE_SIZE - 1);
     let size = len.checked_add(address - base).and_then(|len| len.checked_next_multiple_of(PAGE_SIZE))
         .filter(|&size| size != 0).ok_or(Error::Einval)?;
@@ -160,7 +187,10 @@ pub(crate) fn attach(proc: &mut Proc, flags: u64, name: &[u8], address: u64, len
     }
 
     let root = proc.mmupdb;
-    let stack_floor = crate::syscall::exec_stack_range(true).start - PAGE_SIZE;
+    let stack_floor = crate::syscall::exec_stack_range(proc.native_plan9).start - PAGE_SIZE;
+    let minimum = crate::USER_BASE;
+    #[cfg(plan9_aout)]
+    let minimum = if proc.native_plan9 { plan9native::TEXT_BASE } else { minimum };
     let conflict = |base, end| {
         proc.seg.iter().flatten().find(|segment| segment.base < end && base < segment.top)
             .map(|segment| segment.base)
@@ -170,10 +200,7 @@ pub(crate) fn attach(proc: &mut Proc, flags: u64, name: &[u8], address: u64, len
         let mut end = stack_floor;
         loop {
             let base = end.checked_sub(size).ok_or(Error::Enomem)?;
-            if base < crate::USER_BASE && cfg!(target_arch = "x86") {
-                return Err(Error::Enomem);
-            }
-            if base < super::TEXT_BASE {
+            if base < minimum || (base < crate::USER_BASE && cfg!(target_arch = "x86")) {
                 return Err(Error::Enomem);
             }
             match conflict(base, end) {
@@ -183,11 +210,11 @@ pub(crate) fn attach(proc: &mut Proc, flags: u64, name: &[u8], address: u64, len
         }
     } else {
         let end = base.checked_add(size).ok_or(Error::Einval)?;
-        if base < super::TEXT_BASE || end > stack_floor {
+        if base < minimum || end > stack_floor {
             return Err(Error::Einval);
         }
         #[cfg(any(target_arch = "x86", target_arch = "sparc64"))]
-        if !(end <= super::IMAGE_LIMIT || base >= crate::USER_BASE) {
+        if !(end <= plan9native::IMAGE_LIMIT || base >= crate::USER_BASE) {
             return Err(Error::Einval);
         }
         if conflict(base, end).is_some() {
@@ -210,6 +237,10 @@ pub(crate) fn fault(proc: &Proc, address: u64, write: bool, execute: bool) -> Re
     let segment = proc.find_segment(address).ok_or(Error::Efault)?;
     let address = address & !(PAGE_SIZE - 1);
     let Some(attachment) = &segment.attachment else {
+        #[cfg(not(plan9_aout))]
+        return Err(Error::Efault);
+        #[cfg(plan9_aout)]
+        {
         let executable = segment.segtype == SegType::Text;
         if !proc.native_plan9 || (execute && !executable) || (write && executable)
             || !matches!(segment.segtype, SegType::Text | SegType::Data | SegType::Bss | SegType::Stack)
@@ -231,6 +262,7 @@ pub(crate) fn fault(proc: &Proc, address: u64, write: bool, execute: bool) -> Re
         }
         plan9_arch::hal::mmu::invlpg(plan9_common::types::VirtAddr::new(address));
         return Ok(());
+        }
     };
     let writable = attachment.flags & READ_ONLY == 0;
     let executable = attachment.flags & NO_EXECUTE == 0;
@@ -243,6 +275,7 @@ pub(crate) fn fault(proc: &Proc, address: u64, write: bool, execute: bool) -> Re
         Some(page) => page.clone(),
         None => {
             let page = Page::zeroed().ok_or(Error::Enomem)?;
+            #[cfg(plan9_aout)]
             if attachment.image {
                 let source = image_bytes(proc, segment, address)?;
                 let destination = crate::vm::phys_to_virt(page.address).as_u64();
@@ -259,6 +292,7 @@ pub(crate) fn fault(proc: &Proc, address: u64, write: bool, execute: bool) -> Re
     unsafe { map_attached_page(proc.mmupdb, address, page, flags) }.ok_or(Error::Enomem)
 }
 
+#[cfg(plan9_aout)]
 fn image_bytes<'a>(proc: &'a Proc, segment: &ProcSegment, address: u64) -> Result<&'a [u8]> {
     let offset = address - segment.base;
     if offset >= segment.flen {
@@ -272,7 +306,7 @@ fn image_bytes<'a>(proc: &'a Proc, segment: &ProcSegment, address: u64) -> Resul
 
 pub(crate) fn detach(proc: &mut Proc, address: u64) -> Result<usize> {
     let index = proc.seg.iter().position(|slot| slot.as_ref().is_some_and(|segment| {
-        segment.segtype != SegType::Stack && segment.base <= address
+        segment.segtype != SegType::Stack && (proc.native_plan9 || segment.attachment.is_some()) && segment.base <= address
             && (address < segment.top || (segment.base == segment.top && address == segment.base))
     })).ok_or(Error::Einval)?;
     let segment = proc.seg[index].take().unwrap();
@@ -299,7 +333,7 @@ pub(crate) fn free(proc: &Proc, address: u64, size: u64) -> Result<usize> {
         return Err(Error::Einval);
     }
     let Some(attachment) = &segment.attachment else {
-        if !matches!(segment.segtype, SegType::Text | SegType::Data | SegType::Bss | SegType::Stack) {
+        if !proc.native_plan9 || !matches!(segment.segtype, SegType::Text | SegType::Data | SegType::Bss | SegType::Stack) {
             return Err(Error::Einval);
         }
         for page in (start..end).step_by(PAGE_SIZE as usize) {
@@ -328,6 +362,9 @@ pub(crate) fn free(proc: &Proc, address: u64, size: u64) -> Result<usize> {
 }
 
 pub(crate) fn flush(proc: &Proc, address: u64, size: u64) -> Result<usize> {
+    if size == 0 {
+        return Ok(0);
+    }
     let end = address.checked_add(size).and_then(|end| end.checked_next_multiple_of(PAGE_SIZE))
         .ok_or(Error::Einval)?;
     let mut page = address & !(PAGE_SIZE - 1);

@@ -136,18 +136,17 @@ mod x86_64_asm {
     /// 0 before SMP init has run.
     #[inline(always)]
     pub fn read_tsc_aux() -> u32 {
-        let mut eax: u32 = 0;
-        let mut _edx: u32 = 0;
+        let cpu_id: u32;
         unsafe {
             asm!(
                 "rdtscp",
-                out("eax") eax,
-                out("edx") _edx,
-                out("ecx") _,
+                out("eax") _,
+                out("edx") _,
+                out("ecx") cpu_id,
                 options(nostack, preserves_flags),
             );
         }
-        eax
+        cpu_id
     }
 
     /// Write `IA32_TSC_AUX` (MSR 0xC0000103).

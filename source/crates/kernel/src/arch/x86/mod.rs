@@ -97,7 +97,7 @@ extern "C" fn trap(frame: &mut Frame) {
     if frame.vector != u32::from(interrupts::SYSCALL_VECTOR) {
         if frame.vector == 14 && frame.error & 9 == 0 {
             if let Some(proc) = crate::proc::curproc_mut() {
-                if crate::plan9native::segment::fault(proc, mmu::cr2_read(), frame.error & 2 != 0, false).is_ok() {
+                if crate::usersegment::fault(proc, mmu::cr2_read(), frame.error & 2 != 0, false).is_ok() {
                     proc.user_frame = Some(saved);
                     syscall::resume_user(proc);
                 }

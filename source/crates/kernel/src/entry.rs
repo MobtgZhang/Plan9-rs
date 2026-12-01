@@ -902,8 +902,6 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
     }
 
     // Step 5 — load init and switch to user mode.
-    // Bring the other CPUs online first: they park until the scheduler is
-    // made multi-CPU, but bring-up is the hard part of SMP.
     #[cfg(target_arch = "x86_64")]
     {
         serial::put_bytes(b"[kstart] smp::init_aps\n");
@@ -1070,6 +1068,7 @@ fn mount_standard_devices() {
 fn scan_pci() {
     let mut items: Vec<crate::dev::PciDeviceInfo> = Vec::new();
     for d in plan9_drivers::pci::PciDeviceIter::new() {
+        crate::devpci::record_bars(&d);
         items.push(crate::dev::PciDeviceInfo {
             bus: d.bus,
             dev: d.dev,
@@ -1154,7 +1153,12 @@ fn switch_to_user(image: crate::init_loader::InitImage) -> ! {
             crate::smp::mips::start_aps();
             crate::syscall::resume_user(proc)
         }
-        #[cfg(not(target_arch = "mips64"))]
+        #[cfg(target_arch = "x86_64")]
+        {
+            crate::smp::start_scheduling();
+            crate::syscall::resume_user(proc)
+        }
+        #[cfg(not(any(target_arch = "mips64", target_arch = "x86_64")))]
         crate::userfp::resume(proc)
     }
 }

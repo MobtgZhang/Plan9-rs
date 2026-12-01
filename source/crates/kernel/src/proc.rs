@@ -98,8 +98,7 @@ pub struct ProcSegment {
     pub flen: u64,
     /// Memory mapped flag
     pub mmap: bool,
-    #[cfg(plan9_aout)]
-    pub(crate) attachment: Option<crate::plan9native::segment::Attachment>,
+    pub(crate) attachment: Option<crate::usersegment::Attachment>,
     /// Page table for this segment (indices for 4KB pages)
     /// Each entry is the PTE value or 0 if not present
     page_table: [u64; 512],
@@ -121,7 +120,6 @@ impl ProcSegment {
             fstart: 0,
             flen: 0,
             mmap: false,
-            #[cfg(plan9_aout)]
             attachment: None,
             page_table: [0; 512],
             profile: None,
@@ -2605,11 +2603,7 @@ impl<'a> Iterator for ProcTableIter<'a> {
 // Current Process Pointer
 // ============================================================================
 
-/// Global pointer to current process
-/// This is set via per-CPU data (GS base on x86_64). Using an atomic
-/// `Ptr` avoids the `static mut` shared-reference lints while still
-/// letting us store a raw pointer.
-#[cfg(not(target_arch = "mips64"))]
+#[cfg(not(any(target_arch = "mips64", target_arch = "x86_64")))]
 static CURPROC: core::sync::atomic::AtomicPtr<Proc> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
@@ -2617,10 +2611,14 @@ static CURPROC: core::sync::atomic::AtomicPtr<Proc> =
 static CURPROCS: [core::sync::atomic::AtomicPtr<Proc>; plan9_arch::mips64::MAX_CPUS] =
     [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; plan9_arch::mips64::MAX_CPUS];
 
+#[cfg(target_arch = "x86_64")]
+static CURPROCS: [core::sync::atomic::AtomicPtr<Proc>; plan9_common::sync::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; plan9_common::sync::MAX_CPUS];
+
 fn curproc_slot() -> &'static core::sync::atomic::AtomicPtr<Proc> {
-    #[cfg(target_arch = "mips64")]
-    return &CURPROCS[plan9_arch::mips64::cpu::cpu_id()];
-    #[cfg(not(target_arch = "mips64"))]
+    #[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
+    return &CURPROCS[crate::smp::current_cpu()];
+    #[cfg(not(any(target_arch = "mips64", target_arch = "x86_64")))]
     &CURPROC
 }
 

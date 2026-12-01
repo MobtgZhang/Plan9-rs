@@ -61,6 +61,7 @@ pub mod syscall;
 
 // Memory management
 pub mod segment;
+mod usersegment;
 pub mod fault;
 pub mod swap;
 pub mod frame_alloc;
@@ -97,6 +98,7 @@ pub mod devdraw;
 pub mod devaudio;
 pub mod devmnt;
 pub mod devfd;
+mod devpci;
 pub mod devtls;
 pub mod devbridge;
 pub mod devusb;

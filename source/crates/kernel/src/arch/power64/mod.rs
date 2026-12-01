@@ -62,7 +62,7 @@ unsafe extern "C" fn power64_trap(vector: u64, saved: &mut SavedUserFrame) -> ! 
     if data || execute {
         let segment_miss = matches!(vector, DATA_SEGMENT | INSTRUCTION_SEGMENT);
         if mmu::refill(address, write, execute, segment_miss)
-            || (curproc().is_some_and(|proc| crate::plan9native::segment::fault(proc, address, write, execute).is_ok())
+            || (curproc().is_some_and(|proc| crate::usersegment::fault(proc, address, write, execute).is_ok())
                 && mmu::refill(address, write, execute, segment_miss))
         {
             resume_trap(saved);

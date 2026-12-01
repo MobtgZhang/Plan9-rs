@@ -118,10 +118,17 @@ extern "C" {
     static __irq_stub_45: u8;
     static __irq_stub_46: u8;
     static __irq_stub_47: u8;
+    static __irq_stub_tlb: u8;
+    static __irq_stub_apic_timer: u8;
+    static __irq_stub_apic_spurious: u8;
 }
 
 /// Statically allocated IDT.
 static mut IDT: IdtTable = IdtTable::new();
+
+pub const TLB_VECTOR: u8 = 0xf1;
+pub const APIC_TIMER_VECTOR: u8 = 0x40;
+pub const APIC_SPURIOUS_VECTOR: u8 = 0xff;
 
 /// Install the IDT and call `lidt` so the CPU dispatches future exceptions
 /// through our stubs.
@@ -184,6 +191,9 @@ pub unsafe fn idt_init() {
         (45, &__irq_stub_45 as *const _ as u64),
         (46, &__irq_stub_46 as *const _ as u64),
         (47, &__irq_stub_47 as *const _ as u64),
+        (TLB_VECTOR, &__irq_stub_tlb as *const _ as u64),
+        (APIC_TIMER_VECTOR, &__irq_stub_apic_timer as *const _ as u64),
+        (APIC_SPURIOUS_VECTOR, &__irq_stub_apic_spurious as *const _ as u64),
     ];
     unsafe { dbg(b'1'); }
     // Force the linker to keep the sentinel alive.
@@ -250,7 +260,7 @@ pub unsafe fn idt_init() {
     // Leave IF=0: the caller enables interrupts after kernel init.
 }
 
-unsafe fn enable_syscall_instruction() {
+pub unsafe fn enable_syscall_instruction() {
     const EFER: u32 = 0xc000_0080;
     const STAR: u32 = 0xc000_0081;
     const LSTAR: u32 = 0xc000_0082;
