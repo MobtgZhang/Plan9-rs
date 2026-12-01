@@ -167,10 +167,6 @@ def check_boot(arch, shell, qmp, output_dir):
         raise RuntimeError("UEFI menu did not accept the verbose boot selection")
     if FRAMEBUFFER_MARKER not in boot or b"[console] cols=" not in boot:
         raise RuntimeError("kernel did not initialize the graphical console from the firmware framebuffer")
-    if arch == "x86-compat":
-        expected = len(qmp.call("query-cpus-fast"))
-        if f"AP(s) started, online={expected:08x}".encode() not in boot:
-            raise RuntimeError(f"IA32 boot did not bring all {expected} CPUs online")
 
     def shows_console(pixels):
         return pixels.count(b"\x00\x00\x00") > len(pixels) // 6 and pixels.count(b"\xcc\xcc\xcc") > 100
@@ -197,10 +193,27 @@ def check_boot(arch, shell, qmp, output_dir):
     check_descriptor_device(shell)
     expect_line(shell, b"/bin/aux/procsmoke clock", b"clock-smoke-ok")
     expect_line(shell, b"/bin/aux/procsmoke semaphore", b"semaphore-smoke-ok")
+    expect_line(shell, b"/bin/aux/procsmoke segments", b"segments-smoke-ok")
     check_rc_and_processes(shell)
+    if kernel_arch(arch) == "x86_64":
+        check_amd64_smp(shell, qmp, boot)
     if arch == "mips64el":
         cpus = len(qmp.call("query-cpus-fast"))
         expect_line(shell, f"/bin/aux/procsmoke smp {cpus}".encode(), b"smp-smoke-ok")
+        if cpus > 1:
+            expect_line(shell, b"/bin/aux/procsmoke segments-smp", b"segments-smp-smoke-ok")
+
+
+def check_amd64_smp(shell, qmp, boot):
+    cpus = len(qmp.call("query-cpus-fast"))
+    if cpus > 1:
+        if f"AP(s) started, online={cpus:08x}".encode() not in boot:
+            raise RuntimeError(f"AMD64 boot did not bring all {cpus} CPUs online")
+        if b"TLB shootdown acknowledged by all online APs" not in boot:
+            raise RuntimeError("AMD64 APs did not acknowledge the startup TLB shootdown")
+        expect_line(shell, f"/bin/aux/procsmoke smp {cpus}".encode(), b"smp-smoke-ok")
+        expect_line(shell, b"/bin/aux/procsmoke segments-smp", b"segments-smp-smoke-ok")
+    return cpus
 
 
 def check_panic(shell, qmp, arch, cpu_service, dump=False):
@@ -1254,7 +1267,7 @@ def check_native_utilities(shell):
     print("AMD64: the upstream 9front cat, ls, pwd and rc executables passed")
 
 
-def check_native_abi(shell, arch, upstream_echo=None, upstream_utilities=None):
+def check_native_abi(shell, arch, upstream_echo=None, upstream_utilities=None, cpus=1):
     target = kernel_arch(arch)
     builds = {
         "x86": ("386", ["as", "--32"], ["ld", "-m", "elf_i386"], "objcopy"),
@@ -1314,6 +1327,8 @@ def check_native_abi(shell, arch, upstream_echo=None, upstream_utilities=None):
             if output != [b"native-plan9-ok", b"native-exec-elf-ok"]:
                 raise RuntimeError(f"unexpected native Plan 9 executable output: {output!r}")
             if target == "x86_64":
+                if cpus > 1:
+                    expect_line(shell, b"/bin/aux/procsmoke tlb", b"smp-tlb-smoke-ok")
                 expect_line(shell, b"! test -e /env/native_orclose && echo env-clunk-ok", b"env-clunk-ok")
                 expect_line(shell, b"/tmp/native/native-smoke badp || echo $status", b"invalid exit string")
                 expect_line(shell, b"/tmp/native/native-smoke long || echo $status", b"X" * 127)
@@ -2390,6 +2405,21 @@ def check_open_firmware(arch, shell, qmp, scratch, native_abi=False, upstream_ec
     boot = shell.read_prompt(30)
     if b"[kstart] switching to user mode" not in boot:
         raise RuntimeError(f"{arch} did not enter the shared kernel and start init")
+    if arch == "sparc64":
+        devices = re.findall(rb"\[pci\] bus=([0-9a-f]+).*?vendor=([0-9a-f]+) device=([0-9a-f]+)", boot)
+        if (b"00000000", b"0000108e", b"0000a000") not in devices or not any(
+                bus != b"00000000" and vendor == b"00001095" and device == b"00000646"
+                for bus, vendor, device in devices):
+            raise RuntimeError(f"missing sun4u Sabre host bridge or IDE device behind Simba: {devices!r}")
+        expect_line(shell, b"/bin/aux/procsmoke pci", b"pci-smoke-ok")
+        ide = next((match for match in re.finditer(
+            rb"\[pci\] bus=([0-9a-f]+) dev=([0-9a-f]+) func=([0-9a-f]+) vendor=00001095 device=00000646", boot)), None)
+        if ide is None:
+            raise RuntimeError("missing CMD646 PCI address")
+        ide_path = b"'#$'/pci/" + b".".join(str(int(value, 16)).encode() for value in ide.groups())
+        listing = shell.command(b"cat " + ide_path + b"ctl")
+        if not re.search(rb"01\.01\.[0-9a-f]{2} 1095/0646\s+[0-9]+(?: \d+:[0-9a-f]+ [1-9]\d*)+\r*\n", listing):
+            raise RuntimeError(f"missing CMD646 PCI BAR resources: {listing!r}")
     expect_line(shell, b"/bin/uname", b"Plan9 plan9rs 1.0 " + platform)
     expect_line(shell, b"echo $cputype $objtype", platform + b" " + platform)
     expect_line(shell, b"echo open-firmware > /tmp/ofboot; cat /tmp/ofboot", b"open-firmware")
@@ -2397,6 +2427,7 @@ def check_open_firmware(arch, shell, qmp, scratch, native_abi=False, upstream_ec
     expect_line(shell, b"/bin/aux/procsmoke clock", b"clock-smoke-ok")
     expect_line(shell, b"/bin/aux/procsmoke semaphore", b"semaphore-smoke-ok")
     expect_line(shell, b"/bin/aux/procsmoke descriptor-exec", b"descriptor-exec-smoke-ok")
+    expect_line(shell, b"/bin/aux/procsmoke segments", b"segments-smoke-ok")
     check_descriptor_device(shell)
     expect_line(shell, b"/bin/aux/procsmoke " + platform, platform + b" process checks passed", timeout=45)
     if native_abi:
@@ -2566,9 +2597,11 @@ def run_qemu(args, qemu, qmp_path, peer, guest, workers, log, selector, sock):
                     wait_for_dhcp(shell)
                     check_9p_mount(shell)
                 elif args.native_abi:
-                    shell.read_prompt(90)
+                    boot = shell.read_prompt(90)
+                    cpus = check_amd64_smp(shell, qmp, boot) if kernel_arch(args.arch) == "x86_64" else 1
+                    expect_line(shell, b"/bin/aux/procsmoke segments", b"segments-smoke-ok")
                     wait_for_dhcp(shell)
-                    check_native_abi(shell, args.arch, args.native_plan9_echo, args.native_plan9_utilities)
+                    check_native_abi(shell, args.arch, args.native_plan9_echo, args.native_plan9_utilities, cpus)
                     expect_line(shell, b"/bin/aux/procsmoke clock", b"clock-smoke-ok")
                 elif args.panic or args.dump:
                     check_panic(shell, qmp, args.arch, args.cpu_service, args.dump)

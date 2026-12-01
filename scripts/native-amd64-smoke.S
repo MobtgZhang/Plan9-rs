@@ -21,6 +21,8 @@
     je exit_invalid
     cmpl $0x63657865, (%r13)
     je after_native_exec
+    cmpl $0x73626c74, (%r13)
+    je tlb_shootdown
     cmpl $0x64677261, (%r13)
     jne fail
     cmpb $0, 4(%r13)
@@ -422,6 +424,114 @@ exit_quoted:
     movq %rax, 8(%rsp)
     call9 8
     jmp fail
+
+tlb_shootdown:
+    leaq tlb_phase(%rip), %rbx
+    subq $96, %rsp
+    rdtscp
+    testl %ecx, %ecx
+    jne fail
+    movq $0, 8(%rsp)
+    leaq shared_name(%rip), %rax
+    movq %rax, 16(%rsp)
+    movq $0, 24(%rsp)
+    movq $8192, 32(%rsp)
+    call9 30
+    testq %rax, %rax
+    jle fail
+    movq %rax, %r15
+    movq $0x1234, (%r15)
+    movq $0, 4096(%r15)
+    movq $48, 8(%rsp)
+    call9 19
+    testq %rax, %rax
+    js fail
+    jz tlb_remote
+    movq %rax, %r14
+    leaq tlb_proc_path(%rip), %rsi
+    leaq 48(%rsp), %rdi
+    movl $21, %ecx
+    rep movsb
+    leaq 63(%rsp), %rdi
+    movl $10, %ecx
+    movl $10, %r8d
+tlb_pid_digit:
+    xorl %edx, %edx
+    divl %r8d
+    addb $'0', %dl
+    movb %dl, (%rdi)
+    decq %rdi
+    loop tlb_pid_digit
+    leaq 48(%rsp), %rax
+    movq %rax, 8(%rsp)
+    movq $1, 16(%rsp)
+    call9 14
+    testq %rax, %rax
+    js fail
+    movq %rax, 8(%rsp)
+    leaq tlb_wire(%rip), %rax
+    movq %rax, 16(%rsp)
+    movq $7, 24(%rsp)
+    movq $-1, 32(%rsp)
+    call9 51
+    cmpq $7, %rax
+    jne fail
+    call9 4
+tlb_wait_remote:
+    pause
+    cmpq $1, 4096(%r15)
+    jne tlb_wait_remote
+    movq %r15, 8(%rsp)
+    movq $4096, 16(%rsp)
+    call9 32
+    testq %rax, %rax
+    jne fail
+    movq $2, 4096(%r15)
+    leaq 0x400010, %rax
+    movq %rax, 8(%rsp)
+    call9 36
+    cmpq %r14, %rax
+    jne fail
+    cmpq $3, 4096(%r15)
+    jne fail
+    movq $1, 8(%rsp)
+    leaq tlb_success(%rip), %rax
+    movq %rax, 16(%rsp)
+    movq $tlb_success_len, 24(%rsp)
+    movq $-1, 32(%rsp)
+    call9 51
+    cmpq $tlb_success_len, %rax
+    jne fail
+    jmp tlb_exit
+tlb_remote:
+    pause
+    rdtscp
+    cmpl $1, %ecx
+    jne tlb_remote
+    cmpq $0x1234, (%r15)
+    jne fail
+    movq $1, 4096(%r15)
+tlb_wait_free:
+    pause
+    cmpq $2, 4096(%r15)
+    jne tlb_wait_free
+    cmpq $0, (%r15)
+    jne fail
+    movq $3, 4096(%r15)
+tlb_exit:
+    movq $0, 8(%rsp)
+    call9 8
+    jmp fail
+
+tlb_phase:
+    .asciz "native AMD64 across-CPU segfree failed\n"
+tlb_proc_path:
+    .asciz "/proc/0000000000/ctl"
+tlb_wire:
+    .ascii "wired 1"
+tlb_success:
+    .ascii "smp-tlb-smoke-ok\n"
+    .set tlb_success_len, . - tlb_success
 
 after_native_exec:
     subq $64, %rsp

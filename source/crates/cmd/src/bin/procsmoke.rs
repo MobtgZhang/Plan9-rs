@@ -2,7 +2,7 @@
 #![no_main]
 #![cfg_attr(any(target_arch = "mips64", target_arch = "sparc64"), feature(asm_experimental_arch))]
 
-use cmd::syscall::{self, EINTR, RFCFDG, RFFDG, RFNOWAIT, RFPROC};
+use cmd::syscall::{self, EINTR, RFCFDG, RFFDG, RFMEM, RFNOWAIT, RFPROC};
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -43,6 +43,7 @@ const ENTRY_REGISTER: usize = 12;
 static ASYNC_NOTES: AtomicU64 = AtomicU64::new(0);
 static DEADLINE_NOTES: AtomicU64 = AtomicU64::new(0);
 static CLOSED_PIPE_NOTES: AtomicU64 = AtomicU64::new(0);
+static SHARED_DATA: AtomicU64 = AtomicU64::new(1);
 
 fn check(condition: bool, message: &str) {
     if !condition {
@@ -50,6 +51,35 @@ fn check(condition: bool, message: &str) {
         syscall::write_all(2, b"\n");
         syscall::exits(message);
     }
+}
+
+fn check_pci() {
+    let ctl = syscall::open(b"#$/pci/0.0.0ctl\0".as_ptr(), 0);
+    let raw = syscall::open(b"#$/pci/0.0.0raw\0".as_ptr(), 0);
+    check(ctl >= 0 && raw >= 0, "open the host bridge PCI control and configuration files");
+    let mut text = [0; 256];
+    let size = syscall::read(ctl, text.as_mut_ptr(), text.len());
+    check(size > 0, "read PCI control report");
+    let mut fields = core::str::from_utf8(&text[..size as usize]).unwrap().split_ascii_whitespace();
+    check(fields.next() == Some("06.00.00"), "read the host bridge PCI class");
+    let ids = fields.next().and_then(|field| field.split_once('/')).unwrap();
+    let vendor = u16::from_str_radix(ids.0, 16).unwrap();
+    let device = u16::from_str_radix(ids.1, 16).unwrap();
+    let [vendor_lo, vendor_hi] = vendor.to_le_bytes();
+    let [device_lo, device_hi] = device.to_le_bytes();
+    let expected = [vendor_lo, vendor_hi, device_lo, device_hi];
+    let mut config = [0; 256];
+    check(syscall::read(raw, config.as_mut_ptr(), 4) == 4 && config[..4] == expected,
+        "read the aligned PCI vendor and device IDs");
+    check(syscall::seek(raw, 2, 0) == 2 && syscall::read(raw, config.as_mut_ptr(), 2) == 2
+        && config[..2] == expected[2..], "read the aligned PCI device ID");
+    check(syscall::seek(raw, 1, 0) == 1 && syscall::read(raw, config.as_mut_ptr(), 3) == 3
+        && config[..3] == expected[1..], "read unaligned PCI config bytes");
+    check(syscall::seek(raw, 255, 0) == 255 && syscall::read(raw, config.as_mut_ptr(), 4) == 1
+        && syscall::read(raw, config.as_mut_ptr(), 4) == 0, "stop at the PCI configuration limit");
+    check(syscall::write(raw, config.as_ptr(), 1) < 0, "deny writes through a read-only PCI descriptor");
+    syscall::close(raw);
+    syscall::close(ctl);
 }
 
 fn clock_sample(fd: i64) -> [u64; 4] {
@@ -2333,6 +2363,126 @@ fn check_orphan() {
     check(!ctl(orphan, b"waitstop"), "orphan no longer exists in proc");
 }
 
+const SEGMENT_PAGE: u64 = if cfg!(target_arch = "sparc64") { 8192 } else { 4096 };
+
+fn attach_segment(kind: u64, address: u64, size: u64) -> u64 {
+    let result = unsafe { syscall::syscall4(syscall::SYS_SEGATTACH, kind, address, size, u64::MAX) };
+    check(result != 0 && !(-4095..0).contains(&result), "attach anonymous segment");
+    result as usize as u64
+}
+
+fn check_segments() {
+    let base = attach_segment(3, 0, 2 * SEGMENT_PAGE);
+    let page = base as *mut u8;
+    check(unsafe { page.read_volatile() } == 0, "read zero-filled anonymous page");
+    unsafe { page.write_volatile(0xa5) };
+    check(unsafe { syscall::syscall4(syscall::SYS_SEGATTACH, 3, base, SEGMENT_PAGE, u64::MAX) } == -10,
+        "reject overlapping segments");
+    check(unsafe { syscall::syscall2(syscall::SYS_SEGBRK, base, base + SEGMENT_PAGE) } == 0,
+        "shrink fresh attached segment");
+    check(unsafe { syscall::syscall2(syscall::SYS_SEGBRK, base, base + 2 * SEGMENT_PAGE) } == 0,
+        "grow attached segment");
+    let mut pipe = [-1; 2];
+    check(syscall::pipe(&mut pipe) == 0, "create segment test pipe");
+    let second = (base + SEGMENT_PAGE) as *mut u8;
+    check(syscall::write(pipe[1], [0x53].as_ptr(), 1) == 1 && syscall::read(pipe[0], second, 1) == 1,
+        "fault in segment page through syscall buffer");
+    syscall::close(pipe[0]);
+    syscall::close(pipe[1]);
+    check(unsafe { second.read_volatile() } == 0x53, "read data copied into attached page");
+    let child = syscall::fork();
+    check(child >= 0, "fork with private segment");
+    if child == 0 {
+        check(unsafe { page.read_volatile() } == 0xa5, "inherit private segment contents");
+        unsafe { page.write_volatile(0x7d) };
+        syscall::exit(0);
+    }
+    check(syscall::wait(child as i32) == 0 && unsafe { page.read_volatile() } == 0xa5,
+        "isolate private segment writes across fork");
+    check(unsafe { syscall::syscall2(syscall::SYS_SEGFREE, base, SEGMENT_PAGE) } == 0,
+        "free attached page");
+    check(unsafe { page.read_volatile() } == 0, "reload freed page as zero");
+    check(unsafe { syscall::syscall2(syscall::SYS_SEGBRK, base, base + SEGMENT_PAGE) } == 0,
+        "shrink attached segment");
+    check(unsafe { syscall::syscall2(syscall::SYS_SEGBRK, base, base + 2 * SEGMENT_PAGE) } == 0
+        && unsafe { second.read_volatile() } == 0, "regrow segment with a fresh page");
+    check(unsafe { syscall::syscall1(syscall::SYS_SEGDETACH, base) } == 0,
+        "detach anonymous segment");
+    check(unsafe { syscall::syscall2(syscall::SYS_SEGFLUSH, base, SEGMENT_PAGE) } == -10,
+        "reject a detached segment");
+    check(attach_segment(3, base, SEGMENT_PAGE) == base && unsafe { page.read_volatile() } == 0,
+        "reuse detached segment address without exposing old contents");
+
+    let stack_marker = AtomicU64::new(3);
+    let child = syscall::rfork(RFPROC | RFMEM);
+    check(child >= 0, "rfork with shared ELF data and anonymous segment");
+    if child == 0 {
+        SHARED_DATA.store(2, Ordering::Release);
+        stack_marker.store(4, Ordering::Release);
+        unsafe { page.write_volatile(0x45) };
+        syscall::exit(0);
+    }
+    check(syscall::wait(child as i32) == 0 && SHARED_DATA.load(Ordering::Acquire) == 2
+        && unsafe { page.read_volatile() } == 0x45, "RFMEM shares ELF data and anonymous pages");
+    check(stack_marker.load(Ordering::Acquire) == 3, "RFMEM gives each process a private stack");
+
+    let child = syscall::fork();
+    check(child >= 0, "fork for segment close-on-exec test");
+    if child == 0 {
+        let mut address = [0; 17];
+        for (index, digit) in address[..16].iter_mut().rev().enumerate() {
+            *digit = b"0123456789abcdef"[((base >> (4 * index)) & 15) as usize];
+        }
+        let path = b"/bin/aux/procsmoke\0";
+        let argv = [path.as_ptr(), c"segment-after-exec".as_ptr().cast(), address.as_ptr(), core::ptr::null()];
+        syscall::exec(path.as_ptr(), argv.as_ptr());
+        syscall::exits("exec segment close-on-exec test failed");
+    }
+    check(syscall::wait(child as i32) == 0 && unsafe { page.read_volatile() } == 0x45,
+        "exec drops the child's attachment and leaves the parent's mapping intact");
+
+    #[cfg(target_arch = "loongarch64")]
+    check_broken_child(|| unsafe {
+        let page = attach_segment(3, 0, SEGMENT_PAGE) as *mut u32;
+        page.write_volatile(0x4c00_0020);
+        core::arch::asm!("jirl $ra, {page}, 0", page = in(reg) page, clobber_abi("C"));
+    }, b"sys: trap: fault execute", false);
+}
+
+#[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
+fn check_shared_segment_shootdown() {
+    check(ctl(syscall::getpid(), b"wired 0"), "wire freeing process to CPU 0");
+    let base = attach_segment(5, 0, 3 * SEGMENT_PAGE);
+    let control = unsafe { AtomicU64::from_ptr((base + 2 * SEGMENT_PAGE) as *mut u64) };
+    let page = base as *mut u8;
+    unsafe { page.write_volatile(0x72) };
+    control.store(0, Ordering::Release);
+    let mut pipe = [-1; 2];
+    check(syscall::pipe(&mut pipe) == 0, "create remote TLB test pipe");
+    let child = syscall::fork();
+    check(child >= 0, "fork with shared segment");
+    if child == 0 {
+        syscall::close(pipe[0]);
+        check(ctl(syscall::getpid(), b"wired 1") && current_cpu() == 1, "wire TLB reader to CPU 1");
+        check(unsafe { page.read_volatile() } == 0x72, "warm the remote TLB with shared data");
+        syscall::write_all(pipe[1], &[1]);
+        while control.load(Ordering::Acquire) == 0 {
+            core::hint::spin_loop();
+        }
+        check(unsafe { page.read_volatile() } == 0, "remote CPU reloads the freed shared page");
+        syscall::exit(0);
+    }
+    syscall::close(pipe[1]);
+    let mut ready = 0;
+    check(syscall::read(pipe[0], &mut ready, 1) == 1 && ready == 1, "remote TLB reader is ready");
+    syscall::close(pipe[0]);
+    check(unsafe { syscall::syscall2(syscall::SYS_SEGFREE, base, SEGMENT_PAGE) } == 0,
+        "free shared page after remote invalidation");
+    control.store(1, Ordering::Release);
+    check(syscall::wait(child as i32) == 0, "reap remote TLB reader");
+    check(unsafe { page.read_volatile() } == 0, "both processes see the replacement page");
+}
+
 #[cfg(target_arch = "mips64")]
 fn current_cpu() -> usize {
     let id;
@@ -2346,7 +2496,17 @@ fn current_cpu() -> usize {
     id
 }
 
-#[cfg(target_arch = "mips64")]
+#[cfg(target_arch = "x86_64")]
+fn current_cpu() -> usize {
+    let id: u32;
+    unsafe {
+        core::arch::asm!("rdtscp", out("eax") _, out("edx") _, out("ecx") id,
+            options(nomem, nostack));
+    }
+    id as usize
+}
+
+#[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
 fn check_smp(cpus: usize) -> ! {
     check((1..=16).contains(&cpus), "invalid SMP test CPU count");
     let mut pipe = [-1; 2];
@@ -2390,9 +2550,36 @@ fn check_smp(cpus: usize) -> ! {
 #[no_mangle]
 pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
     match cmd::arg(argc as usize, argv as *const *const u8, 1) {
-        #[cfg(target_arch = "mips64")]
+        Some("segments") => {
+            check_segments();
+            cmd::outln("segments-smoke-ok");
+        }
+        Some("segment-after-exec") => {
+            let base = cmd::arg(argc as usize, argv as *const *const u8, 2)
+                .and_then(|address| u64::from_str_radix(address, 16).ok())
+                .unwrap_or_else(|| syscall::exits("missing segment test address"));
+            check(unsafe { syscall::syscall2(syscall::SYS_SEGFLUSH, base, SEGMENT_PAGE) } == -10,
+                "exec removes close-on-exec segment metadata");
+            check(attach_segment(3, base, SEGMENT_PAGE) == base
+                && unsafe { (base as *const u8).read_volatile() } == 0,
+                "exec allows the previous segment address to be reused without exposing old contents");
+        }
+        #[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
+        Some("segments-smp") => {
+            check_shared_segment_shootdown();
+            cmd::outln("segments-smp-smoke-ok");
+        }
+        #[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
         Some("smp") => check_smp(cmd::arg(argc as usize, argv as *const *const u8, 2)
             .and_then(|arg| arg.parse().ok()).unwrap_or(0)),
+        #[cfg(target_arch = "x86_64")]
+        Some("tlb") => {
+            check(ctl(syscall::getpid(), b"wired 0"), "wire the TLB test to CPU 0");
+            let path = b"/tmp/native/native-smoke\0";
+            let args = [path.as_ptr(), b"tlbs\0".as_ptr(), core::ptr::null()];
+            syscall::exec(path.as_ptr(), args.as_ptr());
+            syscall::exits("exec native TLB test failed");
+        }
         Some("hang-again") => exec_self(b"hang-done\0"),
         Some("hang-done") => exec_self(b"exit\0"),
         Some("exit") => syscall::exit(0),
@@ -2418,6 +2605,11 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
         }
         Some("errstr") => check_errstr(),
         Some("clock") => check_clock(),
+        Some("pci") => {
+            check_pci();
+            cmd::outln("pci-smoke-ok");
+            syscall::exit(0);
+        }
         Some("rendezvous") => check_rendezvous(),
         Some("semaphore") => check_semaphore(),
         Some("bad-exec") if argc == 3 => check_bad_exec(unsafe { *(argv as *const *const u8).add(2) }),
