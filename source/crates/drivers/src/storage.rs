@@ -205,9 +205,13 @@ pub struct AtaChannel {
 impl AtaChannel {
     /// Create primary channel (bus 0)
     pub fn primary() -> Self {
+        Self::new(ata_reg::ATA_DATA, ata_reg::ATA_CTRL)
+    }
+
+    pub fn new(base: u16, ctrl: u16) -> Self {
         Self {
-            base: ata_reg::ATA_DATA,
-            ctrl: ata_reg::ATA_CTRL,
+            base,
+            ctrl,
             bmide: 0,
             n_ien: false,
             devices: [AtaDevice::default(), AtaDevice::default()],
@@ -248,6 +252,15 @@ impl AtaChannel {
         }
     }
 
+    fn write_register(&self, register: u16, value: u8) {
+        plan9_arch::hal::outb(self.base + (register - ata_reg::ATA_DATA), value);
+    }
+
+    pub fn disable_interrupts(&mut self) {
+        plan9_arch::hal::outb(self.ctrl, 2);
+        self.n_ien = true;
+    }
+
     /// Read ATA status register
     pub fn status(&self) -> u8 {
         plan9_arch::hal::inb(self.base + 7)
@@ -264,8 +277,13 @@ impl AtaChannel {
         // The actual timing would use clock_gettime or similar
         for _ in 0..timeout_ms {
             let status = self.alt_status();
-            if status & ata_reg::ATA_SR_BSY == 0 && status & ata_reg::ATA_SR_DRQ != 0 {
-                return Ok(());
+            if status & ata_reg::ATA_SR_BSY == 0 {
+                if status & (ata_reg::ATA_SR_ERR | ata_reg::ATA_SR_DF) != 0 {
+                    return Err(Error::Eio);
+                }
+                if status & ata_reg::ATA_SR_DRQ != 0 {
+                    return Ok(());
+                }
             }
         }
         Err(Error::Eio)
@@ -285,7 +303,8 @@ impl AtaChannel {
     /// Select device (master/slave)
     pub fn select(&mut self, slave: bool) {
         let devsel: u8 = if slave { 0xB0 } else { 0xA0 };
-        plan9_arch::hal::outb(ata_reg::ATA_HDDEVSEL, devsel);
+        self.write_register(ata_reg::ATA_HDDEVSEL, devsel);
+        self.selected_slave = slave;
         plan9_arch::hal::wait();
     }
 
@@ -294,11 +313,11 @@ impl AtaChannel {
         self.select(slave);
 
         // Send IDENTIFY command
-        plan9_arch::hal::outb(ata_reg::ATA_SECCOUNT0, 0);
-        plan9_arch::hal::outb(ata_reg::ATA_LBA0, 0);
-        plan9_arch::hal::outb(ata_reg::ATA_LBA1, 0);
-        plan9_arch::hal::outb(ata_reg::ATA_LBA2, 0);
-        plan9_arch::hal::outb(ata_reg::ATA_COMMAND, ata_reg::ATA_CMD_IDENTIFY);
+        self.write_register(ata_reg::ATA_SECCOUNT0, 0);
+        self.write_register(ata_reg::ATA_LBA0, 0);
+        self.write_register(ata_reg::ATA_LBA1, 0);
+        self.write_register(ata_reg::ATA_LBA2, 0);
+        self.write_register(ata_reg::ATA_COMMAND, ata_reg::ATA_CMD_IDENTIFY);
 
         // Check if device exists
         let status = self.status();
@@ -319,6 +338,13 @@ impl AtaChannel {
         let identify_data = self.read_buffer(256);
         device.block_size = 512;
         device.sectors = u64::from(identify_data[60]) | (u64::from(identify_data[61]) << 16);
+        if identify_data[83] & 0xc400 == 0x4400 {
+            let capacity = u64::from(identify_data[100]) | (u64::from(identify_data[101]) << 16)
+                | (u64::from(identify_data[102]) << 32) | (u64::from(identify_data[103]) << 48);
+            if capacity != 0 {
+                device.sectors = capacity;
+            }
+        }
 
         // Parse model string (word-swapped 16-bit chars)
         for i in 0..20 {
@@ -363,6 +389,32 @@ impl AtaChannel {
         buf
     }
 
+    fn start_transfer(&mut self, slave: bool, lba: u64, count: u8, write: bool) -> Result<bool> {
+        let end = lba.checked_add(u64::from(count)).filter(|&end| end <= 1 << 48).ok_or(Error::Einval)?;
+        let extended = end > 1 << 28;
+        self.select(slave);
+        let device = 0xe0 | (u8::from(slave) << 4) | if extended { 0 } else { (lba >> 24) as u8 };
+        self.write_register(ata_reg::ATA_HDDEVSEL, device);
+        if extended {
+            self.write_register(ata_reg::ATA_SECCOUNT0, 0);
+            self.write_register(ata_reg::ATA_LBA0, (lba >> 24) as u8);
+            self.write_register(ata_reg::ATA_LBA1, (lba >> 32) as u8);
+            self.write_register(ata_reg::ATA_LBA2, (lba >> 40) as u8);
+        }
+        self.write_register(ata_reg::ATA_SECCOUNT0, count);
+        self.write_register(ata_reg::ATA_LBA0, lba as u8);
+        self.write_register(ata_reg::ATA_LBA1, (lba >> 8) as u8);
+        self.write_register(ata_reg::ATA_LBA2, (lba >> 16) as u8);
+        let command = match (write, extended) {
+            (false, false) => ata_reg::ATA_CMD_READ,
+            (false, true) => ata_reg::ATA_CMD_READ_EXT,
+            (true, false) => ata_reg::ATA_CMD_WRITE,
+            (true, true) => ata_reg::ATA_CMD_WRITE_EXT,
+        };
+        self.write_register(ata_reg::ATA_COMMAND, command);
+        Ok(extended)
+    }
+
     /// Read sectors using PIO
     pub fn read_sectors(
         &mut self,
@@ -381,19 +433,7 @@ impl AtaChannel {
             return Err(Error::Einval);
         }
 
-        self.select(slave);
-
-        // Set LBA mode
-        plan9_arch::hal::outb(ata_reg::ATA_SECCOUNT0, count);
-        plan9_arch::hal::outb(ata_reg::ATA_LBA0, lba as u8);
-        plan9_arch::hal::outb(ata_reg::ATA_LBA1, (lba >> 8) as u8);
-        plan9_arch::hal::outb(ata_reg::ATA_LBA2, (lba >> 16) as u8);
-        // Set LBA48 bit and device select
-        let device_reg = 0x40 | if slave { 0x10 } else { 0x00 } | ((lba >> 24) & 0x0F) as u8;
-        plan9_arch::hal::outb(ata_reg::ATA_HDDEVSEL, device_reg);
-
-        // Send read command
-        plan9_arch::hal::outb(ata_reg::ATA_COMMAND, ata_reg::ATA_CMD_READ_EXT);
+        self.start_transfer(slave, lba, count, false)?;
 
         // Read data
         let mut total = 0;
@@ -433,24 +473,13 @@ impl AtaChannel {
             return Err(Error::Einval);
         }
 
-        self.select(slave);
-
-        // Set LBA mode
-        plan9_arch::hal::outb(ata_reg::ATA_SECCOUNT0, count);
-        plan9_arch::hal::outb(ata_reg::ATA_LBA0, lba as u8);
-        plan9_arch::hal::outb(ata_reg::ATA_LBA1, (lba >> 8) as u8);
-        plan9_arch::hal::outb(ata_reg::ATA_LBA2, (lba >> 16) as u8);
-        let device_reg = 0x40 | if slave { 0x10 } else { 0x00 } | ((lba >> 24) & 0x0F) as u8;
-        plan9_arch::hal::outb(ata_reg::ATA_HDDEVSEL, device_reg);
-
-        // Send write command
-        plan9_arch::hal::outb(ata_reg::ATA_COMMAND, ata_reg::ATA_CMD_WRITE_EXT);
+        let extended = self.start_transfer(slave, lba, count, true)?;
 
         // Write data
         let mut total = 0;
         for _ in 0..sectors {
             // Wait for device ready
-            self.poll_not_busy(5000)?;
+            self.wait_ready(5000)?;
 
             // Write 256 words (512 bytes)
             for _i in 0..256 {
@@ -461,8 +490,16 @@ impl AtaChannel {
         }
 
         // Send flush command
-        plan9_arch::hal::outb(ata_reg::ATA_COMMAND, ata_reg::ATA_CMD_FLUSH_EXT);
-        self.poll_not_busy(5000)?;
+        let status = self.poll_not_busy(5000)?;
+        if status & (ata_reg::ATA_SR_ERR | ata_reg::ATA_SR_DF) != 0 {
+            return Err(Error::Eio);
+        }
+        let command = if extended { ata_reg::ATA_CMD_FLUSH_EXT } else { ata_reg::ATA_CMD_FLUSH };
+        self.write_register(ata_reg::ATA_COMMAND, command);
+        let status = self.poll_not_busy(5000)?;
+        if status & (ata_reg::ATA_SR_ERR | ata_reg::ATA_SR_DF) != 0 {
+            return Err(Error::Eio);
+        }
 
         Ok(total)
     }

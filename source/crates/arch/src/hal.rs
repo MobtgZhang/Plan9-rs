@@ -146,23 +146,25 @@ pub mod io {
     pub use crate::x86_64::{inb, inl, inw, io_delay, outb, outl, outw, wait};
     #[cfg(target_arch = "x86")]
     pub use crate::i386::cpu::{inb, inl, inw, io_delay, outb, outl, outw, wait};
+    #[cfg(target_arch = "sparc64")]
+    pub use crate::sparc64::io::{inb, inw, outb, outw};
 
     /// Port I/O does not exist on MMIO-only architectures; these stubs
     /// trap loudly so that accidental x86 device code on other targets
     /// is caught immediately.
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "sparc64")))]
     pub fn inb(_port: u16) -> u8 {
         panic!("io::inb called on a non-port-I/O architecture")
     }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "sparc64")))]
     pub fn outb(_port: u16, _val: u8) {
         panic!("io::outb called on a non-port-I/O architecture")
     }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "sparc64")))]
     pub fn inw(_port: u16) -> u16 {
         panic!("io::inw called on a non-port-I/O architecture")
     }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "sparc64")))]
     pub fn outw(_port: u16, _val: u16) {
         panic!("io::outw called on a non-port-I/O architecture")
     }

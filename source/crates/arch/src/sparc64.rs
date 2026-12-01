@@ -37,3 +37,4 @@ pub fn early_init() {
 }
 
 pub fn paging_init() {}
+pub mod io;
