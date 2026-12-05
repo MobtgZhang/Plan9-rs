@@ -16,6 +16,34 @@ static BARS: Spinlock<BTreeMap<u64, [PciBarResource; 6]>> = Spinlock::new(BTreeM
 
 pub struct PciDev;
 
+pub(crate) fn virtio_mmio(bars: &[PciBarResource; 6], base: u64, length: u32) -> Option<u64> {
+    let length = u64::from(length);
+    let end = base.checked_add(length)?;
+    if length == 0 || !bars.iter().filter_map(|bar| bar.memory_range(16)).any(|(start, size)| {
+        start <= base && end <= start + size
+    }) {
+        return None;
+    }
+    #[cfg(target_arch = "sparc64")]
+    return crate::sparc64::sabre::memory_address(base, length).map(|address| address.as_u64());
+    #[cfg(target_arch = "powerpc64")]
+    return crate::power64::pci::memory_address(base, length);
+    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+    {
+        let address = unsafe { crate::vm::map_phys_range(base, length) };
+        (!address.is_null()).then_some(address as u64)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        (end <= plan9_arch::aarch64::RAM_PHYS_BASE)
+            .then(|| pci::mmio_address(base))
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "sparc64", target_arch = "powerpc64")))]
+    {
+        (end <= (4u64 << 30)).then(|| pci::mmio_address(base))
+    }
+}
+
 fn path(bus: u8, device: u8, function: u8) -> u64 {
     u64::from(bus) << 12 | u64::from(device) << 7 | u64::from(function) << 4
 }

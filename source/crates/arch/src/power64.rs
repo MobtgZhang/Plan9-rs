@@ -57,6 +57,33 @@ pub fn random_word() -> Result<u64, i64> {
     Err(H_BUSY)
 }
 
+pub fn set_dma_page(liobn: u32, address: u64, entry: u64) -> bool {
+    const H_PUT_TCE: u64 = 0x20;
+    hypercall(H_PUT_TCE, [u64::from(liobn), address, entry, 0]).0 == 0
+}
+
+/// # Safety
+/// `packet` must hold a valid, writable big-endian RTAS packet in real memory.
+pub unsafe fn qemu_rtas(packet: *mut u32) -> bool {
+    const QEMU_H_RTAS: u64 = 0xf000;
+    hypercall(QEMU_H_RTAS, [packet as u64, 0, 0, 0]).0 == 0
+}
+
+/// # Safety
+/// `address` must be mapped PCI MMIO supporting a naturally aligned access of `size` bytes.
+pub unsafe fn pci_mmio_read(address: u64, size: u64) -> u64 {
+    const H_LOGICAL_CI_LOAD: u64 = 0x3c;
+    let (status, [value, ..]) = hypercall(H_LOGICAL_CI_LOAD, [size, address, 0, 0]);
+    if status == 0 { value } else { u64::MAX }
+}
+
+/// # Safety
+/// `address` must be mapped PCI MMIO supporting a naturally aligned access of `size` bytes.
+pub unsafe fn pci_mmio_write(address: u64, size: u64, value: u64) {
+    const H_LOGICAL_CI_STORE: u64 = 0x40;
+    hypercall(H_LOGICAL_CI_STORE, [size, address, value, 0]);
+}
+
 pub(crate) fn hypercall(operation: u64, args: [u64; 4]) -> (i64, [u64; 3]) {
     let status: i64;
     let first: u64;

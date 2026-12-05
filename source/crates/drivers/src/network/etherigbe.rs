@@ -1,4 +1,4 @@
-//! Intel 82540EM, 82544GC and 82545EM Ethernet driver, corresponding to Plan 9 etherigbe.
+//! Intel 82540EM, 82544GC, 82545EM and 82574L Ethernet driver.
 
 use core::sync::atomic::{fence, Ordering};
 use plan9_common::error::{Error, Result};
@@ -55,9 +55,15 @@ pub mod e1000_reg {
 
     // Device control bits
     pub const E1000_CTRL_FD: u32 = 1 << 0;
+    pub const E1000_CTRL_MASTER_DISABLE: u32 = 1 << 2;
     pub const E1000_CTRL_LRST: u32 = 1 << 3;
     pub const E1000_CTRL_ASDE: u32 = 1 << 5;
     pub const E1000_CTRL_SLU: u32 = 1 << 6;
+    pub const E1000_CTRL_RST: u32 = 1 << 26;
+    pub const E1000_STATUS_MASTER_ENABLED: u32 = 1 << 19;
+    pub const E1000_EECD_AUTO_RD: u32 = 1 << 9;
+    pub const E1000_EXTCNF_MDIO_OWNERSHIP: u32 = 1 << 5;
+    pub const E1000_RAH_AV: u32 = 1 << 31;
 
     // Transmit control bits
     pub const E1000_TCTL_EN: u32 = 1 << 1;
@@ -123,6 +129,7 @@ pub struct E1000 {
     tx_pending: Option<usize>,
     rx_discard: bool,
     tx_buffer_bus: u64,
+    pcie_82574: bool,
 }
 
 // Raw descriptor pointers are safe to share only through the kernel's
@@ -148,7 +155,16 @@ impl E1000 {
             tx_pending: None,
             rx_discard: false,
             tx_buffer_bus: 0,
+            pcie_82574: false,
         }
+    }
+
+    pub fn new_82574(registers: PhysAddr) -> Self {
+        Self { pcie_82574: true, ..Self::new(registers) }
+    }
+
+    pub fn name(&self) -> &'static str {
+        if self.pcie_82574 { "e1000e" } else { "e1000" }
     }
 
     /// Read a 32-bit MMIO register.
@@ -163,8 +179,19 @@ impl E1000 {
             }
             value as u32
         }
-        #[cfg(not(target_arch = "sparc64"))]
-        u32::from_le(unsafe { core::ptr::read_volatile(address as *const u32) })
+        #[cfg(target_arch = "powerpc64")]
+        return u32::from_le(unsafe { plan9_arch::power64::pci_mmio_read(address, 4) } as u32);
+        #[cfg(not(any(target_arch = "sparc64", target_arch = "powerpc64")))]
+        {
+            let value = unsafe { core::ptr::read_volatile(address as *const u32) };
+            #[cfg(target_arch = "riscv64")]
+            plan9_arch::riscv64::cpu::fence_io();
+            #[cfg(target_arch = "loongarch64")]
+            plan9_arch::loongarch64::cpu::dbar();
+            #[cfg(target_arch = "mips64")]
+            plan9_arch::mips64::cpu::sync();
+            u32::from_le(value)
+        }
     }
 
     /// Write a 32-bit MMIO register.
@@ -175,8 +202,26 @@ impl E1000 {
             core::arch::asm!("sta {value}, [{address}] 0x1d",
                 address = in(reg) address, value = in(reg) u64::from(val), options(nostack, preserves_flags));
         }
-        #[cfg(not(target_arch = "sparc64"))]
-        unsafe { core::ptr::write_volatile(address as *mut u32, val.to_le()) }
+        #[cfg(target_arch = "powerpc64")]
+        unsafe { plan9_arch::power64::pci_mmio_write(address, 4, u64::from(val.to_le())) };
+        #[cfg(not(any(target_arch = "sparc64", target_arch = "powerpc64")))]
+        {
+            #[cfg(target_arch = "aarch64")]
+            plan9_arch::aarch64::cpu::dmb_sy();
+            #[cfg(target_arch = "riscv64")]
+            plan9_arch::riscv64::cpu::fence_io();
+            #[cfg(target_arch = "loongarch64")]
+            plan9_arch::loongarch64::cpu::dbar();
+            #[cfg(target_arch = "mips64")]
+            plan9_arch::mips64::cpu::sync();
+            unsafe { core::ptr::write_volatile(address as *mut u32, val.to_le()) };
+            #[cfg(target_arch = "riscv64")]
+            plan9_arch::riscv64::cpu::fence_io();
+            #[cfg(target_arch = "loongarch64")]
+            plan9_arch::loongarch64::cpu::dbar();
+            #[cfg(target_arch = "mips64")]
+            plan9_arch::mips64::cpu::sync();
+        }
     }
 
     /// Write a 64-bit MMIO register represented by two consecutive 32-bit
@@ -193,15 +238,81 @@ impl E1000 {
         let _ = self.read_reg(e1000_reg::E1000_STATUS);
     }
 
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "powerpc64"))]
+    pub fn reset_82574(&mut self) -> Result<()> {
+        use e1000_reg::*;
+        use plan9_arch::hal::timer::{frequency, ms_since_boot};
+
+        fn wait(timeout: u64, mut ready: impl FnMut() -> bool) -> Result<()> {
+            let start = ms_since_boot();
+            while !ready() {
+                if ms_since_boot().saturating_sub(start) >= timeout {
+                    return Err(Error::Eio);
+                }
+                core::hint::spin_loop();
+            }
+            Ok(())
+        }
+
+        fn delay(milliseconds: u64) {
+            let start = ms_since_boot();
+            while ms_since_boot().saturating_sub(start) <= milliseconds {
+                core::hint::spin_loop();
+            }
+        }
+
+        if !self.pcie_82574 {
+            return Ok(());
+        }
+        if frequency() < 1000 {
+            return Err(Error::Eio);
+        }
+        let control = self.read_reg(E1000_CTRL) | E1000_CTRL_MASTER_DISABLE;
+        self.write_reg(E1000_CTRL, control);
+        wait(100, || self.read_reg(E1000_STATUS) & E1000_STATUS_MASTER_ENABLED == 0)?;
+        self.stop();
+        delay(10);
+        let mut owns_mdio = false;
+        for _ in 0..10 {
+            let ext = self.read_reg(E1000_EXTCNF_CTRL);
+            self.write_reg(E1000_EXTCNF_CTRL, ext | E1000_EXTCNF_MDIO_OWNERSHIP);
+            if self.read_reg(E1000_EXTCNF_CTRL) & E1000_EXTCNF_MDIO_OWNERSHIP != 0 {
+                owns_mdio = true;
+                break;
+            }
+            delay(2);
+        }
+        if !owns_mdio {
+            return Err(Error::Eio);
+        }
+        self.write_reg(E1000_CTRL, control | E1000_CTRL_RST);
+        let reset = wait(100, || self.read_reg(E1000_CTRL) & E1000_CTRL_RST == 0);
+        let ext = self.read_reg(E1000_EXTCNF_CTRL);
+        self.write_reg(E1000_EXTCNF_CTRL, ext & !E1000_EXTCNF_MDIO_OWNERSHIP);
+        reset?;
+        wait(100, || self.read_reg(E1000_EECD) & E1000_EECD_AUTO_RD != 0)?;
+        delay(25);
+        if self.read_reg(E1000_RAH0) & E1000_RAH_AV == 0 {
+            return Err(Error::Eio);
+        }
+        let control = self.read_reg(E1000_CTRL) & !E1000_CTRL_MASTER_DISABLE;
+        self.write_reg(E1000_CTRL, control);
+        self.stop();
+        let _ = self.read_reg(E1000_ICR);
+        Ok(())
+    }
+
     /// Reset the NIC and configure its basic operating mode.
     pub fn init(&mut self) -> Result<()> {
         // Ask for a link reset.  QEMU's e1000e clears the LRST bit after the
         // reset completes; if the hardware does not implement it, the bounded
         // wait below simply continues with a normal configuration.
-        self.write_reg(e1000_reg::E1000_CTRL, e1000_reg::E1000_CTRL_LRST);
-        for _ in 0..2000 {
-            if self.read_reg(e1000_reg::E1000_CTRL) & e1000_reg::E1000_CTRL_LRST == 0 {
-                break;
+        if !self.pcie_82574 {
+            self.write_reg(e1000_reg::E1000_CTRL, e1000_reg::E1000_CTRL_LRST);
+            for _ in 0..2000 {
+                if self.read_reg(e1000_reg::E1000_CTRL) & e1000_reg::E1000_CTRL_LRST == 0 {
+                    break;
+                }
             }
         }
 

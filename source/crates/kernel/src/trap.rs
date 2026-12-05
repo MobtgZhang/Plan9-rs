@@ -1124,7 +1124,13 @@ pub unsafe extern "C" fn kernel_interrupt_from_user(vector: u64, registers: *con
     if scheduling {
         crate::smp::enter_kernel();
     }
-    if !local_timer {
+    let audio_irq = (35..48).contains(&vector) && crate::devaudio::interrupt((vector - 32) as u8);
+    if audio_irq {
+        if vector >= 40 {
+            crate::plan9_arch::hal::io::outb(0xa0, 0x20);
+        }
+        crate::plan9_arch::hal::io::outb(0x20, 0x20);
+    } else if !local_timer {
         handle_interrupt(vector as usize);
     }
 

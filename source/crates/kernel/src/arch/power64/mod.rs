@@ -3,6 +3,8 @@ use plan9_arch::power64::{cpu, mmu, switch_to_user, timer, uart};
 use crate::proc::{curproc, curproc_mut, SavedUserFrame};
 use crate::trap::{ExceptionFrame, SyscallFrame};
 
+pub(crate) mod pci;
+
 const DATA: u64 = 0x300;
 const DATA_SEGMENT: u64 = 0x380;
 const INSTRUCTION: u64 = 0x400;

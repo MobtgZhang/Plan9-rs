@@ -71,6 +71,43 @@ pub struct PciBarResource {
     pub size: u64,
 }
 
+impl PciBarResource {
+    pub fn memory_range(self, minimum: u64) -> Option<(u64, u64)> {
+        if self.raw & 1 != 0 || !matches!(self.raw & 6, 0 | 4)
+            || (self.raw & 6 == 0 && self.raw >> 32 != 0)
+            || !self.size.is_power_of_two() || self.size < minimum
+        {
+            return None;
+        }
+        let base = self.raw & !15;
+        if base == 0 || base & (self.size - 1) != 0 || base.checked_add(self.size).is_none() {
+            return None;
+        }
+        Some((base, self.size))
+    }
+}
+
+#[cfg(test)]
+mod bar_resource_tests {
+    use super::PciBarResource;
+
+    #[test]
+    fn accepts_aligned_memory_resources() {
+        assert_eq!(PciBarResource { raw: 0xfebf_0000, size: 4096 }.memory_range(256), Some((0xfebf_0000, 4096)));
+        assert_eq!(PciBarResource { raw: 0x1_0000_000c, size: 8192 }.memory_range(8192), Some((0x1_0000_0000, 8192)));
+    }
+
+    #[test]
+    fn rejects_unassigned_or_inconsistent_resources() {
+        for (raw, size) in [(0, 4096), (0xfebf_0001, 4096), (0xfebf_0006, 4096),
+            (0xfebf_0000, 0), (0xfebf_0000, 3072), (0xfebf_0010, 4096),
+            (0x1_0000_0000, 4096), (0xffff_ffff_ffff_f004, 4096)] {
+            assert_eq!(PciBarResource { raw, size }.memory_range(256), None);
+        }
+        assert_eq!(PciBarResource { raw: 0xfebf_0000, size: 4096 }.memory_range(8192), None);
+    }
+}
+
 impl PciDevice {
     pub fn probe_bars(&self) -> [PciBarResource; 6] {
         let mut bars = [PciBarResource::default(); 6];
@@ -295,13 +332,49 @@ pub fn pci_config_write(addr: PciConfigAddr, val: u32) {
 }
 
 #[cfg(target_arch = "powerpc64")]
-pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
-    let _ = addr.0;
-    u32::MAX
+static PSERIES_CONFIG: plan9_common::sync::Spinlock<Option<(u64, u8, u32, u32)>> =
+    plan9_common::sync::Spinlock::new(None);
+
+/// # Safety
+/// The tokens must identify the emulated pSeries RTAS PCI configuration calls.
+#[cfg(target_arch = "powerpc64")]
+pub unsafe fn configure_pseries(buid: u64, last_bus: u8, read_token: u32, write_token: u32) {
+    *PSERIES_CONFIG.lock() = Some((buid, last_bus, read_token, write_token));
 }
 
 #[cfg(target_arch = "powerpc64")]
-pub fn pci_config_write(_addr: PciConfigAddr, _val: u32) {}
+fn pseries_config(addr: PciConfigAddr, offset: u8, size: u32, value: Option<u32>) -> Option<u32> {
+    let host = PSERIES_CONFIG.lock();
+    let (buid, last_bus, read, write) = (*host)?;
+    if (addr.0 >> 16) as u8 > last_bus {
+        return None;
+    }
+    let address = addr.0 & 0x00ff_ffff | u32::from(offset);
+    let mut packet = [read, 4, 2, address, (buid >> 32) as u32, buid as u32, size, u32::MAX, u32::MAX];
+    let status = if let Some(value) = value {
+        packet[0] = write;
+        packet[1] = 5;
+        packet[2] = 1;
+        packet[7] = value;
+        8
+    } else {
+        7
+    };
+    if !unsafe { plan9_arch::power64::qemu_rtas(packet.as_mut_ptr()) } || packet[status] != 0 {
+        return None;
+    }
+    Some(packet[8])
+}
+
+#[cfg(target_arch = "powerpc64")]
+pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
+    pseries_config(addr, 0, 4, None).unwrap_or(u32::MAX)
+}
+
+#[cfg(target_arch = "powerpc64")]
+pub fn pci_config_write(addr: PciConfigAddr, val: u32) {
+    pseries_config(addr, 0, 4, Some(val));
+}
 
 /// Read PCI vendor/device ID
 pub fn pci_vendor_id(bus: u8, dev: u8, func: u8) -> u32 {
@@ -332,7 +405,7 @@ macro_rules! config_access {
                 value as $width
             }
             #[cfg(target_arch = "powerpc64")]
-            { let _ = (address, offset); <$width>::MAX }
+            { pseries_config(address, offset, size_of::<$width>() as u32, None).unwrap_or(u32::MAX) as $width }
         }
 
         pub fn $write(bus: u8, dev: u8, func: u8, reg: u8, value: $width) {
@@ -352,7 +425,7 @@ macro_rules! config_access {
                     value = in(reg) u64::from(value), options(nostack, preserves_flags));
             }
             #[cfg(target_arch = "powerpc64")]
-            let _ = (address, offset, value);
+            { pseries_config(address, offset, size_of::<$width>() as u32, Some(u32::from(value))); }
         }
     };
 }

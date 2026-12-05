@@ -16,8 +16,12 @@ pub fn counter() -> u64 {
     value & u64::MAX.wrapping_div(2)
 }
 
+pub fn frequency() -> u64 {
+    FREQUENCY.load(Ordering::Relaxed)
+}
+
 pub fn ms_since_boot() -> u64 {
-    counter().wrapping_sub(BOOT.load(Ordering::Relaxed)) / (FREQUENCY.load(Ordering::Relaxed) / 1000)
+    counter().wrapping_sub(BOOT.load(Ordering::Relaxed)) / (frequency() / 1000)
 }
 
 pub fn init_timer() { reload(); }

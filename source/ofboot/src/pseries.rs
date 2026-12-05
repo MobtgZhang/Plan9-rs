@@ -1,0 +1,54 @@
+use plan9_bootfs::handoff::{PciWindow, PseriesPci};
+
+use crate::{be_cells, Firmware};
+
+pub(super) fn pci(firmware: &Firmware) -> Option<PseriesPci> {
+    let root = firmware.find(c"/")?;
+    let mut bytes = [0; 112];
+    let length = firmware.property(root, c"compatible", &mut bytes)?;
+    if !bytes[..length].split(|&byte| byte == 0).any(|name| name == b"qemu,pseries") {
+        return None;
+    }
+    let rtas = firmware.find(c"/rtas")?;
+    let mut node = firmware.relation(c"child", root)?;
+    loop {
+        if firmware.property(node, c"device_type", &mut bytes) == Some(4) && &bytes[..4] == b"pci\0"
+            && firmware.property(node, c"bus-range", &mut bytes) == Some(8)
+            && be_cells(&bytes[..4]) == 0
+        {
+            break;
+        }
+        node = firmware.relation(c"peer", node)?;
+    }
+    let last_bus = be_cells(&bytes[4..8]).try_into().ok()?;
+    if firmware.property(node, c"reg", &mut bytes)? < 8 {
+        return None;
+    }
+    let buid = be_cells(&bytes[..8]);
+    if firmware.property(node, c"ibm,dma-window", &mut bytes)? != 20 {
+        return None;
+    }
+    let liobn = be_cells(&bytes[..4]) as u32;
+    let dma_base = be_cells(&bytes[4..12]);
+    let dma_length = be_cells(&bytes[12..20]);
+    let length = firmware.property(node, c"ranges", &mut bytes)?;
+    if length % 28 != 0 {
+        return None;
+    }
+    let mut memory = [PciWindow::default(); 2];
+    for entry in bytes[..length].chunks_exact(28) {
+        let kind = (entry[0] & 3) as usize;
+        if kind == 2 || kind == 3 {
+            memory[kind - 2] = PciWindow {
+                bus: be_cells(&entry[4..12]),
+                host: be_cells(&entry[12..20]),
+                length: be_cells(&entry[20..28]),
+            };
+        }
+    }
+    PseriesPci::decode(&PseriesPci {
+        buid, last_bus, liobn, dma_base, dma_length, memory,
+        read_token: firmware.property_u32(rtas, c"ibm,read-pci-config")?,
+        write_token: firmware.property_u32(rtas, c"ibm,write-pci-config")?,
+    }.encode())
+}

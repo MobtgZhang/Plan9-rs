@@ -1,0 +1,17 @@
+{
+  "abi": "elfv2",
+  "arch": "powerpc64",
+  "cpu": "ppc64",
+  "data-layout": "E-m:e-Fn32-i64:64-i128:128-n32:64",
+  "executables": true,
+  "linker": "rust-lld",
+  "linker-flavor": "gnu-lld",
+  "llvm-abiname": "elfv2",
+  "llvm-target": "powerpc64-unknown-none",
+  "max-atomic-width": 64,
+  "os": "none",
+  "panic-strategy": "abort",
+  "relocation-model": "static",
+  "target-endian": "big",
+  "target-pointer-width": 64
+}

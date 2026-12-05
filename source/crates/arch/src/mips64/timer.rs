@@ -9,6 +9,10 @@ static COUNT: [AtomicU64; super::MAX_CPUS] = [const { AtomicU64::new(UNINITIALIZ
 static BASE: [AtomicU64; super::MAX_CPUS] = [const { AtomicU64::new(0) }; super::MAX_CPUS];
 static CLOCK_MS: AtomicU64 = AtomicU64::new(0);
 
+pub const fn frequency() -> u64 {
+    COUNT_HZ
+}
+
 pub fn counter() -> u64 {
     read_cp0::<9, 0>() as u32 as u64
 }

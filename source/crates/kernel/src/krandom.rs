@@ -1,4 +1,5 @@
-use plan9_security::Csprng;
+use plan9_drivers::{network::DmaPage, pci, virtio::rng};
+use plan9_security::{hash::sha256, Csprng};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::dev::Error;
@@ -14,6 +15,80 @@ pub fn init(seed: &mut [u8; SEED_SIZE]) -> bool {
     }
     seed.zeroize();
     accepted
+}
+
+pub(crate) fn init_pci() {
+    for device in crate::dev::pci_iter().filter(|dev| rng::matches(dev.vendor_id, dev.device_id)) {
+        let Some(bars) = crate::devpci::bar_resources(&device) else {
+            continue;
+        };
+        let Some(frame) = crate::frame_alloc::frame_alloc_zeroed() else {
+            break;
+        };
+        #[cfg(target_arch = "sparc64")]
+        let [bus] = match crate::sparc64::sabre::map_dma(&[frame]) {
+            Some(addresses) => addresses,
+            None => {
+                let _ = crate::vm::free_frame(frame);
+                break;
+            }
+        };
+        #[cfg(target_arch = "powerpc64")]
+        let Some([bus]) = crate::power64::pci::map_owned_dma([frame]) else {
+            break;
+        };
+        #[cfg(not(any(target_arch = "sparc64", target_arch = "powerpc64")))]
+        let bus = frame.as_u64();
+        let page = DmaPage {
+            cpu: pci::dma_address(frame.as_u64()),
+            bus,
+        };
+        let mut entropy = Zeroizing::new([0; SEED_SIZE]);
+        let result = unsafe {
+            rng::seed(
+                (device.bus, device.dev, device.func),
+                page,
+                cfg!(any(target_arch = "sparc64", target_arch = "powerpc64")),
+                |base, length| crate::devpci::virtio_mmio(&bars, base, length),
+                &mut entropy,
+            )
+        };
+        if result == Err(rng::SeedError::ResetTimeout) {
+            crate::serial::put_bytes(b"[kernel] virtio RNG reset timed out; DMA frame reserved\n");
+            continue;
+        }
+        #[cfg(target_arch = "sparc64")]
+        crate::sparc64::sabre::unmap_dma(&[bus]);
+        #[cfg(target_arch = "powerpc64")]
+        let released = crate::power64::pci::unmap_dma(&[bus]);
+        #[cfg(not(target_arch = "powerpc64"))]
+        let released = true;
+        if released {
+            let _ = crate::vm::free_frame(frame);
+        }
+        if let Err(error) = result {
+            let message: &[u8] = match error {
+                rng::SeedError::Transport => b"[kernel] virtio RNG transport unavailable\n",
+                rng::SeedError::Queue => b"[kernel] virtio RNG queue unavailable\n",
+                rng::SeedError::Entropy => b"[kernel] virtio RNG entropy request failed\n",
+                rng::SeedError::ResetTimeout => unreachable!(),
+            };
+            crate::serial::put_bytes(message);
+            continue;
+        }
+        if entropy.iter().any(|byte| *byte != 0) {
+            let mut generator = GENERATOR.lock();
+            if let Some(prior) = generator.as_mut() {
+                let mut inputs = Zeroizing::new([0; 2 * SEED_SIZE]);
+                prior.fill(&mut inputs[..SEED_SIZE]);
+                inputs[SEED_SIZE..].copy_from_slice(&*entropy);
+                *entropy = sha256::hash(&*inputs);
+            }
+            *generator = Some(Csprng::new(&entropy));
+            crate::serial::put_bytes(b"[kernel] virtio RNG initialized\n");
+            break;
+        }
+    }
 }
 
 pub fn fill(output: &mut [u8]) -> Result<(), Error> {

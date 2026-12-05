@@ -12,6 +12,8 @@ mod clock;
 mod kernel;
 mod payload;
 mod serial;
+#[cfg(target_arch = "powerpc64")]
+mod pseries;
 #[cfg(target_arch = "sparc64")]
 mod pci;
 
@@ -220,13 +222,20 @@ fn prepare_handoff(firmware: &Firmware, console: &mut Console<'_>, chosen: Cell,
     let routes = &[];
     let mut seed = [0; handoff::RNG_SEED_SIZE];
     let have_seed = firmware.take_seed(chosen, &mut seed);
+    #[cfg(target_arch = "powerpc64")]
+    let pseries_pci = pseries::pci(firmware);
+    #[cfg(not(target_arch = "powerpc64"))]
+    let pseries_pci: Option<handoff::PseriesPci> = None;
+    if let Some(pci) = pseries_pci {
+        writeln!(console, "open-firmware {PLATFORM}: pSeries PCI host {:#x}", pci.buid).ok()?;
+    }
     let generated = block.generate(c"Plan 9 Rust Open Firmware", |map| {
         available_memory(firmware, &archive, |range| {
             total = total.checked_add(range.end - range.start)?;
             writeln!(console, "  {:#018x}..{:#018x}", range.start, range.end).ok()?;
             map.push(range)
         })
-    }, modules, routes, have_seed.then_some(&seed));
+    }, modules, routes, have_seed.then_some(&seed), pseries_pci);
     for byte in &mut seed {
         unsafe { core::ptr::write_volatile(byte, 0) };
     }

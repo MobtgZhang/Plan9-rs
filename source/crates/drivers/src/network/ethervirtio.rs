@@ -5,6 +5,7 @@ use plan9_common::error::{Error, Result};
 
 use super::DmaPage;
 use crate::pci::{pci_config_read, pci_config_write_word, PciConfigAddr};
+use crate::virtio::pci::{enable_queue, mmio_read8, mmio_write8, mmio_write16, negotiate, regions, reset, Regions};
 
 const SLOTS: usize = 8;
 const AVAIL: u64 = 128;
@@ -12,70 +13,8 @@ const USED: u64 = 152;
 const HEADER: usize = 12;
 const BUFFER: usize = 2048;
 const MAC: u32 = 1 << 5;
-const VERSION_1: u32 = 1;
-const ACCESS_PLATFORM: u32 = 1 << 1;
 const QUEUE_PAGES: usize = 1 + SLOTS / 2;
 pub const DMA_PAGES: usize = 2 * QUEUE_PAGES;
-
-struct Region {
-    base: u64,
-    length: u32,
-}
-
-struct Regions {
-    common: Region,
-    notify: Region,
-    stride: u32,
-    device: Region,
-    isr: Option<u64>,
-}
-
-fn regions(config: impl Fn(u8) -> u32, map: impl Fn(u64, u32) -> Option<u64>) -> Option<Regions> {
-    if config(4) & (1 << 20) == 0 {
-        return None;
-    }
-    let mut offset = config(0x34) as u8 & !3;
-    let (mut common, mut notify, mut device, mut isr) = (None, None, None, None);
-    for _ in 0..48 {
-        if !(0x40..=0xfc).contains(&offset) {
-            break;
-        }
-        let [id, next, length, kind] = config(offset).to_le_bytes();
-        if id == 9 && length >= 16 && u16::from(offset) + u16::from(length) <= 256 {
-            let bar_index = config(offset + 4) as u8;
-            if bar_index < 6 {
-                let bar_offset = 0x10 + 4 * bar_index;
-                let low = config(bar_offset);
-                let high = match low & 7 {
-                    0 => Some(0),
-                    4 if bar_index < 5 => Some(u64::from(config(bar_offset + 4)) << 32),
-                    _ => None,
-                };
-                if let Some(high) = high {
-                    let bar = high | u64::from(low & !15);
-                    let length_bytes = config(offset + 12);
-                    let base = bar.checked_add(u64::from(config(offset + 8)))?;
-                    base.checked_add(u64::from(length_bytes))?;
-                    if bar != 0 && low != u32::MAX && kind == 3 && length_bytes != 0 {
-                        isr = map(base, length_bytes);
-                    }
-                    if bar != 0 && low != u32::MAX && matches!(kind, 1 | 2 | 4) {
-                        let region = Region { base: map(base, length_bytes)?, length: length_bytes };
-                        match kind {
-                            1 if length_bytes >= 56 && base % 8 == 0 => common = Some(region),
-                            2 if length >= 20 => notify = Some((region, config(offset + 16))),
-                            4 if length_bytes >= 6 => device = Some(region),
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-        offset = next & !3;
-    }
-    let (notify, stride) = notify?;
-    Some(Regions { common: common?, notify, stride, device: device?, isr })
-}
 
 fn read16(address: u64) -> u16 {
     u16::from_le(unsafe { ptr::read_volatile(address as *const u16) })
@@ -98,43 +37,6 @@ fn write64(address: u64, value: u64) {
     write32(address + 4, (value >> 32) as u32);
 }
 
-macro_rules! mmio_access {
-    ($read:ident, $write:ident, $value:ty, $load:literal, $store:literal) => {
-        fn $read(address: u64) -> $value {
-            #[cfg(target_arch = "sparc64")]
-            {
-                let value: u64;
-                unsafe {
-                    core::arch::asm!($load, address = in(reg) address, value = out(reg) value,
-                        options(nostack, preserves_flags));
-                }
-                value as $value
-            }
-            #[cfg(not(target_arch = "sparc64"))]
-            <$value>::from_le(unsafe { ptr::read_volatile(address as *const $value) })
-        }
-
-        fn $write(address: u64, value: $value) {
-            #[cfg(target_arch = "sparc64")]
-            unsafe {
-                core::arch::asm!($store, address = in(reg) address, value = in(reg) u64::from(value),
-                    options(nostack, preserves_flags));
-            }
-            #[cfg(not(target_arch = "sparc64"))]
-            unsafe { ptr::write_volatile(address as *mut $value, value.to_le()) }
-        }
-    };
-}
-
-mmio_access!(mmio_read8, mmio_write8, u8, "lduba [{address}] 0x1d, {value}", "stba {value}, [{address}] 0x1d");
-mmio_access!(mmio_read16, mmio_write16, u16, "lduha [{address}] 0x1d, {value}", "stha {value}, [{address}] 0x1d");
-mmio_access!(mmio_read32, mmio_write32, u32, "lda [{address}] 0x1d, {value}", "sta {value}, [{address}] 0x1d");
-
-fn mmio_write64(address: u64, value: u64) {
-    mmio_write32(address, value as u32);
-    mmio_write32(address + 4, (value >> 32) as u32);
-}
-
 struct Queue {
     ring: u64,
     buffers: [DmaPage; SLOTS],
@@ -145,16 +47,8 @@ struct Queue {
 }
 
 impl Queue {
-    fn configure(common: u64, notify: &Region, stride: u32, index: u16, pages: &[DmaPage]) -> Option<Self> {
-        mmio_write16(common + 22, index);
-        if usize::from(mmio_read16(common + 24)) < SLOTS || mmio_read16(common + 28) != 0 {
-            return None;
-        }
-        let delta = u64::from(mmio_read16(common + 30)) * u64::from(stride);
-        let notify_address = notify.base.checked_add(delta)?;
-        if delta + 2 > u64::from(notify.length) || notify_address % 2 != 0 {
-            return None;
-        }
+    fn configure(transport: &Regions, index: u16, pages: &[DmaPage]) -> Option<Self> {
+        let notify_address = transport.select_queue(index, SLOTS as u16)?;
         let ring = pages[0];
         let buffers = core::array::from_fn(|slot| {
             let page = pages[1 + slot / 2];
@@ -162,12 +56,7 @@ impl Queue {
             DmaPage { cpu: page.cpu + offset, bus: page.bus + offset }
         });
         write16(ring.cpu + AVAIL, 1);
-        mmio_write16(common + 24, SLOTS as u16);
-        mmio_write16(common + 26, u16::MAX);
-        mmio_write64(common + 32, ring.bus);
-        mmio_write64(common + 40, ring.bus + AVAIL);
-        mmio_write64(common + 48, ring.bus + USED);
-        mmio_write16(common + 28, 1);
+        enable_queue(transport.common.base, SLOTS as u16, ring.bus, ring.bus + AVAIL, ring.bus + USED);
         Some(Self { ring: ring.cpu, buffers, notify: notify_address, index, avail: 0, used: 0 })
     }
 
@@ -206,57 +95,49 @@ pub struct VirtioNet {
     isr: Option<u64>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum AttachError {
+    Unavailable,
+    ResetTimeout,
+}
+
 impl VirtioNet {
     /// # Safety
     /// `pages` must be zeroed DMA frames owned by this device, with matching CPU and bus mappings.
     /// Non-identity bus mappings require `access_platform`.
     /// The PCI function must be an exclusively owned VirtIO network controller.
-    pub unsafe fn attach(bus: u8, slot: u8, function: u8, pages: [DmaPage; DMA_PAGES], access_platform: bool, map: impl Fn(u64, u32) -> Option<u64>) -> Option<Self> {
+    /// The DMA frames and mappings must remain reserved after `ResetTimeout`.
+    pub unsafe fn attach(bus: u8, slot: u8, function: u8, pages: [DmaPage; DMA_PAGES], access_platform: bool, map: impl Fn(u64, u32) -> Option<u64>) -> core::result::Result<Self, AttachError> {
         let address = |offset| PciConfigAddr::new(bus, slot, function, offset);
         let config = |offset| pci_config_read(address(offset));
-        let Regions { common, notify, stride, device, isr } = regions(config, map)?;
+        let transport = regions(config, map).ok_or(AttachError::Unavailable)?;
+        let device = transport.device.as_ref().ok_or(AttachError::Unavailable)?.base;
+        let common = transport.common.base;
         let command = config(4) as u16;
         let write_command = |value| pci_config_write_word(bus, slot, function, 4, value);
         write_command((command | 0x402) & !4);
-        let status = common.base + 20;
         let result = (|| {
-            mmio_write8(status, 0);
-            for _ in 0..1000 {
-                if mmio_read8(status) == 0 { break; }
-                core::hint::spin_loop();
-            }
-            if mmio_read8(status) != 0 { return None; }
-            mmio_write8(status, 1);
-            mmio_write8(status, 3);
-            let features = VERSION_1 | if access_platform { ACCESS_PLATFORM } else { 0 };
-            mmio_write32(common.base, 1);
-            if mmio_read32(common.base + 4) & features != features { return None; }
-            mmio_write32(common.base, 0);
-            if mmio_read32(common.base + 4) & MAC == 0 { return None; }
-            mmio_write32(common.base + 8, 0);
-            mmio_write32(common.base + 12, MAC);
-            mmio_write32(common.base + 8, 1);
-            mmio_write32(common.base + 12, features);
-            mmio_write8(status, 11);
-            if mmio_read8(status) & 8 == 0 { return None; }
-            let mut rx = Queue::configure(common.base, &notify, stride, 0, &pages[..QUEUE_PAGES])?;
-            let tx = Queue::configure(common.base, &notify, stride, 1, &pages[QUEUE_PAGES..])?;
-            let mac = core::array::from_fn(|index| mmio_read8(device.base + index as u64));
+            if !negotiate(common, MAC, access_platform) { return None; }
+            let mut rx = Queue::configure(&transport, 0, &pages[..QUEUE_PAGES])?;
+            let tx = Queue::configure(&transport, 1, &pages[QUEUE_PAGES..])?;
+            let mac = core::array::from_fn(|index| mmio_read8(device + index as u64));
             if mac == [0; 6] || mac[0] & 1 != 0 { return None; }
             for slot in 0..SLOTS {
                 rx.enqueue(slot, BUFFER, true);
             }
             write_command(command | 0x406);
             fence(Ordering::SeqCst);
-            mmio_write8(status, 15);
+            mmio_write8(common + 20, 15);
             rx.kick();
-            Some(Self { mac, rx, tx, tx_free: u8::MAX, isr })
+            Some(Self { mac, rx, tx, tx_free: u8::MAX, isr: transport.isr })
         })();
-        if result.is_none() {
-            mmio_write8(status, 0);
-            write_command(command & !4);
+        if let Some(nic) = result {
+            return Ok(nic);
         }
-        result
+        let stopped = reset(common);
+        write_command(command & !4);
+        let _ = config(4);
+        Err(if stopped { AttachError::Unavailable } else { AttachError::ResetTimeout })
     }
 
     pub fn mac_address(&self) -> [u8; 6] { self.mac }

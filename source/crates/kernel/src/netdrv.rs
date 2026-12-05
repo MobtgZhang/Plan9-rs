@@ -3,7 +3,7 @@
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use core::net::{Ipv4Addr, Ipv6Addr};
 use plan9_common::types::PhysAddr;
-use plan9_drivers::{network::{DmaPage, E1000, ethervirtio::{DMA_PAGES, VirtioNet}}, pci};
+use plan9_drivers::{network::{DmaPage, E1000, ethervirtio::{AttachError, DMA_PAGES, VirtioNet}}, pci};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, Icmpv6Packet, Icmpv6Repr, IpAddress, IpProtocol, Ipv6Packet, Ipv6Repr, NdiscRepr};
@@ -50,50 +50,47 @@ fn free_pages(pages: &[PhysAddr]) {
     }
 }
 
-#[cfg(not(target_arch = "sparc64"))]
-fn virtio_mmio(base: u64, length: u32) -> Option<u64> {
-    if length == 0 { return None; }
-    #[cfg(target_arch = "x86_64")]
-    {
-        let address = unsafe { crate::vm::map_phys_range(base, u64::from(length)) };
-        (!address.is_null()).then_some(address as u64)
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        (base + u64::from(length) <= (4u64 << 30)).then(|| pci::mmio_address(base))
-    }
-}
 
 fn attach_virtio(device: &crate::dev::PciDeviceInfo, pages: [PhysAddr; DMA_PAGES]) -> Option<VirtioNet> {
-    #[cfg(target_arch = "sparc64")]
-    let (addresses, map) = {
-        use crate::sparc64::sabre;
-        let bars = crate::devpci::bar_resources(device)?;
-        let map = move |base: u64, length: u32| {
-            let end = base.checked_add(u64::from(length))?;
-            if !bars.iter().any(|bar| {
-                let start = bar.raw & !15;
-                bar.raw & 1 == 0 && start != 0 && start <= base
-                    && start.checked_add(bar.size).is_some_and(|limit| end <= limit)
-            }) {
-                return None;
-            }
-            sabre::memory_address(base, u64::from(length)).map(|address| address.as_u64())
-        };
-        (sabre::map_dma(&pages)?, map)
+    let Some(bars) = crate::devpci::bar_resources(device) else {
+        free_pages(&pages);
+        return None;
     };
-    #[cfg(not(target_arch = "sparc64"))]
-    let (addresses, map) = (pages.map(PhysAddr::as_u64), virtio_mmio);
+    #[cfg(target_arch = "sparc64")]
+    let Some(addresses) = crate::sparc64::sabre::map_dma(&pages) else {
+        free_pages(&pages);
+        return None;
+    };
+    #[cfg(target_arch = "powerpc64")]
+    let addresses = crate::power64::pci::map_owned_dma(pages)?;
+    #[cfg(not(any(target_arch = "sparc64", target_arch = "powerpc64")))]
+    let addresses = pages.map(PhysAddr::as_u64);
 
     let dma = core::array::from_fn(|index| DmaPage {
         cpu: pci::dma_address(pages[index].as_u64()), bus: addresses[index],
     });
-    let nic = unsafe { VirtioNet::attach(device.bus, device.dev, device.func, dma, cfg!(target_arch = "sparc64"), map) };
-    #[cfg(target_arch = "sparc64")]
-    if nic.is_none() {
-        crate::sparc64::sabre::unmap_dma(&addresses);
+    let nic = unsafe {
+        VirtioNet::attach(device.bus, device.dev, device.func, dma,
+            cfg!(any(target_arch = "sparc64", target_arch = "powerpc64")),
+            |base, length| crate::devpci::virtio_mmio(&bars, base, length))
+    };
+    match nic {
+        Ok(nic) => Some(nic),
+        Err(AttachError::ResetTimeout) => {
+            crate::serial::put_bytes(b"[net] VirtIO reset timed out; DMA frames reserved\n");
+            None
+        }
+        Err(AttachError::Unavailable) => {
+            #[cfg(target_arch = "sparc64")]
+            crate::sparc64::sabre::unmap_dma(&addresses);
+            #[cfg(target_arch = "powerpc64")]
+            if !crate::power64::pci::unmap_dma(&addresses) {
+                return None;
+            }
+            free_pages(&pages);
+            None
+        }
     }
-    nic
 }
 
 impl Link {
@@ -142,42 +139,45 @@ impl Link {
                     #[cfg(target_arch = "sparc64")]
                     let link = Self { intx, ..link };
                     links.push((mac, link));
-                } else {
-                    free_pages(&pages);
                 }
                 continue;
             }
-            if !matches!((device.vendor_id, device.device_id),
+            let pcie = cfg!(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "powerpc64"))
+                && (device.vendor_id, device.device_id) == (0x8086, pci::device::INTEL_82574L);
+            if !pcie && !matches!((device.vendor_id, device.device_id),
                 (0x8086, pci::device::INTEL_82540EM | pci::device::INTEL_82544GC | pci::device::INTEL_82545EM))
             {
                 continue;
             }
             let header = pci::PciHeader::read(bus, slot, func);
-            let bar = header.read_bar(bus, slot, func, 0);
-            if bar == u32::MAX || bar & 1 != 0 || bar & 6 != 0 || bar & !15 == 0 {
-                continue;
-            }
-            let base = u64::from(bar & !15);
-            #[cfg(not(target_arch = "sparc64"))]
-            let registers = PhysAddr::new(base);
+            let Some(bars) = crate::devpci::bar_resources(&device) else { continue };
+            let Some((base, _size)) = bars[0].memory_range(0x6000) else { continue };
+            #[cfg(any(target_arch = "x86_64", target_arch = "powerpc64"))]
+            let Some(registers) = crate::devpci::virtio_mmio(&bars, base, 0x6000).map(PhysAddr::new) else { continue };
+            #[cfg(not(any(target_arch = "sparc64", target_arch = "x86_64", target_arch = "powerpc64")))]
+            let Some(registers) = crate::devpci::virtio_mmio(&bars, base, 0x6000).map(|_| PhysAddr::new(base)) else { continue };
             #[cfg(target_arch = "sparc64")]
             let registers = {
-                let Some(bars) = crate::devpci::bar_resources(&device) else { continue };
-                if bars[0].size < 0x6000 { continue; }
-                let Some(registers) = crate::sparc64::sabre::memory_address(base, bars[0].size)
+                let Some(registers) = crate::sparc64::sabre::memory_address(base, _size)
                     else { continue };
                 registers
             };
 
             let Some(pages) = dma_pages::<19>() else { break };
             let command = header.command;
-            #[cfg(target_arch = "sparc64")]
+            #[cfg(any(target_arch = "sparc64", target_arch = "powerpc64"))]
             let command = command | (1 << 10);
             pci::pci_config_write_word(bus, slot, func, 4, (command | 2) & !4);
-            let mut nic = Box::new(E1000::new(registers));
+            let mut nic = Box::new(if pcie { E1000::new_82574(registers) } else { E1000::new(registers) });
             nic.stop();
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "powerpc64"))]
+            if nic.reset_82574().is_err() {
+                pci::pci_config_write_word(bus, slot, func, 4, command & !4);
+                free_pages(&pages);
+                continue;
+            }
 
-            #[cfg(not(target_arch = "sparc64"))]
+            #[cfg(not(any(target_arch = "sparc64", target_arch = "powerpc64")))]
             let addresses = pages.map(PhysAddr::as_u64);
             #[cfg(target_arch = "sparc64")]
             let Some(addresses) = crate::sparc64::sabre::map_dma(&pages) else {
@@ -185,15 +185,24 @@ impl Link {
                 pci::pci_config_write_word(bus, slot, func, 4, command & !4);
                 continue;
             };
+            #[cfg(target_arch = "powerpc64")]
+            let Some(addresses) = crate::power64::pci::map_owned_dma(pages) else {
+                pci::pci_config_write_word(bus, slot, func, 4, command & !4);
+                continue;
+            };
             let dma = core::array::from_fn(|index| DmaPage {
-                cpu: pages[index].as_u64(), bus: addresses[index],
+                cpu: pci::dma_address(pages[index].as_u64()), bus: addresses[index],
             });
             if unsafe { nic.init_dma(dma) }.is_err() || nic.init().is_err() {
                 nic.stop();
+                pci::pci_config_write_word(bus, slot, func, 4, command & !4);
                 #[cfg(target_arch = "sparc64")]
                 crate::sparc64::sabre::unmap_dma(&addresses);
+                #[cfg(target_arch = "powerpc64")]
+                if !crate::power64::pci::unmap_dma(&addresses) {
+                    continue;
+                }
                 free_pages(&pages);
-                pci::pci_config_write_word(bus, slot, func, 4, command & !4);
                 continue;
             }
             #[cfg(target_arch = "sparc64")]
@@ -209,7 +218,9 @@ impl Link {
             if intx.is_some() {
                 nic.enable_ring_interrupts();
             }
-            crate::serial::put_bytes(b"[net] e1000 registered\n");
+            crate::serial::put_bytes(b"[net] ");
+            crate::serial::put_bytes(nic.name().as_bytes());
+            crate::serial::put_bytes(b" registered\n");
             let mac = nic.mac_address();
             let link = Self::new(LinkMedium::Ethernet(nic));
             #[cfg(target_arch = "sparc64")]
@@ -234,7 +245,7 @@ impl Link {
 
     pub fn driver_stats(&self) -> Result<alloc::string::String, Error> {
         let stats = match &self.medium {
-            LinkMedium::Ethernet(nic) => alloc::format!("driver: e1000\nlink: {}\nstatus: {:08x}\n", nic.link_up(), nic.status()),
+            LinkMedium::Ethernet(nic) => alloc::format!("driver: {}\nlink: {}\nstatus: {:08x}\n", nic.name(), nic.link_up(), nic.status()),
             LinkMedium::Virtio(_) => alloc::string::String::from("driver: virtio-net\ntransport: modern-pci\n"),
             _ => return Err(Error::Enoent),
         };

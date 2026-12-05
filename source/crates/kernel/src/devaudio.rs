@@ -27,6 +27,22 @@ use alloc::format;
 use alloc::string::String;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(target_arch = "x86_64")]
+mod ac97;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use ac97::{interrupt, PendingAudio};
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn init_ac97() {
+    ac97::init();
+}
+
+#[cfg(target_arch = "x86_64")]
+fn is_pcm(channel: &Chan) -> bool {
+    channel.qid.path == audio_qid::QAUDIO
+        && dev::devs().find_by_char('a') == Some(channel.dev)
+}
+
 /// Qid paths for audio device
 mod audio_qid {
     pub const QAUDIO: u64 = 0;
@@ -83,10 +99,16 @@ impl AudioDev {
 }
 
 impl Dev for AudioDev {
-    fn attach(&mut self, _spec: Option<&str>) -> Result<Chan, DevError> {
+    fn attach(&mut self, spec: Option<&str>) -> Result<Chan, DevError> {
+        let path = match spec.unwrap_or("") {
+            "" | "audio" => audio_qid::QAUDIO,
+            "volume" => audio_qid::QVOLUME,
+            "ctl" => audio_qid::QCTL,
+            _ => return Err(DevError::Enoent),
+        };
         Ok(Chan::new(
             dev::devtype::AUDIO,
-            Qid::new(audio_qid::QAUDIO, 0, 0),
+            Qid::new(path, 0, 0),
             0,
         ))
     }
@@ -116,6 +138,11 @@ impl Dev for AudioDev {
     }
 
     fn open(&mut self, ch: &mut Chan, mode: u8) -> Result<(), DevError> {
+        #[cfg(target_arch = "x86_64")]
+        if ac97::status().is_some() {
+            ch.mode = mode;
+            return Ok(());
+        }
         if !self.enabled.load(Ordering::SeqCst) {
             self.enable();
         }
@@ -131,7 +158,19 @@ impl Dev for AudioDev {
         // Stop playback/recording
     }
 
-    fn read(&mut self, ch: &mut Chan, buf: &mut [u8], _offset: u64) -> Result<usize, DevError> {
+    fn read(&mut self, ch: &mut Chan, buf: &mut [u8], offset: u64) -> Result<usize, DevError> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some((rate, volume, master, playback_irq, capture_irq)) = ac97::status() {
+            let info = match ch.qid.path {
+                audio_qid::QCTL => format!("rate {rate} channels 2 format S16LE\nplayback_irq {playback_irq} capture_irq {capture_irq}\n"),
+                audio_qid::QVOLUME => format!("volume {volume} master {master}\n"),
+                _ => return Err(DevError::Enotsup),
+            };
+            let bytes = info.as_bytes().get(offset as usize..).unwrap_or_default();
+            let count = bytes.len().min(buf.len());
+            buf[..count].copy_from_slice(&bytes[..count]);
+            return Ok(count);
+        }
         if !self.enabled.load(Ordering::SeqCst) {
             self.enable();
         }
@@ -153,8 +192,9 @@ impl Dev for AudioDev {
                 let vol = audio.volume();
                 let master = audio.master_volume();
                 let info = format!("volume {} master {}\n", vol, master);
-                let len = info.len().min(buf.len());
-                buf[..len].copy_from_slice(&info.as_bytes()[..len]);
+                let bytes = info.as_bytes().get(offset as usize..).unwrap_or_default();
+                let len = bytes.len().min(buf.len());
+                buf[..len].copy_from_slice(&bytes[..len]);
                 Ok(len)
             }
             audio_qid::QCTL => {
@@ -166,8 +206,9 @@ impl Dev for AudioDev {
                     config.channels as u8,
                     config.format
                 );
-                let len = info.len().min(buf.len());
-                buf[..len].copy_from_slice(&info.as_bytes()[..len]);
+                let bytes = info.as_bytes().get(offset as usize..).unwrap_or_default();
+                let len = bytes.len().min(buf.len());
+                buf[..len].copy_from_slice(&bytes[..len]);
                 Ok(len)
             }
             _ => Err(DevError::Enoent),
@@ -175,6 +216,25 @@ impl Dev for AudioDev {
     }
 
     fn write(&mut self, ch: &mut Chan, buf: &[u8], _offset: u64) -> Result<usize, DevError> {
+        #[cfg(target_arch = "x86_64")]
+        if ac97::status().is_some() {
+            let mut args = core::str::from_utf8(buf).map_err(|_| DevError::Einval)?.split_whitespace();
+            let command = args.next().ok_or(DevError::Einval)?;
+            let value = args.next().ok_or(DevError::Einval)?;
+            let extra = args.next();
+            if args.next().is_some() {
+                return Err(DevError::Einval);
+            }
+            match (ch.qid.path, command, extra) {
+                (audio_qid::QCTL, "rate", None) => ac97::configure_rate(value.parse().map_err(|_| DevError::Einval)?)?,
+                (audio_qid::QVOLUME, "vol" | "volume", master) => {
+                    let percent = |text: &str| text.parse::<u8>().ok().filter(|v| *v <= 100).ok_or(DevError::Einval);
+                    ac97::configure_volume(percent(value)?, master.map(percent).transpose()?)?;
+                }
+                _ => return Err(DevError::Einval),
+            }
+            return Ok(buf.len());
+        }
         if !self.enabled.load(Ordering::SeqCst) {
             self.enable();
         }
@@ -228,16 +288,9 @@ impl Dev for AudioDev {
                 
                 match parts[0] {
                     "rate" => {
-                        if parts.len() >= 2 {
-                            if let Ok(rate) = parts[1].parse::<u32>() {
-                                let config = audio.config();
-                                crate::plan9_drivers::audio::AudioConfig {
-                                    sample_rate: rate,
-                                    channels: config.channels,
-                                    format: config.format,
-                                };
-                            }
-                        }
+                        let mut config = audio.config();
+                        config.sample_rate = parts.get(1).and_then(|rate| rate.parse().ok()).ok_or(DevError::Einval)?;
+                        audio.configure(config).map_err(|_| DevError::Einval)?;
                         Ok(buf.len())
                     }
                     "start" => {

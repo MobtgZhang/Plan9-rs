@@ -18,6 +18,15 @@ use std::process::Command;
 
 mod wrap;
 
+const IP_COMMANDS: &[&str] = &["ping", "ipconfig", "traceroute"];
+const NDB_COMMANDS: &[&str] = &["csquery", "dnsquery"];
+const OPEN_FIRMWARE_COMMANDS: &[&str] = &[
+    "cat", "echo", "grep", "head", "mkdir", "pwd", "seq", "sleep", "test", "touch", "uname", "wc", "whoami",
+    "chmod", "chown", "ls", "printf", "rm", "true", "netcat", "snoopy",
+    "group", "passwd", "su", "useradd", "usermod", "newns", "login", "rconnect", "rcpu", "aan",
+    "mount", "bind", "unmount",
+];
+
 /// Build command options (applied globally)
 #[derive(Parser, Debug)]
 struct BuildOpts {
@@ -198,7 +207,7 @@ impl Builder {
     fn cargo(&self, target: &str, action: &str) -> Command {
         let mut cargo = Command::new("cargo");
         cargo.args([action, "--locked"]);
-        if matches!(target, "powerpc64-unknown-linux-gnuelfv2") || target.ends_with("-plan9") {
+        if target.ends_with("-plan9") {
             cargo.args(["-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem"]);
         }
         if target.ends_with("-plan9") {
@@ -249,7 +258,9 @@ impl Builder {
             anyhow::bail!("plan9-cmd build failed");
         }
         let status = self.cargo(self.kernel_triple(), "build")
-            .current_dir(&self.source_dir)
+            .current_dir(self.source_dir.join("crates/cmd"))
+            .arg("--manifest-path")
+            .arg(self.source_dir.join("Cargo.toml"))
             .env("CARGO_PROFILE_RELEASE_STRIP", "debuginfo")
             .args(["-p", "plan9-cmd", "--release", "--features", "tls,exportfs", "--bin", "tlsclient", "--bin", "tlssrv", "--bin", "exportfs"])
             .status()
@@ -298,13 +309,13 @@ impl Builder {
         }
         let ip_bin_dir = bin_dir.join("ip");
         std::fs::create_dir_all(&ip_bin_dir)?;
-        for name in ["ping", "ipconfig", "traceroute"] {
+        for name in IP_COMMANDS {
             std::fs::copy(release.join(name), ip_bin_dir.join(name))?;
             installed.push(format!("ip/{name}"));
         }
         let ndb_bin_dir = bin_dir.join("ndb");
         std::fs::create_dir_all(&ndb_bin_dir)?;
-        for name in ["csquery", "dnsquery"] {
+        for name in NDB_COMMANDS {
             std::fs::copy(release.join(name), ndb_bin_dir.join(name))?;
             installed.push(format!("ndb/{name}"));
         }
@@ -393,34 +404,41 @@ impl Builder {
             "mips64el-plan9",
         ];
         let mut failures: Vec<String> = Vec::new();
-        for triple in &triples {
-            println!("[CHECK] {}", triple);
-            let status = self.cargo(triple, "check")
-                .args(["-p", "plan9-kernel", "-p", "plan9-init", "-p", "plan9-cmd"])
-                .arg("--manifest-path")
-                .arg(self.source_dir.join("Cargo.toml"))
-                .arg("--release")
-                .status()
-                .with_context(|| format!("cargo check for {}", triple))?;
-            if !status.success() {
-                failures.push(triple.to_string());
+        for triple in triples.into_iter().chain(["powerpc64-plan9", "sparc64-plan9"]) {
+            let open_firmware = matches!(triple, "powerpc64-plan9" | "sparc64-plan9");
+            let mut commands = vec!["-p", "plan9-cmd"];
+            let mut init = vec!["-p", "plan9-init"];
+            if open_firmware {
+                init.extend(["--bin", "plan9_init"]);
+                for binary in ["rc", "procsmoke"].into_iter().chain(
+                    OPEN_FIRMWARE_COMMANDS.iter().chain(IP_COMMANDS).chain(NDB_COMMANDS).copied(),
+                ) {
+                    commands.extend(["--bin", binary]);
+                }
             }
-        }
-        for triple in ["powerpc64-unknown-linux-gnuelfv2", "sparc64-plan9"] {
-            println!("[CHECK] {} (Open Firmware)", triple);
-            let status = self.cargo(triple, "check")
-                .current_dir(&self.source_dir)
-                .arg("--release")
-                .args([
-                    "-p", "plan9-kernel", "-p", "plan9-init", "-p", "plan9-cmd",
-                    "--bin", "plan9_kernel", "--bin", "plan9_init", "--bin", "rc", "--bin", "cat",
-                    "--bin", "echo", "--bin", "procsmoke", "--bin", "seq", "--bin", "sleep", "--bin", "uname", "--bin", "wc",
-                    "--bin", "ipconfig", "--bin", "ping",
-                ])
-                .status()
-                .with_context(|| format!("cargo check for {triple}"))?;
-            if !status.success() {
-                failures.push(triple.to_string());
+            for (name, args) in [
+                ("kernel", vec!["-p", "plan9-kernel"]),
+                ("init", init),
+                ("commands", commands),
+                ("TLS and exportfs", vec!["-p", "plan9-cmd", "--features", "tls,exportfs",
+                    "--bin", "tlsclient", "--bin", "tlssrv", "--bin", "exportfs"]),
+            ] {
+                println!("[CHECK] {triple} ({name})");
+                let directory = if name == "kernel" && !open_firmware {
+                    self.source_dir.join("crates/kernel")
+                } else {
+                    self.source_dir.clone()
+                };
+                let status = self.cargo(triple, "check")
+                    .current_dir(directory)
+                    .args(["--release", "--manifest-path"])
+                    .arg(self.source_dir.join("Cargo.toml"))
+                    .args(args)
+                    .status()
+                    .with_context(|| format!("cargo check for {triple} ({name})"))?;
+                if !status.success() {
+                    failures.push(format!("{triple} ({name})"));
+                }
             }
         }
         let triple = "i686-unknown-uefi";
@@ -669,7 +687,7 @@ impl Builder {
     fn build_ofboot(&self) -> Result<()> {
         let triple = match self.arch.as_str() {
             "sparc64" => "sparc64-plan9",
-            "power64" => "powerpc64-unknown-linux-gnuelfv2",
+            "power64" => "powerpc64-plan9",
             arch => anyhow::bail!("Open Firmware entry is unavailable for {arch}"),
         };
         std::fs::create_dir_all(&self.build_dir)?;
@@ -683,28 +701,26 @@ impl Builder {
         let rc = self.rootfs_dir().join("rc/bin/rc");
         self.build_freestanding(triple, "plan9-init", "plan9_init", &init)?;
         self.build_freestanding(triple, "plan9-cmd", "rc", &rc)?;
-        for name in ["cat", "echo", "seq", "sleep", "uname", "wc"] {
-            let output = self.rootfs_dir().join("bin").join(name);
-            self.build_freestanding(triple, "plan9-cmd", name, &output)?;
+        std::fs::create_dir_all(self.rootfs_dir().join("bin"))?;
+        std::fs::copy(&rc, self.rootfs_dir().join("bin/rc"))?;
+        let bin_dir = self.rootfs_dir().join("bin");
+        for name in OPEN_FIRMWARE_COMMANDS.iter().chain(IP_COMMANDS) {
+            self.build_freestanding(triple, "plan9-cmd", name, &bin_dir.join(name))?;
         }
-        if self.arch == "sparc64" {
-            for name in ["ipconfig", "ping"] {
-                let output = self.rootfs_dir().join("bin").join(name);
-                self.build_freestanding(triple, "plan9-cmd", name, &output)?;
+        for (directory, aliases) in [("ip", IP_COMMANDS), ("auth", &["newns", "login"][..])] {
+            let alias_dir = bin_dir.join(directory);
+            std::fs::create_dir_all(&alias_dir)?;
+            for name in aliases {
+                std::fs::copy(bin_dir.join(name), alias_dir.join(name))?;
             }
         }
-        for name in ["group", "passwd", "su", "useradd", "usermod"] {
-            let output = self.rootfs_dir().join("bin").join(name);
-            self.build_freestanding(triple, "plan9-cmd", name, &output)?;
+        let ndb_bin_dir = bin_dir.join("ndb");
+        std::fs::create_dir_all(&ndb_bin_dir)?;
+        for name in NDB_COMMANDS {
+            self.build_freestanding(triple, "plan9-cmd", name, &ndb_bin_dir.join(name))?;
         }
-        let auth_bin_dir = self.rootfs_dir().join("bin/auth");
-        std::fs::create_dir_all(&auth_bin_dir)?;
-        for name in ["newns", "login"] {
-            self.build_freestanding(triple, "plan9-cmd", name, &auth_bin_dir.join(name))?;
-        }
-        for name in ["tlsclient", "tlssrv", "rconnect", "rcpu", "aan", "exportfs", "mount", "bind", "unmount"] {
-            let output = self.rootfs_dir().join("bin").join(name);
-            self.build_freestanding(triple, "plan9-cmd", name, &output)?;
+        for name in ["tlsclient", "tlssrv", "exportfs"] {
+            self.build_freestanding(triple, "plan9-cmd", name, &bin_dir.join(name))?;
         }
         let output = self.rootfs_dir().join("bin/aux/procsmoke");
         std::fs::create_dir_all(output.parent().unwrap())?;

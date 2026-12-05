@@ -156,6 +156,8 @@ pub struct BootInfo {
     /// Framebuffer config.
     pub framebuffer: Option<FramebufferConfig>,
     pub wallclock_ns: Option<i64>,
+    #[cfg(target_arch = "powerpc64")]
+    pseries_pci: Option<plan9_bootfs::handoff::PseriesPci>,
     #[cfg(target_arch = "sparc64")]
     sabre_routes: [Option<plan9_bootfs::handoff::SabreRoute>; plan9_bootfs::handoff::MAX_SABRE_ROUTES],
     /// Modules loaded by GRUB (`module2 /path`).
@@ -239,6 +241,8 @@ impl BootInfo {
             memory_map: BootMemoryMap::new(),
             framebuffer: None,
             wallclock_ns: None,
+            #[cfg(target_arch = "powerpc64")]
+            pseries_pci: None,
             #[cfg(target_arch = "sparc64")]
             sabre_routes: [None; plan9_bootfs::handoff::MAX_SABRE_ROUTES],
             modules: BootModules::new(),
@@ -402,6 +406,11 @@ pub fn parse_boot_info(info_addr: u64) -> Option<BootInfo> {
             plan9_bootfs::handoff::RTC_UNIX_NS if tag_size == 16 => {
                 let ns = unsafe { tag_ptr.byte_add(8).cast::<i64>().read_unaligned() };
                 boot.wallclock_ns = (ns > 0).then_some(ns);
+            }
+            #[cfg(target_arch = "powerpc64")]
+            plan9_bootfs::handoff::PSERIES_PCI if tag_size == 8 + plan9_bootfs::handoff::PseriesPci::SIZE => {
+                let bytes = unsafe { core::slice::from_raw_parts(tag_ptr.byte_add(8).cast::<u8>(), tag_size - 8) };
+                boot.pseries_pci = plan9_bootfs::handoff::PseriesPci::decode(bytes);
             }
             tag_type::BASIC_MEMINFO => {
                 serial::put_bytes(b"[kernel] parse_boot_info: handling MEMINFO\n");
@@ -707,6 +716,8 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
                 memory_map: BootMemoryMap::new(),
                 framebuffer: fb_cfg,
                 wallclock_ns: None,
+                #[cfg(target_arch = "powerpc64")]
+                pseries_pci: None,
                 #[cfg(target_arch = "sparc64")]
                 sabre_routes: [None; plan9_bootfs::handoff::MAX_SABRE_ROUTES],
                 modules: BootModules::new(),
@@ -801,6 +812,10 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
     serial::put_bytes(b"[kstart] pci scan\n");
     #[cfg(target_arch = "sparc64")]
     crate::sparc64::sabre::set_firmware_routes(boot_info.sabre_routes);
+    #[cfg(target_arch = "powerpc64")]
+    if let Some(host) = boot_info.pseries_pci {
+        crate::power64::pci::configure(host);
+    }
     scan_pci();
 
     #[cfg(not(target_arch = "sparc64"))]
@@ -814,6 +829,7 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
         .then_some("x86");
     crate::dev::init_devs(boot_arch);
     init_registered_devices();
+    crate::krandom::init_pci();
 
     #[cfg(target_arch = "sparc64")]
     init_network();
@@ -893,6 +909,7 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
     {
         serial::put_bytes(b"[kstart] enabling interrupts\n");
         plan9_arch::hal::idt::start_interrupts();
+        crate::devaudio::init_ac97();
     }
 
     // aarch64: bring up the GIC and arm the generic-timer tick so the
@@ -1066,6 +1083,8 @@ fn mount_standard_devices() {
         (b"#m", b"/dev/mouse", b"mouse"),
         (b"#k", b"/dev/kbd", b"kbd"),
         (b"#a", b"/dev/audio", b"audio"),
+        (b"#actl", b"/dev/audioctl", b"audio"),
+        (b"#avolume", b"/dev/volume", b"audio"),
         (b"#S", b"/dev/sd", b"sd"),
         (b"#f/sd1", b"/mnt", b"fs"),
         (b"#p", b"/proc", b"proc"),

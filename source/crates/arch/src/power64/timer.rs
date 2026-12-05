@@ -13,14 +13,16 @@ pub fn configure(frequency: u64) {
 
 pub fn counter() -> u64 { read_spr::<268>() }
 
+pub fn frequency() -> u64 { FREQUENCY.load(Ordering::Relaxed) }
+
 pub fn ms_since_boot() -> u64 {
-    let ticks_per_ms = FREQUENCY.load(Ordering::Relaxed) / 1000;
+    let ticks_per_ms = frequency() / 1000;
     counter().wrapping_sub(BOOT.load(Ordering::Relaxed)) / ticks_per_ms
 }
 
 pub fn init_timer() { reload(); }
 
 pub fn reload() {
-    let interval = FREQUENCY.load(Ordering::Relaxed) / 100;
+    let interval = frequency() / 100;
     unsafe { write_spr::<22>(interval); }
 }

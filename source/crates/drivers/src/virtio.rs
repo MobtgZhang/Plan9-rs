@@ -15,6 +15,9 @@
 
 extern crate alloc;
 
+pub(crate) mod pci;
+pub mod rng;
+
 use core::cell::UnsafeCell;
 use core::sync::atomic::{ AtomicU16, AtomicU32, AtomicU8 };
 // ============================================================================

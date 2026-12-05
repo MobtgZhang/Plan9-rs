@@ -698,6 +698,8 @@ pub(crate) enum PendingIo {
     Version(Box<PendingVersion>),
     Data(PendingData),
     Tcp(crate::netfs::PendingTcp),
+    #[cfg(target_arch = "x86_64")]
+    Audio(crate::devaudio::PendingAudio),
     Exec(Box<crate::syscall::PendingExec>),
     Metadata(PendingMetadata),
     Close(PendingClose),
@@ -707,6 +709,11 @@ pub(crate) enum PendingIo {
 
 impl PendingIo {
     pub(crate) fn start(channel: Box<Transport>, address: u64, size: usize, write: bool, position: Option<u64>) -> core::result::Result<Self, Box<Transport>> {
+        #[cfg(target_arch = "x86_64")]
+        let channel = match crate::devaudio::PendingAudio::start(channel, address, size, write, position.is_some()) {
+            Ok(pending) => return Ok(Self::Audio(pending)),
+            Err(channel) => channel,
+        };
         if !write {
             if let Some(pending) = channel.pending_union_read(address, size, position) {
                 return Ok(Self::Union(Box::new(pending)));
@@ -778,6 +785,8 @@ impl PendingIo {
             Self::Version(pending) => pending.progress(proc).transpose(),
             Self::Data(pending) => pending.poll(proc),
             Self::Tcp(pending) => pending.poll(proc).transpose(),
+            #[cfg(target_arch = "x86_64")]
+            Self::Audio(pending) => pending.poll(proc).transpose(),
             Self::Exec(pending) => pending.poll(proc).transpose(),
             Self::Metadata(pending) => pending.progress(proc).transpose(),
             Self::Close(pending) => pending.poll(proc),
