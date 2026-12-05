@@ -59,29 +59,7 @@ pub fn generate_prime(bits: usize, accuracy: usize) -> BigInt {
 ///
 /// A safe prime p = 2*q + 1 where q is also prime
 pub fn generate_safe_prime(bits: usize, accuracy: usize) -> BigInt {
-    assert!(bits >= 3, "a safe prime needs at least three bits");
-    let accuracy = if accuracy == 0 { 20 } else { accuracy };
-    
-    let two = BigInt::two();
-    let mut q;
-    let mut p;
-    
-    loop {
-        // Generate a random prime q for the "sub-prime"
-        q = generate_prime(bits - 1, accuracy);
-        
-        // p = 2*q + 1
-        p = q.mul(&two);
-        p = p.add(&BigInt::one());
-        
-        // Check if p is also prime
-        if p.is_probably_prime(accuracy) {
-            break;
-        }
-        // If not, try again with a new q
-    }
-    
-    p
+    crate::safeprime::generate_safe_prime(bits, accuracy)
 }
 
 /// Generate a strong prime using Gordon's algorithm, as in Plan 9.

@@ -502,7 +502,7 @@ impl BigInt {
 
         for d in &self.digits {
             let new_carry = if bit_shift == 0 {
-                *d
+                0
             } else {
                 (d >> (DIGIT_BITS - bit_shift)) as u32
             };
@@ -827,29 +827,13 @@ impl BigInt {
         if divisor == 0 {
             return false;
         }
-        if divisor == 1 {
-            return true;
-        }
         if divisor == 2 {
             return self.is_even();
         }
-
-        // Use the first digit to check divisibility
-        if self.digits.is_empty() {
-            return false;
-        }
-
-        let first_digit = self.digits[0];
-        let remainder = first_digit % divisor;
-
-        // For multi-digit numbers, we need to check the full division
-        // Simplified: just check if first digit is divisible
-        // A more complete implementation would use the full number
-        remainder == 0 && {
-            // If there are more digits, check if the full number mod divisor is 0
-            // For simplicity, just checking first digit is usually sufficient for small primes
-            self.digits.len() == 1
-        }
+        let divisor = u64::from(divisor);
+        self.digits.iter().rev().fold(0, |remainder, &digit| {
+            ((remainder << 32) | u64::from(digit)) % divisor
+        }) == 0
     }
 }
 
@@ -1614,6 +1598,27 @@ impl Crt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trial_division_checks_all_limbs() {
+        let two_to_32 = BigInt::one().shift_left(32);
+        assert!(two_to_32.add(&BigInt::one()).is_divisible_by_u32(641));
+        assert!(!two_to_32.add(&BigInt::from_u32(5)).is_divisible_by_u32(5));
+        assert!(two_to_32.sub(&BigInt::one()).is_divisible_by_u32(u32::MAX));
+        assert!(BigInt::zero().is_divisible_by_u32(3));
+        assert!(!two_to_32.is_divisible_by_u32(0));
+    }
+
+    #[test]
+    fn left_shift_preserves_whole_limb_boundaries() {
+        let value = BigInt::from_u64(0x1234_5678_9abc_def0);
+        for bits in [0, 1, 31, 32, 33, 63, 64, 65, 96] {
+            let shifted = value.shift_left(bits);
+            assert_eq!(shifted.bit_length(), value.bit_length() + bits);
+            assert_eq!(shifted.shift_right(bits), value);
+        }
+        assert_eq!(BigInt::one().shift_left(32), BigInt::from_u64(1 << 32));
+    }
 
     #[test]
     fn test_factorial() {

@@ -264,6 +264,18 @@ impl Csprng {
     }
 }
 
+impl Drop for Csprng {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+
+        self.key.zeroize();
+        self.nonce.zeroize();
+        self.counter.zeroize();
+        self.leftover.zeroize();
+        self.leftover_len.zeroize();
+    }
+}
+
 #[cfg(all(feature = "std", not(target_os = "none")))]
 impl Default for Csprng {
     fn default() -> Self {
@@ -307,7 +319,9 @@ pub fn init(seed: &[u8; SEED_SIZE]) {
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```
+/// use plan9_security::random;
+///
 /// let mut buf = [0u8; 32];
 /// random::fill(&mut buf);
 /// ```

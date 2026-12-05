@@ -22,7 +22,8 @@
 //!
 //! ## Usage
 //!
-//! ```ignore
+//! ```
+//! # #![allow(deprecated)]
 //! use plan9_security::rc4::Rc4;
 //!
 //! let key = b"secret";

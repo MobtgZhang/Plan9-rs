@@ -24,7 +24,8 @@
 //!
 //! ## Usage
 //!
-//! ```ignore
+//! ```
+//! # #![allow(deprecated)]
 //! use plan9_security::sha1;
 //!
 //! let data = b"Hello, World!";

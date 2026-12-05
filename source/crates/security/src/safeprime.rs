@@ -12,14 +12,13 @@
 //!
 //! ## Usage
 //!
-//! ```no_run
-//! use plan9_security::safeprime::{generate_safe_prime, generate_dh_params};
+//! ```
+//! use plan9_security::safeprime::{generate_dh_params, is_generator, is_safe_prime};
 //!
-//! // Generate a 2048-bit safe prime
-//! let p = generate_safe_prime(2048, 20);
-//!
-//! // Generate DH parameters (p, g)
-//! let (p, g) = generate_dh_params(2048, 20);
+//! // Small parameters for demonstration only; never use them for key exchange.
+//! let (p, g) = generate_dh_params(16, 20);
+//! assert!(is_safe_prime(&p, 20));
+//! assert!(is_generator(&p, &g, &p.shift_right(1)));
 //! ```
 //!
 //! ## Security Notes
@@ -31,12 +30,41 @@
 use crate::bigint::BigInt;
 use crate::random::fill;
 use alloc::vec;
+use alloc::vec::Vec;
+use crypto_bigint::modular::{BoxedMontyForm, BoxedMontyParams};
+use crypto_bigint::BoxedUint;
+use zeroize::Zeroizing;
 
 /// Number of Miller-Rabin iterations for primality testing
 const DEFAULT_MR_ITERATIONS: usize = 20;
 
 /// Small primes for trial division pre-screening
 pub const SMALL_PRIMES: [u32; 16] = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59];
+
+const SAFE_PRIME_SIEVE_LIMIT: usize = 4096;
+
+fn safe_prime_sieve() -> Vec<u32> {
+    let mut composite = vec![false; SAFE_PRIME_SIEVE_LIMIT];
+    let mut primes = Vec::new();
+    for candidate in (3..SAFE_PRIME_SIEVE_LIMIT).step_by(2) {
+        if composite[candidate] {
+            continue;
+        }
+        primes.push(candidate as u32);
+        for multiple in (candidate * candidate..SAFE_PRIME_SIEVE_LIMIT).step_by(2 * candidate) {
+            composite[multiple] = true;
+        }
+    }
+    primes
+}
+
+fn passes_safe_prime_sieve(q: &BigInt, p: &BigInt, primes: &[u32]) -> bool {
+    primes.iter().all(|&prime| {
+        [q, p].into_iter().all(|candidate| {
+            candidate.as_digit() == Some(prime) || !candidate.is_divisible_by_u32(prime)
+        })
+    })
+}
 
 /// Generate a random odd number with the specified number of bits
 fn random_odd(bits: usize) -> BigInt {
@@ -92,47 +120,50 @@ fn miller_rabin(n: &BigInt, rounds: usize) -> bool {
         k += 1;
     }
 
-    // Perform Miller-Rabin iterations
-    for _ in 0..rounds {
-        if !miller_rabin_base(n, &n_minus_1, &m, k) {
-            return false;
-        }
-    }
-
-    true
-}
-
-/// Single base Miller-Rabin test
-fn miller_rabin_base(n: &BigInt, n_minus_1: &BigInt, m: &BigInt, k: usize) -> bool {
-    let limit = n_minus_1.sub(&BigInt::two());
-    let bits = limit.bit_length();
-    let mut bytes = vec![0; bits.div_ceil(8)];
-    let excess = bytes.len() * 8 - bits;
-    let a = loop {
-        fill(&mut bytes);
-        bytes[0] &= 0xff >> excess;
-        let value = BigInt::from_bytes_be(&bytes);
-        if value.cmp_mag(&limit).is_lt() {
-            break value.add(&BigInt::two());
-        }
-    };
-
-    // Compute a^m mod n
-    let mut x = a.mod_exp(m, n);
-
-    if x.is_one() || x.cmp_mag(n_minus_1).is_eq() {
+    if rounds == 0 {
         return true;
     }
+    let limit = n_minus_1.sub(&BigInt::two());
+    let bits = limit.bit_length();
+    let mut bytes = Zeroizing::new(vec![0; bits.div_ceil(8)]);
+    let excess = bytes.len() * 8 - bits;
+    let precision = u32::try_from(n.bit_length()).expect("prime candidate too large");
+    let to_uint = |value: &BigInt| {
+        BoxedUint::from_be_slice(&Zeroizing::new(value.to_bytes_be()), precision)
+            .expect("prime test integer exceeds modulus precision")
+    };
+    let modulus = to_uint(n).to_odd().expect("Miller–Rabin modulus must be odd");
+    let params = BoxedMontyParams::new_vartime(modulus);
+    let one = BoxedMontyForm::one(params.clone());
+    let minus_one = BoxedMontyForm::new(to_uint(&n_minus_1), params.clone());
+    let exponent = Zeroizing::new(to_uint(&m));
+    let exponent_bits = m.bit_length() as u32;
+    let limit = Zeroizing::new(to_uint(&limit));
+    let two = to_uint(&BigInt::two());
 
-    // Square up to k-1 times
-    for _ in 1..k {
-        x = x.mod_mul(&x, n);
-        if x.cmp_mag(n_minus_1).is_eq() {
-            return true;
+    'witness: for _ in 0..rounds {
+        let base = loop {
+            fill(&mut bytes);
+            bytes[0] &= 0xff >> excess;
+            let value = Zeroizing::new(BoxedUint::from_be_slice(&bytes, precision).unwrap());
+            if *value < *limit {
+                break value.wrapping_add(&two);
+            }
+        };
+        let base = Zeroizing::new(BoxedMontyForm::new(base, params.clone()));
+        let mut power = Zeroizing::new(base.pow_bounded_exp(&exponent, exponent_bits));
+        if *power == one || *power == minus_one {
+            continue;
         }
+        for _ in 1..k {
+            *power = power.square();
+            if *power == minus_one {
+                continue 'witness;
+            }
+        }
+        return false;
     }
-
-    false
+    true
 }
 
 /// Check if a number is probably prime using Miller-Rabin
@@ -171,23 +202,18 @@ pub fn generate_safe_prime(bits: usize, accuracy: usize) -> BigInt {
         accuracy
     };
 
-    let two = BigInt::two();
-    let mut q;
-    let mut p;
-
+    let sieve = safe_prime_sieve();
     loop {
-        // Generate a random (bits-1)-bit Sophie Germain prime q
-        q = generate_prime(bits.saturating_sub(1), accuracy);
-
-        // p = 2*q + 1
-        p = q.mul(&two);
-        p = p.add(&BigInt::one());
-
-        // Check if p is prime
-        if is_probably_prime(&p, accuracy) {
+        let q = random_odd(bits - 1);
+        let p = q.shift_left(1).add(&BigInt::one());
+        if !passes_safe_prime_sieve(&q, &p, &sieve) {
+            continue;
+        }
+        if miller_rabin(&q, 1) && miller_rabin(&p, 1)
+            && miller_rabin(&q, accuracy - 1) && miller_rabin(&p, accuracy - 1)
+        {
             return p;
         }
-        // If not, try again with a new q
     }
 }
 
@@ -231,10 +257,7 @@ pub fn generate_sophie_germain(bits: usize, accuracy: usize) -> (BigInt, BigInt)
 
 /// Generate Diffie-Hellman parameters (p, g).
 ///
-/// The generator g is chosen to be a primitive root modulo p.
-/// For a safe prime p = 2*q + 1, g = 2 is typically a generator
-/// if q is prime and p is not congruent to 1 mod 8 (which is
-/// guaranteed for p = 2*q + 1 where q is odd).
+/// The generator g has prime order (p-1)/2, not order p-1.
 ///
 ///
 /// # Arguments
@@ -248,21 +271,19 @@ pub fn generate_sophie_germain(bits: usize, accuracy: usize) -> (BigInt, BigInt)
 pub fn generate_dh_params(bits: usize, accuracy: usize) -> (BigInt, BigInt) {
     let p = generate_safe_prime(bits, accuracy);
 
-    // For safe primes, g = 2 is a generator of the quadratic residues
-    // subgroup, which is suitable for DH. Alternative generators like
-    // 5 or the value 2 are commonly used.
-    let g = BigInt::two();
-
+    let g = find_generator(&p);
     (p, g)
 }
 
-/// Generate DH parameters with a specific generator.
+/// Generate DH parameters with a preferred generator.
+/// Keep it if it generates the prime-order subgroup; otherwise try its square
+/// modulo p, then use the default subgroup generator.
 ///
 ///
 /// # Arguments
 ///
 /// * `bits` - Number of bits in the DH prime
-/// * `generator` - The generator to use (typically 2, 5, or custom)
+/// * `generator` - Preferred subgroup generator
 /// * `accuracy` - Number of Miller-Rabin iterations
 ///
 /// # Returns
@@ -275,14 +296,15 @@ pub fn generate_dh_params_with_generator(
 ) -> (BigInt, BigInt) {
     let p = generate_safe_prime(bits, accuracy);
 
-    // Verify generator is valid: g should be in range [2, p-2]
-    // and have order p-1 (or a large prime divisor of p-1)
-    let g = if generator < 2 {
-        BigInt::two()
-    } else if generator as u64 > u64::MAX {
-        BigInt::from_u64(u64::MAX)
+    let order = p.shift_right(1);
+    let candidate = BigInt::from_u32(generator);
+    let square = candidate.mod_mul(&candidate, &p);
+    let g = if is_generator(&p, &candidate, &order) {
+        candidate
+    } else if is_generator(&p, &square, &order) {
+        square
     } else {
-        BigInt::from_u32(generator)
+        find_generator(&p)
     };
 
     (p, g)
@@ -290,9 +312,8 @@ pub fn generate_dh_params_with_generator(
 
 /// Find a generator of the prime-order subgroup for a safe prime.
 ///
-/// For a safe prime p = 2*q + 1, any h where h^q mod p != 1
-/// is a generator of the order-q subgroup. The value 4 is typically
-/// a good choice if it satisfies the condition.
+/// For a safe prime p >= 5, 4 is a nonidentity square modulo p.
+/// The subgroup of squares has prime order, so 4 generates it.
 ///
 ///
 /// # Arguments
@@ -303,22 +324,9 @@ pub fn generate_dh_params_with_generator(
 ///
 /// A generator g of the order-(p-1)/2 subgroup
 pub fn find_generator(p: &BigInt) -> BigInt {
-    let two = BigInt::two();
-    let q = p.sub(&BigInt::one()).div(&two);
-
-    // Try small candidates: 4, 7, 11, etc.
-    let candidates = [4u32, 7, 11, 19, 23, 31];
-
-    for &c in &candidates {
-        let h = BigInt::from_u32(c);
-        let e = h.mod_exp(&q, p);
-        if !e.is_one() {
-            return h;
-        }
-    }
-
-    // Fallback to 2
-    BigInt::two()
+    let generator = BigInt::from_u32(4);
+    assert!(p.cmp(&generator) > 0, "expected a safe prime >= 5");
+    generator
 }
 
 /// Check if g is a valid generator for the subgroup of order n.
@@ -326,7 +334,7 @@ pub fn find_generator(p: &BigInt) -> BigInt {
 ///
 /// # Arguments
 ///
-/// * `p` - The prime modulus
+/// * `p` - A previously validated safe prime modulus
 /// * `g` - Candidate generator
 /// * `n` - Order of the subgroup (typically p-1 or (p-1)/2 for safe primes)
 ///
@@ -334,24 +342,16 @@ pub fn find_generator(p: &BigInt) -> BigInt {
 ///
 /// true if g is a valid generator
 pub fn is_generator(p: &BigInt, g: &BigInt, n: &BigInt) -> bool {
-    // g^n mod p should equal 1
-    let result = g.mod_exp(n, p);
-    if !result.is_one() {
+    if p.cmp(&BigInt::from_u32(4)) <= 0 || g.cmp(&BigInt::one()) <= 0 || g.cmp(p) >= 0 {
         return false;
     }
-
-    // For each prime factor q of n, g^(n/q) mod p != 1
-    // This implementation assumes n = p-1 or n = (p-1)/2 for safe primes
-    // and checks that g^((p-1)/2) != 1 mod p
-    let half = n.div(&BigInt::two());
-    let _e = g.mod_exp(&half, p);
-
-    // For a safe prime, if g^((p-1)/2) == 1, then g is a quadratic residue
-    // and NOT a generator of the order-q subgroup. This is actually what
-    // we want for DH with safe primes (generator of quadratic residues).
-    // For full generator check, we'd need prime factorization of n.
-
-    true
+    let order = p.shift_right(1);
+    if n == &order {
+        return g.mod_exp(&order, p).is_one();
+    }
+    n == &order.shift_left(1)
+        && !g.mod_mul(g, p).is_one()
+        && !g.mod_exp(&order, p).is_one()
 }
 
 /// Verify that p is a safe prime (p prime and (p-1)/2 prime).
@@ -391,7 +391,9 @@ pub fn is_safe_prime(p: &BigInt, accuracy: usize) -> bool {
 ///
 /// (p, g) where p is a safe prime and g is a generator
 pub fn generate_elgamal_params(bits: usize, accuracy: usize) -> (BigInt, BigInt) {
-    generate_dh_params(bits, accuracy)
+    let (p, subgroup_generator) = generate_dh_params(bits, accuracy);
+    let generator = p.sub(&subgroup_generator);
+    (p, generator)
 }
 
 // =========================================================================
@@ -407,6 +409,20 @@ mod tests {
         // 11 is a safe prime: (11-1)/2 = 5 is prime
         let p = BigInt::from_u32(11);
         assert!(is_safe_prime(&p, 10));
+    }
+
+    #[test]
+    fn expanded_sieve_preserves_small_primes_and_rejects_larger_factors() {
+        let primes = safe_prime_sieve();
+        assert!(primes.contains(&4093));
+        assert!(!primes.contains(&(61 * 67)));
+        assert!(passes_safe_prime_sieve(&BigInt::from_u32(11), &BigInt::from_u32(23), &primes));
+        let q = BigInt::from_u32(61 * 67);
+        let p = q.shift_left(1).add(&BigInt::one());
+        assert!(!passes_safe_prime_sieve(&q, &p, &primes));
+        let q = BigInt::from_u32(61);
+        let p = BigInt::from_u32(123);
+        assert!(!passes_safe_prime_sieve(&q, &p, &primes));
     }
 
     #[test]
@@ -447,9 +463,34 @@ mod tests {
     }
 
     #[test]
+    fn rejects_composites_beyond_the_trial_division_bound() {
+        let composite = BigInt::from_u32(61 * 67);
+        assert!(!is_probably_prime(&composite, 20));
+        let prime = BigInt::from_u32(65_537);
+        assert!(is_probably_prime(&prime, 20));
+        let generated = generate_safe_prime(128, 20);
+        assert_eq!(generated.bit_length(), 128);
+        assert!(is_safe_prime(&generated, 20));
+    }
+
+    #[test]
+    #[ignore = "randomized 2048-bit generation; run explicitly in release mode"]
+    fn generates_2048_bit_safe_prime() {
+        let generated = generate_safe_prime(2048, 20);
+        assert_eq!(generated.bit_length(), 2048);
+        assert!(is_safe_prime(&generated, 20));
+    }
+
+    #[test]
     fn test_generator() {
-        let p = BigInt::from_u32(23); // Safe prime: (23-1)/2 = 11
-        let g = find_generator(&p);
-        assert!(!g.is_zero());
+        for (prime, order) in [(7, 3), (11, 5), (23, 11), (47, 23)] {
+            let modulus = BigInt::from_u32(prime);
+            let subgroup = BigInt::from_u32(order);
+            let g = find_generator(&modulus);
+            assert!(is_generator(&modulus, &g, &subgroup));
+            assert!(!is_generator(&modulus, &g, &subgroup.shift_left(1)));
+            assert!(!is_generator(&modulus, &BigInt::one(), &subgroup));
+            assert!(!is_generator(&modulus, &modulus.sub(&BigInt::one()), &subgroup.shift_left(1)));
+        }
     }
 }

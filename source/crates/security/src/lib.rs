@@ -20,8 +20,8 @@
 //!
 //! ## Usage
 //!
-//! ```ignore
-//! use plan9_security::hash::{sha256, sha512};
+//! ```
+//! use plan9_security::hash::sha256;
 //! use plan9_security::hmac::hmac_sha256;
 //! use plan9_security::random;
 //!
@@ -29,11 +29,8 @@
 //! let hash = sha256::hash(data);
 //! let mac = hmac_sha256(b"key", data);
 //!
-//! // Initialize random with seed
-//! let seed = [0x42u8; 32];
-//! random::init(&seed);
 //! let mut buf = [0u8; 32];
-//! random::fill(&mut buf);
+//! random::fill_secure(&mut buf).expect("host entropy unavailable");
 //! ```
 
 #![no_std]

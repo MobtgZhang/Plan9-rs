@@ -4,14 +4,15 @@
 //!
 //! ## Usage
 //!
-//! ```ignore
-//! use plan9_security::hkdf::{hkdf_extract, hkdf_expand};
+//! ```
+//! use plan9_security::hkdf::{hkdf_extract, hkdf_expand, HashType};
 //!
-//! // Extract a pseudorandom key from input key material and salt
-//! let prk = hkdf_extract(hash::SHA256, Some(salt), ikm);
-//!
-//! // Expand the PRK into output keying material
-//! let okm = hkdf_expand(hash::SHA256, &prk, info, 32);
+//! let ikm = [0x0b; 22];
+//! let salt: Vec<u8> = (0x00..=0x0c).collect();
+//! let info: Vec<u8> = (0xf0..=0xf9).collect();
+//! let prk = hkdf_extract(HashType::Sha256, Some(&salt), &ikm);
+//! let okm = hkdf_expand(HashType::Sha256, &prk, &info, 42);
+//! assert_eq!(&okm[..4], &[0x3c, 0xb2, 0x5f, 0x25]);
 //! ```
 
 

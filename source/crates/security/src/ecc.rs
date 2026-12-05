@@ -2,6 +2,10 @@
 //!
 //! Implements elliptic curve operations and ECDSA signature scheme.
 //!
+//! Named-curve private operations use RustCrypto fixed-width implementations.
+//! The generic `Point` arithmetic and legacy nonce helper are variable-time and
+//! must not be used on secrets. The integration is not a side-channel audit.
+//!
 //! ## Supported Curves
 //!
 //! - **P-256 (secp256r1)**: NIST P-256 curve
@@ -11,9 +15,8 @@
 //!
 //! ## Usage
 //!
-//! ```ignore
-//! use plan9_security::ecc::{EcdsaSignature, EcdsaPublicKey, EcdsaPrivateKey};
-//! use plan9_security::ecc::curve::Curve;
+//! ```no_run
+//! use plan9_security::ecc::{Curve, EcdsaPrivateKey};
 //!
 //! let curve = Curve::secp256k1();
 //! let private_key = EcdsaPrivateKey::generate(&curve);
@@ -24,11 +27,12 @@
 //! assert!(public_key.verify(message, &signature));
 //! ```
 
-
 extern crate alloc;
 
-use alloc::vec::Vec;
 use crate::bigint::BigInt;
+use crate::SecurityError;
+use alloc::vec::Vec;
+use zeroize::Zeroizing;
 
 /// Curve types supported by this implementation
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +48,7 @@ pub enum CurveType {
 }
 
 /// Represents an elliptic curve
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Curve {
     /// Curve type
     pub curve_type: CurveType,
@@ -367,13 +371,17 @@ impl Point {
 
         // λ = (3x² + a) / (2y) mod p
         let x_sq = self.x.square();
-        let numerator = x_sq.mod_mul(&BigInt::from_u32(3), p).mod_add(&self.curve.a, p);
+        let numerator = x_sq
+            .mod_mul(&BigInt::from_u32(3), p)
+            .mod_add(&self.curve.a, p);
         let denominator = self.y.mod_mul(&BigInt::from_u32(2), p);
 
         let lambda = denominator.mod_inverse(p).unwrap().mod_mul(&numerator, p);
 
         // x3 = λ² - 2x mod p
-        let x3 = lambda.square().mod_sub(&self.x.mul(&BigInt::from_u32(2)), p);
+        let x3 = lambda
+            .square()
+            .mod_sub(&self.x.mul(&BigInt::from_u32(2)), p);
 
         // y3 = λ(x - x3) - y mod p
         let y3 = lambda
@@ -451,12 +459,52 @@ pub struct EcdsaSignature {
 }
 
 /// ECDSA Private Key
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EcdsaPrivateKey {
-    /// The scalar value
-    pub scalar: BigInt,
-    /// The curve this key is for
-    pub(crate) curve: Curve,
+    secret: PrivateScalar,
+    curve: Curve,
+}
+
+#[derive(Clone)]
+enum PrivateScalar {
+    P256(p256::ecdsa::SigningKey),
+    P384(p384::ecdsa::SigningKey),
+    P521(p521::ecdsa::SigningKey),
+    Secp256k1(k256::ecdsa::SigningKey),
+}
+
+impl CurveType {
+    fn width(self) -> usize {
+        match self {
+            Self::P256 | Self::Secp256k1 => 32,
+            Self::P384 => 48,
+            Self::P521 => 66,
+        }
+    }
+
+    fn parameters(self) -> Curve {
+        match self {
+            Self::P256 => Curve::p256(),
+            Self::P384 => Curve::p384(),
+            Self::P521 => Curve::p521(),
+            Self::Secp256k1 => Curve::secp256k1(),
+        }
+    }
+}
+
+impl PrivateScalar {
+    fn import(curve: CurveType, bytes: &[u8]) -> Result<Self, SecurityError> {
+        if bytes.len() != curve.width() {
+            return Err(SecurityError::InvalidKeyLength);
+        }
+        match curve {
+            CurveType::P256 => p256::ecdsa::SigningKey::from_slice(bytes).map(Self::P256),
+            CurveType::P384 => p384::ecdsa::SigningKey::from_slice(bytes).map(Self::P384),
+            CurveType::P521 => p521::ecdsa::SigningKey::from_slice(bytes).map(Self::P521),
+            CurveType::Secp256k1 => k256::ecdsa::SigningKey::from_slice(bytes).map(Self::Secp256k1),
+        }
+        .map_err(|_| SecurityError::InvalidKeyLength)
+    }
 }
 
 impl EcdsaPrivateKey {
@@ -467,76 +515,145 @@ impl EcdsaPrivateKey {
 
     /// Generate a key or report that secure entropy is unavailable.
     pub fn try_generate(curve: &Curve) -> Result<Self, crate::SecurityError> {
-        let order_bits = curve.n.bit_length();
-        let mut bytes = alloc::vec![0; order_bits.div_ceil(8)];
+        let name = curve.curve_type;
+        if *curve != name.parameters() {
+            return Err(SecurityError::NotSupported);
+        }
+        let mut bytes = Zeroizing::new(alloc::vec![0; name.width()]);
         loop {
             crate::random::fill_secure(&mut bytes)?;
-            let scalar = bits_to_int(&bytes, order_bits);
-            if valid_scalar(&scalar, &curve.n) {
-                return Ok(Self::from_scalar(scalar, curve.clone()));
+            if name == CurveType::P521 {
+                bytes[0] &= 1;
+            }
+            if let Ok(secret) = PrivateScalar::import(name, &bytes) {
+                return Ok(Self {
+                    secret,
+                    curve: curve.clone(),
+                });
             }
         }
     }
 
-    /// Create a private key from a scalar
+    /// Create a private key from a legacy integer. Use `from_secret_bytes` for
+    /// fixed-width import; `BigInt` encoding depends on the scalar's length.
     pub fn from_scalar(scalar: BigInt, curve: Curve) -> Self {
-        Self {
-            scalar,
-            curve,
-        }
+        assert!(
+            !scalar.is_negative() && curve == curve.curve_type.parameters(),
+            "unsupported curve or scalar"
+        );
+        let bytes = Zeroizing::new(scalar.to_bytes_be());
+        let mut fixed = Zeroizing::new(alloc::vec![0; curve.curve_type.width()]);
+        let offset = fixed
+            .len()
+            .checked_sub(bytes.len())
+            .expect("invalid ECDSA scalar width");
+        fixed[offset..].copy_from_slice(&bytes);
+        Self::from_secret_bytes(curve.curve_type, &fixed).expect("invalid ECDSA scalar")
     }
 
-    /// Get the corresponding public key
+    /// Import a nonzero scalar in the exact byte width of the named curve.
+    pub fn from_secret_bytes(curve: CurveType, bytes: &[u8]) -> Result<Self, SecurityError> {
+        Ok(Self {
+            secret: PrivateScalar::import(curve, bytes)?,
+            curve: curve.parameters(),
+        })
+    }
+
+    /// Get the corresponding public key.
     pub fn to_public_key(&self) -> EcdsaPublicKey {
-        let generator = self.curve.point(&self.curve.gx, &self.curve.gy);
-        let point = generator.mul(&self.scalar);
-        EcdsaPublicKey { point }
+        let bytes = match &self.secret {
+            PrivateScalar::P256(key) => key
+                .verifying_key()
+                .to_encoded_point(false)
+                .as_bytes()
+                .to_vec(),
+            PrivateScalar::P384(key) => key
+                .verifying_key()
+                .to_encoded_point(false)
+                .as_bytes()
+                .to_vec(),
+            PrivateScalar::P521(key) => p521::ecdsa::VerifyingKey::from(key)
+                .to_encoded_point(false)
+                .as_bytes()
+                .to_vec(),
+            PrivateScalar::Secp256k1(key) => key
+                .verifying_key()
+                .to_encoded_point(false)
+                .as_bytes()
+                .to_vec(),
+        };
+        let width = self.curve.curve_type.width();
+        let x = BigInt::from_bytes_be(&bytes[1..1 + width]);
+        let y = BigInt::from_bytes_be(&bytes[1 + width..]);
+        EcdsaPublicKey {
+            point: self.curve.point(&x, &y),
+        }
     }
 
-    /// Sign a message (returns signature)
-    pub fn sign(&self, message: &[u8]) -> EcdsaSignature {
-        use crate::hash::sha256;
-        let order = &self.curve.n;
-        assert!(valid_scalar(&self.scalar, order), "invalid ECDSA private scalar");
-        let hash = sha256::hash(message);
-        let e = bits_to_int(&hash, order.bit_length());
-        let mut nonces = deterministic::Nonces::new(&hash, &self.scalar, order, None);
-        let generator = self.curve.point(&self.curve.gx, &self.curve.gy);
-
-        loop {
-            let k = nonces.next();
-            let r_point = generator.mul(&k);
-
-            // If R is infinity, try again
-            if r_point.is_infinity() {
-                continue;
-            }
-
-            // r = R.x mod n
-            let r = r_point.x.modulo(&self.curve.n);
-
-            // If r is zero, try again
-            if r.is_zero() {
-                continue;
-            }
-
-            // s = k^(-1) * (e + r * d) mod n
-            let k_inv = match k.mod_inverse(&self.curve.n) {
-                Some(inv) => inv,
-                None => continue,
-            };
-
-            let s = k_inv
-                .mod_mul(&e.mod_add(&r.mod_mul(&self.scalar, &self.curve.n), &self.curve.n), &self.curve.n)
-                .modulo(&self.curve.n);
-
-            // If s is zero, try again
-            if s.is_zero() {
-                continue;
-            }
-
-            return EcdsaSignature { r, s };
+    /// Sign a SHA-256 message digest using the named curve backend.
+    pub fn try_sign(&self, message: &[u8]) -> Result<EcdsaSignature, SecurityError> {
+        use p256::ecdsa::signature::hazmat::{PrehashSigner, RandomizedPrehashSigner};
+        let hash = crate::hash::sha256::hash(message);
+        fn decode(
+            result: Result<impl AsRef<[u8]>, p256::ecdsa::Error>,
+        ) -> Result<EcdsaSignature, SecurityError> {
+            let signature = result.map_err(|_| SecurityError::ComputationError)?;
+            let (r, s) = signature.as_ref().split_at(signature.as_ref().len() / 2);
+            Ok(EcdsaSignature {
+                r: BigInt::from_bytes_be(r),
+                s: BigInt::from_bytes_be(s),
+            })
         }
+        match &self.secret {
+            PrivateScalar::P256(key) => decode(
+                key.sign_prehash(&hash)
+                    .map(|sig: p256::ecdsa::Signature| sig.to_bytes()),
+            ),
+            PrivateScalar::P384(key) => decode(
+                key.sign_prehash(&hash)
+                    .map(|sig: p384::ecdsa::Signature| sig.to_bytes()),
+            ),
+            PrivateScalar::Secp256k1(key) => decode(
+                key.sign_prehash(&hash)
+                    .map(|sig: k256::ecdsa::Signature| sig.to_bytes()),
+            ),
+            PrivateScalar::P521(key) => {
+                let mut seed = Zeroizing::new([0; 32]);
+                crate::random::fill_secure(&mut *seed)?;
+                let mut rng = SigningRng(crate::random::Csprng::new(&seed));
+                let mut padded = [0; 66];
+                padded[34..].copy_from_slice(&hash);
+                decode(
+                    key.sign_prehash_with_rng(&mut rng, &padded)
+                        .map(|sig: p521::ecdsa::Signature| sig.to_bytes()),
+                )
+            }
+        }
+    }
+
+    /// Sign a message; use `try_sign` to handle entropy and computation failures.
+    pub fn sign(&self, message: &[u8]) -> EcdsaSignature {
+        self.try_sign(message).expect("ECDSA signing failed")
+    }
+}
+
+struct SigningRng(crate::random::Csprng);
+
+impl rand_core::CryptoRng for SigningRng {}
+
+impl rand_core::RngCore for SigningRng {
+    fn next_u32(&mut self) -> u32 {
+        rand_core::impls::next_u32_via_fill(self)
+    }
+    fn next_u64(&mut self) -> u64 {
+        rand_core::impls::next_u64_via_fill(self)
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        self.0.fill(dest);
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
     }
 }
 
@@ -563,10 +680,14 @@ impl EcdsaPublicKey {
 
         let n = &self.point.curve.n;
 
-        if !valid_scalar(&signature.r, n) || !valid_scalar(&signature.s, n)
-            || self.point.infinity || !self.point.is_on_curve()
-            || self.point.x.is_negative() || self.point.y.is_negative()
-            || self.point.x.cmp(&self.point.curve.p) >= 0 || self.point.y.cmp(&self.point.curve.p) >= 0
+        if !valid_scalar(&signature.r, n)
+            || !valid_scalar(&signature.s, n)
+            || self.point.infinity
+            || !self.point.is_on_curve()
+            || self.point.x.is_negative()
+            || self.point.y.is_negative()
+            || self.point.x.cmp(&self.point.curve.p) >= 0
+            || self.point.y.cmp(&self.point.curve.p) >= 0
         {
             return false;
         }
@@ -588,7 +709,10 @@ impl EcdsaPublicKey {
         let u2 = signature.r.mod_mul(&w, n);
 
         // P = u1 * G + u2 * Q
-        let generator = self.point.curve.point(&self.point.curve.gx, &self.point.curve.gy);
+        let generator = self
+            .point
+            .curve
+            .point(&self.point.curve.gx, &self.point.curve.gy);
         let p1 = generator.mul(&u1);
         let p2 = self.point.mul(&u2);
         let p = p1.add(&p2);
@@ -610,21 +734,55 @@ impl EcdsaPublicKey {
 pub mod ecdh {
     use super::*;
 
-    /// Generate shared secret using ECDH
+    /// Generate a fixed-width ECDH shared secret; returns an empty vector for an invalid peer.
     pub fn compute_shared_secret(
         private_key: &EcdsaPrivateKey,
         peer_public_key: &EcdsaPublicKey,
     ) -> Vec<u8> {
-        // Compute shared point
-        let shared_point = peer_public_key.point.mul(&private_key.scalar);
+        try_compute_shared_secret(private_key, peer_public_key).unwrap_or_default()
+    }
 
-        // If shared point is infinity, return empty
-        if shared_point.is_infinity() {
-            return Vec::new();
+    /// Derive the fixed-width ECDH x-coordinate after validating the peer.
+    pub fn try_compute_shared_secret(
+        private_key: &EcdsaPrivateKey,
+        peer_public_key: &EcdsaPublicKey,
+    ) -> Result<Vec<u8>, SecurityError> {
+        let point = &peer_public_key.point;
+        if private_key.curve != point.curve
+            || point.infinity
+            || point.x.is_negative()
+            || point.y.is_negative()
+        {
+            return Err(SecurityError::InvalidKeyLength);
         }
-
-        // Use x coordinate as shared secret
-        shared_point.x.to_bytes_be()
+        let width = private_key.curve.curve_type.width();
+        let mut encoded = alloc::vec![0; 1 + 2 * width];
+        encoded[0] = 4;
+        for (slot, coordinate) in encoded[1..]
+            .chunks_exact_mut(width)
+            .zip([&point.x, &point.y])
+        {
+            let bytes = coordinate.to_bytes_be();
+            let start = width
+                .checked_sub(bytes.len())
+                .ok_or(SecurityError::InvalidKeyLength)?;
+            slot[start..].copy_from_slice(&bytes);
+        }
+        macro_rules! derive_secret {
+            ($backend:ident, $key:ident) => {{
+                let peer = $backend::PublicKey::from_sec1_bytes(&encoded)
+                    .map_err(|_| SecurityError::InvalidKeyLength)?;
+                $backend::ecdh::diffie_hellman($key.as_nonzero_scalar(), peer.as_affine())
+                    .raw_secret_bytes()
+                    .to_vec()
+            }};
+        }
+        Ok(match &private_key.secret {
+            PrivateScalar::P256(key) => derive_secret!(p256, key),
+            PrivateScalar::P384(key) => derive_secret!(p384, key),
+            PrivateScalar::P521(key) => derive_secret!(p521, key),
+            PrivateScalar::Secp256k1(key) => derive_secret!(k256, key),
+        })
     }
 }
 
@@ -633,7 +791,7 @@ pub mod deterministic {
     use super::*;
     use crate::hmac::hmac_sha256;
 
-    /// Generate deterministic k using RFC 6979 with HMAC-SHA256.
+    /// Legacy variable-time RFC 6979 helper. Do not call with production secrets.
     pub fn generate_k(
         message_hash: &[u8],
         private_key_scalar: &BigInt,
@@ -650,11 +808,20 @@ pub mod deterministic {
     }
 
     impl<'a> Nonces<'a> {
-        pub(super) fn new(hash: &[u8], scalar: &BigInt, order: &'a BigInt, nonce: Option<&[u8]>) -> Self {
+        pub(super) fn new(
+            hash: &[u8],
+            scalar: &BigInt,
+            order: &'a BigInt,
+            nonce: Option<&[u8]>,
+        ) -> Self {
             assert!(valid_scalar(scalar, order), "invalid ECDSA private scalar");
             let bits = order.bit_length();
             let width = bits.div_ceil(8);
-            let mut state = Self { key: [0; 32], value: [1; 32], order };
+            let mut state = Self {
+                key: [0; 32],
+                value: [1; 32],
+                order,
+            };
             let mut input = Vec::from(state.value);
             input.push(0);
             for number in [scalar.clone(), bits_to_int(hash, bits).modulo(order)] {
@@ -753,10 +920,19 @@ mod tests {
 
     #[test]
     fn standard_generators_have_the_correct_order() {
-        for curve in [Curve::p256(), Curve::p384(), Curve::p521(), Curve::secp256k1()] {
+        for curve in [
+            Curve::p256(),
+            Curve::p384(),
+            Curve::p521(),
+            Curve::secp256k1(),
+        ] {
             let generator = curve.point(&curve.gx, &curve.gy);
             assert!(generator.is_on_curve(), "{:?}", curve.curve_type);
-            assert!(generator.mul(&curve.n).is_infinity(), "{:?}", curve.curve_type);
+            assert!(
+                generator.mul(&curve.n).is_infinity(),
+                "{:?}",
+                curve.curve_type
+            );
         }
     }
 
@@ -767,11 +943,26 @@ mod tests {
         let scalar = parse("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
         let hash = crate::hash::sha256::hash(b"sample");
         let nonce = deterministic::generate_k(&hash, &scalar, &curve.n, None);
-        assert_eq!(nonce.cmp(&parse("a6e3c57dd01abe90086538398355dd4c3b17aa873382b0f24d6129493d8aad60")), 0);
+        assert_eq!(
+            nonce.cmp(&parse(
+                "a6e3c57dd01abe90086538398355dd4c3b17aa873382b0f24d6129493d8aad60"
+            )),
+            0
+        );
         let key = EcdsaPrivateKey::from_scalar(scalar, curve);
         let signature = key.sign(b"sample");
-        assert_eq!(signature.r.cmp(&parse("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716")), 0);
-        assert_eq!(signature.s.cmp(&parse("f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")), 0);
+        assert_eq!(
+            signature.r.cmp(&parse(
+                "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716"
+            )),
+            0
+        );
+        assert_eq!(
+            signature.s.cmp(&parse(
+                "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"
+            )),
+            0
+        );
         assert!(key.to_public_key().verify(b"sample", &signature));
     }
 
@@ -787,5 +978,53 @@ mod tests {
 
         // Verification should fail for wrong message
         assert!(!public_key.verify(wrong_message, &signature));
+    }
+
+    #[test]
+    fn named_curve_private_operations_and_peer_validation() {
+        for name in [
+            CurveType::P256,
+            CurveType::P384,
+            CurveType::P521,
+            CurveType::Secp256k1,
+        ] {
+            let width = name.width();
+            let curve = name.parameters();
+            let mut bytes = alloc::vec![0; width];
+            assert!(EcdsaPrivateKey::from_secret_bytes(name, &bytes).is_err());
+            assert!(EcdsaPrivateKey::from_secret_bytes(name, &bytes[..width - 1]).is_err());
+            bytes[width - 1] = 1;
+            let alice = EcdsaPrivateKey::from_secret_bytes(name, &bytes).unwrap();
+            bytes[width - 1] = 2;
+            let bob = EcdsaPrivateKey::from_secret_bytes(name, &bytes).unwrap();
+            let alice_public = alice.to_public_key();
+            let bob_public = bob.to_public_key();
+            assert_eq!(alice_public.point.x, curve.gx);
+            assert_eq!(alice_public.point.y, curve.gy);
+            let message = b"fixed-width private operation test";
+            let signature = alice.try_sign(message).unwrap();
+            assert!(alice_public.verify(message, &signature), "{name:?}");
+            assert!(!bob_public.verify(message, &signature));
+            let shared = ecdh::try_compute_shared_secret(&alice, &bob_public).unwrap();
+            assert_eq!(shared.len(), width);
+            assert_eq!(
+                shared,
+                ecdh::try_compute_shared_secret(&bob, &alice_public).unwrap()
+            );
+            assert_eq!(BigInt::from_bytes_be(&shared), bob_public.point.x);
+            let invalid = EcdsaPublicKey {
+                point: curve.point(&BigInt::zero(), &BigInt::zero()),
+            };
+            assert!(ecdh::try_compute_shared_secret(&alice, &invalid).is_err());
+            let wrong_curve = if name == CurveType::P256 {
+                Curve::secp256k1()
+            } else {
+                Curve::p256()
+            };
+            let wrong_peer = EcdsaPublicKey {
+                point: wrong_curve.point(&wrong_curve.gx, &wrong_curve.gy),
+            };
+            assert!(ecdh::try_compute_shared_secret(&alice, &wrong_peer).is_err());
+        }
     }
 }
