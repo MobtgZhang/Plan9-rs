@@ -18,11 +18,11 @@ use alloc::sync::Arc;
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 pub mod wire;
-#[cfg(unix)]
+#[cfg(all(feature = "std", unix))]
 mod native;
-#[cfg(unix)]
+#[cfg(all(feature = "std", unix))]
 pub use native::{build_native_index, check_native_index, check_native_index_sections, format_native_partition};
 
 /// Venti server configuration
@@ -165,7 +165,7 @@ pub trait ArenaStorage: Send {
     fn sync(&mut self) -> Result<(), VentiError>;
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 impl ArenaStorage for std::fs::File {
     fn len(&mut self) -> Result<u64, VentiError> {
         Ok(self.metadata().map_err(|_| VentiError::IoError)?.len())
@@ -528,7 +528,7 @@ pub struct VentiServer {
     config: VentiServerConfig,
     /// Arena
     arena: RefCell<Option<Arena>>,
-    #[cfg(unix)]
+    #[cfg(all(feature = "std", unix))]
     native: RefCell<Option<native::NativeArena>>,
     /// Index
     index: Index,
@@ -546,7 +546,7 @@ impl VentiServer {
     pub fn new(config: VentiServerConfig) -> Self {
         Self {
             arena: RefCell::new(None),
-            #[cfg(unix)]
+            #[cfg(all(feature = "std", unix))]
             native: RefCell::new(None),
             index: Index::new(&config.index_path),
             cache: VentiCache::new(config.max_cache_size),
@@ -559,7 +559,7 @@ impl VentiServer {
     }
 
     /// Open the arena file and reconstruct its index from the durable records.
-    #[cfg(not(target_os = "none"))]
+    #[cfg(feature = "std")]
     pub fn init(&mut self) -> Result<(), VentiError> {
         #[cfg(unix)]
         if self.native.get_mut().is_some() {
@@ -579,7 +579,7 @@ impl VentiServer {
         self.init_with_storage(Box::new(file))
     }
 
-    #[cfg(not(target_os = "none"))]
+    #[cfg(feature = "std")]
     pub fn init_read_only(&mut self) -> Result<(), VentiError> {
         #[cfg(unix)]
         if self.native.get_mut().is_some() {
@@ -598,20 +598,20 @@ impl VentiServer {
         self.init_with_storage(Box::new(file))
     }
 
-    #[cfg(unix)]
+    #[cfg(all(feature = "std", unix))]
     pub fn open_native_index(&mut self, paths: &[&std::path::Path]) -> std::io::Result<()> {
         self.native.get_mut().as_mut()
             .ok_or_else(|| std::io::Error::other("disk index requires a native Venti arena"))?
             .open_index(paths)
     }
 
-    #[cfg(target_os = "none")]
+    #[cfg(not(feature = "std"))]
     pub fn init(&mut self) -> Result<(), VentiError> {
         self.arena.get_mut().as_ref().map(|_| ()).ok_or(VentiError::NotInitialized)
     }
 
     pub fn init_with_storage(&mut self, storage: Box<dyn ArenaStorage>) -> Result<(), VentiError> {
-        #[cfg(unix)]
+        #[cfg(all(feature = "std", unix))]
         if self.native.get_mut().is_some() {
             return Ok(());
         }
@@ -636,7 +636,7 @@ impl VentiServer {
     }
 
     fn read_block(&self, score: &Score, kind: Option<BlockType>) -> Result<Vec<u8>, VentiError> {
-        #[cfg(unix)]
+        #[cfg(all(feature = "std", unix))]
         if let Some(arena) = self.native.borrow().as_ref() {
             let data = arena.read(score, kind)?;
             self.read_count.fetch_add(1, Ordering::SeqCst);
@@ -679,7 +679,7 @@ impl VentiServer {
         // Calculate score (SHA-1 hash)
         let score = block_score(data);
 
-        #[cfg(unix)]
+        #[cfg(all(feature = "std", unix))]
         if let Some(arena) = self.native.borrow_mut().as_mut() {
             if arena.append(score, data, block_type, self.config.max_block_size)? {
                 self.write_count.fetch_add(1, Ordering::SeqCst);
@@ -725,7 +725,7 @@ impl VentiServer {
 
     /// Flush the arena to storage.
     pub fn sync(&mut self) -> Result<(), VentiError> {
-        #[cfg(unix)]
+        #[cfg(all(feature = "std", unix))]
         if let Some(arena) = self.native.get_mut() {
             return arena.sync();
         }
@@ -885,7 +885,7 @@ mod tests {
         assert_eq!(BlockType::from_u32(2), BlockType::Root);
     }
 
-    #[cfg(not(target_os = "none"))]
+    #[cfg(feature = "std")]
     #[test]
     fn arena_reopens_recovers_partial_tail_and_rejects_corruption() {
         use std::io::{Seek, SeekFrom, Write};

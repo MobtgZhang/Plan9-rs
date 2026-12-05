@@ -4,12 +4,16 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-std = ["plan9_libventi/std", "dep:plan9-servers"]
+std = ["plan9_libventi/std", "dep:plan9-servers", "dep:zeroize", "dep:libc"]
 
 [dependencies]
 plan9-common = { path = "../common", features = ["alloc"] }
 plan9-servers = { path = "../servers", optional = true }
 plan9_libventi = { path = "../libventi", features = ["alloc"] }
+zeroize = { version = "1.8", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [[bin]]
 name = "rust-fossil"

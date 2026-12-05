@@ -3,12 +3,26 @@ name = "plan9-servers"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = ["std"]
+std = ["dep:plan9_libplumb"]
+
 [dependencies]
 plan9-common = { path = "../common" }
 plan9-security = { path = "../security" }
 
 [target.'cfg(unix)'.dependencies]
-plan9_libplumb = { path = "../libplumb", features = ["std"] }
+plan9_libplumb = { path = "../libplumb", features = ["std"], optional = true }
 
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
 plan9_libventi = { path = "../libventi", features = ["std"] }
+
+[[bin]]
+name = "rust-plumber"
+path = "src/bin/rust-plumber.rs"
+required-features = ["std"]
+
+[[bin]]
+name = "rust-venti"
+path = "src/bin/rust-venti.rs"
+required-features = ["std"]

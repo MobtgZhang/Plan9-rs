@@ -5,7 +5,7 @@
 #![no_std]
 
 extern crate alloc;
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 extern crate std;
 
 pub mod fs;
@@ -22,7 +22,7 @@ pub mod p9server;
 pub mod net;
 pub mod venti;
 pub mod rio;
-#[cfg(unix)]
+#[cfg(all(feature = "std", unix))]
 pub mod plumb;
 
 pub use fs::{FileServer, MountTable, MountEntry};
