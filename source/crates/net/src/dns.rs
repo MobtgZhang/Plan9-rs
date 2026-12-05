@@ -313,55 +313,7 @@ impl DnsRecord {
 
     /// Decode DNS name from wire format
     pub fn decode_name(buf: &[u8]) -> Result<String, ()> {
-        let mut result = String::new();
-        let mut i = 0;
-        let mut jumped = false;
-
-        while i < buf.len() {
-            let len = buf[i];
-
-            if len == 0 {
-                // Track end offset only on the first walk so callers can
-                // continue parsing the remaining record fields.
-                if !jumped {
-                    let _end_offset = i + 1;
-                }
-                break;
-            }
-
-            // Check for compression pointer
-            if (len & 0xC0) == 0xC0 {
-                if !jumped {
-                    i += 2;
-                }
-                if i >= buf.len() {
-                    return Err(());
-                }
-                let jump_offset = ((len & 0x3F) as usize) << 8 | (buf[i - 1] as usize);
-                i = jump_offset;
-                jumped = true;
-                continue;
-            }
-
-            i += 1;
-            if i + (len as usize) > buf.len() {
-                return Err(());
-            }
-
-            if !result.is_empty() {
-                result.push('.');
-            }
-
-            let label = &buf[i..i + (len as usize)];
-            if let Ok(s) = core::str::from_utf8(label) {
-                result.push_str(s);
-            } else {
-                return Err(());
-            }
-            i += len as usize;
-        }
-
-        Ok(result)
+        DnsPacket::parse_name(buf, 0).map(|(name, _)| name)
     }
 }
 
@@ -492,62 +444,40 @@ impl DnsPacket {
     /// Parse a domain name from wire format
     fn parse_name(buf: &[u8], mut offset: usize) -> Result<(String, usize), ()> {
         let mut result = String::new();
-        let _original_offset = offset;
-        let mut jumped = false;
-        let mut jumps = 0;
-        const MAX_JUMPS: usize = 10;
+        let mut wire_end = None;
+        let mut pointer_limit = offset;
+        let mut expanded_len = 1;
 
         loop {
-            if jumps > MAX_JUMPS {
-                return Err(());
-            }
-
-            if offset >= buf.len() {
-                return Err(());
-            }
-
-            let len = buf[offset];
-
-            if len == 0 {
-                if !jumped {
-                    offset += 1;
+            let len = usize::from(*buf.get(offset).ok_or(())?);
+            match len {
+                0 => return Ok((result, wire_end.unwrap_or(offset + 1))),
+                1..=63 => {
+                    expanded_len += 1 + len;
+                    if expanded_len > 255 {
+                        return Err(());
+                    }
+                    let end = offset + 1 + len;
+                    let label = buf.get(offset + 1..end).ok_or(())?;
+                    if !result.is_empty() {
+                        result.push('.');
+                    }
+                    result.push_str(core::str::from_utf8(label).map_err(|_| ())?);
+                    offset = end;
                 }
-                break;
-            }
-
-            if (len & 0xC0) == 0xC0 {
-                if offset + 1 >= buf.len() {
-                    return Err(());
+                192..=255 => {
+                    let low = usize::from(*buf.get(offset + 1).ok_or(())?);
+                    let target = ((len & 0x3f) << 8) | low;
+                    if target >= pointer_limit {
+                        return Err(());
+                    }
+                    wire_end.get_or_insert(offset + 2);
+                    pointer_limit = target;
+                    offset = target;
                 }
-                if !jumped {
-                    offset += 2;
-                }
-                let new_offset = ((len & 0x3F) as usize) << 8 | (buf[offset + 1 - (if jumped {2} else {0})] as usize);
-                offset = new_offset;
-                jumped = true;
-                jumps += 1;
-                continue;
+                _ => return Err(()),
             }
-
-            offset += 1;
-            if offset + (len as usize) > buf.len() {
-                return Err(());
-            }
-
-            if !result.is_empty() {
-                result.push('.');
-            }
-
-            let label = &buf[offset..offset + (len as usize)];
-            if let Ok(s) = core::str::from_utf8(label) {
-                result.push_str(s);
-            } else {
-                return Err(());
-            }
-            offset += len as usize;
         }
-
-        Ok((result, offset))
     }
 
     /// Get all A records (IPv4 addresses)
@@ -572,6 +502,27 @@ impl DnsPacket {
     /// Get first AAAA record
     pub fn get_first_aaaa(&self) -> Option<[u8; 16]> {
         self.get_aaaa_records().into_iter().next()
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::{DnsPacket, DnsRecord};
+
+    #[test]
+    fn compressed_name_preserves_wire_end_across_multiple_pointers() {
+        let wire = [1, b'a', 0, 1, b'b', 0xc0, 0, 0xc0, 3, 42];
+        let (name, end) = DnsPacket::parse_name(&wire, 7).unwrap();
+        assert_eq!(name, "b.a");
+        assert_eq!(end, 9);
+    }
+
+    #[test]
+    fn rejects_invalid_name_encodings() {
+        assert!(DnsPacket::parse_name(&[1, b'a', 0xc0, 0], 0).is_err());
+        assert!(DnsRecord::decode_name(&[0xc0]).is_err());
+        assert!(DnsRecord::decode_name(&[1, b'a']).is_err());
+        assert!(DnsRecord::decode_name(&[0x40, 0]).is_err());
     }
 }
 

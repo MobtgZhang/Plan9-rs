@@ -10,8 +10,9 @@
 
 #![allow(dead_code)]
 
-use core::cell::UnsafeCell;
+use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use plan9_common::sync::Mutex;
 
 // ============================================================================
 // I/O Port Abstraction (mirrors drivers/keyboard.rs pattern so the same
@@ -28,11 +29,13 @@ pub trait PortIo {
     fn inp(port: u16) -> u8;
     /// Write a byte to an I/O port.
     fn outp(port: u16, value: u8);
+    /// Hold the DSP reset line high for at least three microseconds.
+    fn delay_reset() {}
 }
 
 /// Default simulator used when no real backend is wired in.
 ///
-/// `inp` on the DSP read status / data port returns 0xAA, which is the
+/// `inp` on the DSP read data port returns 0xAA, which is the
 /// signature byte the Sound Blaster 16 DSP emits to confirm a successful
 /// reset. This is enough for the unit tests below to verify the probe
 /// command sequence without requiring real hardware.
@@ -40,13 +43,10 @@ pub struct SimulatedPort;
 
 impl PortIo for SimulatedPort {
     fn inp(port: u16) -> u8 {
-        // Read-buffer port (0x0E for SB16 DSP) returns 0xAA on a freshly
-        // reset device. All other reads return 0x00 which is a benign
-        // "no data" response from any controller register.
-        if port == 0x22E {
-            0xAA
-        } else {
-            0x00
+        match port {
+            sb16::DSP_READ_STATUS => 0x80,
+            sb16::DSP_READ_DATA => 0xaa,
+            _ => 0,
         }
     }
 
@@ -154,22 +154,20 @@ pub struct DmaBuffer {
     /// Buffer address (virtual address in software simulation)
     addr: usize,
     /// Underlying data storage
-    storage: UnsafeCell<alloc::vec::Vec<u8>>,
+    storage: RefCell<alloc::vec::Vec<u8>>,
     /// Buffer size
     size: usize,
     /// Current position
-    pos: UnsafeCell<u32>,
+    pos: Cell<u32>,
     /// Total written (for read tracking)
-    written: UnsafeCell<u64>,
+    written: Cell<u64>,
     /// Index of the next half to be returned by `poll` (0 or 1).
-    /// Incremented each time `poll` notices a half-buffer transition.
-    next_half: UnsafeCell<u8>,
-    /// Count of half-buffer transitions that have been delivered to the
+    next_half: Cell<u8>,
+    /// Count of half-buffer transitions still to be delivered to the
     /// caller through [`take_half_complete`](Self::take_half_complete).
-    half_pending: UnsafeCell<u8>,
-    /// Set to true when the consumer reaches the end of the buffer; the
-    /// next `poll` rewinds the position and clears the flag.
-    end_of_buffer: UnsafeCell<bool>,
+    half_pending: Cell<u64>,
+    /// Set when the consumer wraps, until the caller takes the event.
+    end_of_buffer: Cell<bool>,
 }
 
 impl DmaBuffer {
@@ -177,13 +175,13 @@ impl DmaBuffer {
     pub fn new(addr: usize, size: usize) -> Self {
         Self {
             addr,
-            storage: UnsafeCell::new(alloc::vec![0u8; size]),
+            storage: RefCell::new(alloc::vec![0u8; size]),
             size,
-            pos: UnsafeCell::new(0),
-            written: UnsafeCell::new(0),
-            next_half: UnsafeCell::new(0),
-            half_pending: UnsafeCell::new(0),
-            end_of_buffer: UnsafeCell::new(false),
+            pos: Cell::new(0),
+            written: Cell::new(0),
+            next_half: Cell::new(0),
+            half_pending: Cell::new(0),
+            end_of_buffer: Cell::new(false),
         }
     }
 
@@ -199,12 +197,12 @@ impl DmaBuffer {
 
     /// Get current position
     pub fn position(&self) -> u32 {
-        unsafe { *self.pos.get() }
+        self.pos.get()
     }
 
     /// Set current position
     pub fn set_position(&self, pos: u32) {
-        unsafe { *self.pos.get() = pos.min(self.size as u32); }
+        self.pos.set(pos.min(self.size as u32));
     }
 
     /// Get remaining bytes
@@ -215,28 +213,26 @@ impl DmaBuffer {
     /// Reset position to beginning and clear half-buffer markers.
     pub fn reset(&self) {
         self.set_position(0);
-        unsafe {
-            *self.next_half.get() = 0;
-            *self.half_pending.get() = 0;
-            *self.end_of_buffer.get() = false;
-        }
+        self.next_half.set(0);
+        self.half_pending.set(0);
+        self.end_of_buffer.set(false);
     }
 
     /// Copy `data` into the buffer starting at the current position.
     /// Returns the number of bytes copied. The position is advanced.
     pub fn copy_in(&self, data: &[u8]) -> usize {
-        let storage = unsafe { &mut *self.storage.get() };
+        let mut storage = self.storage.borrow_mut();
         let pos = self.position() as usize;
         let n = data.len().min(storage.len() - pos);
         storage[pos..pos + n].copy_from_slice(&data[..n]);
         self.set_position((pos + n) as u32);
-        unsafe { *self.written.get() += n as u64 };
+        self.written.set(self.written.get().saturating_add(n as u64));
         n
     }
 
     /// Copy up to `buf.len()` bytes from the current position into `buf`.
     pub fn copy_out(&self, buf: &mut [u8]) -> usize {
-        let storage = unsafe { &*self.storage.get() };
+        let storage = self.storage.borrow();
         let pos = self.position() as usize;
         let n = buf.len().min(storage.len() - pos);
         buf[..n].copy_from_slice(&storage[pos..pos + n]);
@@ -247,7 +243,7 @@ impl DmaBuffer {
     /// Total bytes that have been written into the buffer through
     /// [`copy_in`](Self::copy_in).
     pub fn total_written(&self) -> u64 {
-        unsafe { *self.written.get() }
+        self.written.get()
     }
 
     /// Size of one half of the buffer.
@@ -258,21 +254,18 @@ impl DmaBuffer {
     /// Returns true if `poll` has signalled a half-buffer transition that
     /// has not yet been consumed by [`take_half_complete`](Self::take_half_complete).
     pub fn has_half_complete(&self) -> bool {
-        unsafe { *self.half_pending.get() > 0 }
+        self.half_pending.get() > 0
     }
 
     /// Returns the half-buffer index (0 or 1) that has just finished and
     /// clears the pending transition flag. Returns `None` if no transition
     /// is pending.
     pub fn take_half_complete(&self) -> Option<u8> {
-        unsafe {
-            if *self.half_pending.get() == 0 {
-                None
-            } else {
-                *self.half_pending.get() -= 1;
-                Some(*self.next_half.get() ^ 1)
-            }
-        }
+        let pending = self.half_pending.get().checked_sub(1)?;
+        self.half_pending.set(pending);
+        let half = self.next_half.get();
+        self.next_half.set(half ^ 1);
+        Some(half)
     }
 
     /// Drive the buffer forward: detect half-buffer transitions and wrap
@@ -284,38 +277,35 @@ impl DmaBuffer {
     /// to have drained since the previous call. It is added to the
     /// internal position.
     pub fn poll(&self, consumed: u32) {
-        let mut pos = self.position();
-        pos = pos.saturating_add(consumed);
-        if pos as usize >= self.size {
-            pos = 0;
-            unsafe { *self.end_of_buffer.get() = true };
-            unsafe { *self.next_half.get() = 0 };
-            unsafe { *self.half_pending.get() = 0 };
-        } else {
-            let half = self.half_size() as u32;
-            let cur_half = if pos < half { 0 } else { 1 };
-            unsafe {
-                if cur_half != *self.next_half.get() {
-                    *self.next_half.get() = cur_half;
-                    // Saturate at 2 pending events to avoid runaway counters
-                    if *self.half_pending.get() < 2 {
-                        *self.half_pending.get() += 1;
-                    }
-                }
-            }
+        if consumed == 0 || self.size == 0 {
+            return;
         }
-        self.set_position(pos);
+        let size = self.size as u64;
+        let start = u64::from(self.position()) % size;
+        let end = start + u64::from(consumed);
+        let wraps = end / size;
+        let position = end % size;
+        let half_size = self.half_size() as u64;
+        if half_size != 0 {
+            let start_half = u8::from(start >= half_size);
+            let crossed = 2 * wraps + u64::from(position >= half_size) - u64::from(start_half);
+            let pending = self.half_pending.get();
+            if pending == 0 {
+                self.next_half.set(start_half);
+            }
+            self.half_pending.set(pending.saturating_add(crossed));
+        }
+        if wraps != 0 {
+            self.end_of_buffer.set(true);
+        }
+        self.set_position(position as u32);
     }
 
     /// Returns true if the buffer has wrapped at least once since the
     /// last call to [`reset`](Self::reset). The flag is read-once: each
     /// call clears it.
     pub fn take_end_of_buffer(&self) -> bool {
-        unsafe {
-            let v = *self.end_of_buffer.get();
-            *self.end_of_buffer.get() = false;
-            v
-        }
+        self.end_of_buffer.replace(false)
     }
 }
 
@@ -342,7 +332,7 @@ struct AudioDeviceState {
     /// Master volume (0-100)
     master_volume: AtomicU32,
     /// DMA buffer
-    dma_buf: UnsafeCell<Option<DmaBuffer>>,
+    dma_buf: Option<DmaBuffer>,
     /// Last reported number of bytes consumed by the DMA controller
     /// (used by [`AudioDevice::poll`] to advance the position).
     last_consumed: AtomicU32,
@@ -368,7 +358,7 @@ impl AudioDeviceState {
             recording: AtomicBool::new(false),
             volume: AtomicU32::new(80),
             master_volume: AtomicU32::new(80),
-            dma_buf: UnsafeCell::new(None),
+            dma_buf: None,
             last_consumed: AtomicU32::new(0),
             half_events: AtomicU32::new(0),
             end_of_buffer: AtomicBool::new(false),
@@ -378,7 +368,7 @@ impl AudioDeviceState {
 
 /// Audio device
 pub struct AudioDevice {
-    state: UnsafeCell<AudioDeviceState>,
+    state: Mutex<AudioDeviceState>,
 }
 
 /// Helper that reads the address and size out of the optional DMA buffer
@@ -386,13 +376,8 @@ pub struct AudioDevice {
 /// keeping the playback / capture programmer happy without forcing it to
 /// unwrap an `Option`.
 ///
-/// # Safety
-/// `ptr` must originate from `AudioDeviceState::dma_buf.get()` and the
-/// `AudioDevice` must hold an exclusive borrow of the state at the time
-/// of the call.
-unsafe fn dma_addr_size(ptr: *mut Option<DmaBuffer>) -> (usize, usize) {
-    (*ptr)
-        .as_ref()
+fn dma_addr_size(buffer: Option<&DmaBuffer>) -> (usize, usize) {
+    buffer
         .map(|b| (b.address(), b.size()))
         .unwrap_or((0, 0))
 }
@@ -401,7 +386,7 @@ impl AudioDevice {
     /// Create new audio device
     pub const fn new() -> Self {
         Self {
-            state: UnsafeCell::new(AudioDeviceState::new()),
+            state: Mutex::new(AudioDeviceState::new()),
         }
     }
     
@@ -416,7 +401,10 @@ impl AudioDevice {
     /// In environments without real hardware the function still succeeds but
     /// records `AudioDeviceType::Unknown` so callers can degrade gracefully.
     pub fn init(&self) -> Result<(), AudioError> {
-        let state = unsafe { &mut *self.state.get() };
+        let mut state = self.state.lock();
+        if state.enabled.load(Ordering::SeqCst) {
+            return Ok(());
+        }
 
         // Probe order: SB16, AC97, HDAudio, USB
         if sb16::probe::<SimulatedPort>() {
@@ -432,7 +420,7 @@ impl AudioDevice {
         // controller can manage without auto-init wrapping, which makes
         // it the natural size for double-buffered playback.
         let dma = DmaBuffer::new(0x1000, 64 * 1024);
-        state.dma_buf = UnsafeCell::new(Some(dma));
+        state.dma_buf = Some(dma);
 
         // Reset software bookkeeping. The DMA counters should start at
         // zero so the first `poll` call cannot mis-detect a half-buffer
@@ -447,7 +435,7 @@ impl AudioDevice {
     
     /// Configure audio format
     pub fn configure(&self, config: AudioConfig) -> Result<(), AudioError> {
-        let state = unsafe { &mut *self.state.get() };
+        let mut state = self.state.lock();
         
         if !state.enabled.load(Ordering::SeqCst) {
             return Err(AudioError::NotEnabled);
@@ -464,31 +452,31 @@ impl AudioDevice {
     
     /// Get current configuration
     pub fn config(&self) -> AudioConfig {
-        let state = unsafe { &*self.state.get() };
+        let state = self.state.lock();
         state.config
     }
     
     /// Set volume (0-100)
     pub fn set_volume(&self, volume: u32) {
-        let state = unsafe { &mut *self.state.get() };
+        let state = self.state.lock();
         state.volume.store(volume.min(100), Ordering::SeqCst);
     }
     
     /// Get volume
     pub fn volume(&self) -> u32 {
-        let state = unsafe { &*self.state.get() };
+        let state = self.state.lock();
         state.volume.load(Ordering::SeqCst)
     }
     
     /// Set master volume (0-100)
     pub fn set_master_volume(&self, volume: u32) {
-        let state = unsafe { &mut *self.state.get() };
+        let state = self.state.lock();
         state.master_volume.store(volume.min(100), Ordering::SeqCst);
     }
     
     /// Get master volume
     pub fn master_volume(&self) -> u32 {
-        let state = unsafe { &*self.state.get() };
+        let state = self.state.lock();
         state.master_volume.load(Ordering::SeqCst)
     }
     
@@ -499,7 +487,10 @@ impl AudioDevice {
     /// transfer is initiated by the IRQ handler when a buffer half has been
     /// consumed.
     pub fn start_playback(&self) -> Result<(), AudioError> {
-        let state = unsafe { &mut *self.state.get() };
+        Self::start_playback_locked(&self.state.lock())
+    }
+
+    fn start_playback_locked(state: &AudioDeviceState) -> Result<(), AudioError> {
 
         if !state.enabled.load(Ordering::SeqCst) {
             return Err(AudioError::NotEnabled);
@@ -515,10 +506,7 @@ impl AudioDevice {
         state.half_events.store(0, Ordering::SeqCst);
         state.end_of_buffer.store(false, Ordering::SeqCst);
 
-        // Cache the DMA buffer address/size once so the device-specific
-        // programmer can pick them up. This avoids repeating the
-        // `unsafe { *mut } -> &Option` dance four times below.
-        let (dma_addr, dma_size) = unsafe { dma_addr_size(state.dma_buf.get()) };
+        let (dma_addr, dma_size) = dma_addr_size(state.dma_buf.as_ref());
         let channels = state.config.channels as u8;
         let bits = state.config.format.bits_per_sample();
 
@@ -528,7 +516,6 @@ impl AudioDevice {
         match state.device_type {
             AudioDeviceType::SoundBlaster16 => {
                 sb16::set_sample_rate(state.config.sample_rate)?;
-                sb16::speaker_on();
                 sb16::dma_program_playback::<SimulatedPort>(
                     state.config.sample_rate,
                     channels,
@@ -536,6 +523,7 @@ impl AudioDevice {
                     dma_addr,
                     dma_size,
                 )?;
+                sb16::speaker_enable::<SimulatedPort>();
             }
             AudioDeviceType::AC97 | AudioDeviceType::HDAudio => {
                 ac97::set_sample_rate(state.config.sample_rate)?;
@@ -552,7 +540,7 @@ impl AudioDevice {
         }
 
         // Rewind the DMA buffer to the start of the queued audio.
-        if let Some(dma) = unsafe { (*state.dma_buf.get()).as_ref() } {
+        if let Some(dma) = state.dma_buf.as_ref() {
             dma.reset();
         }
 
@@ -562,13 +550,13 @@ impl AudioDevice {
 
     /// Stop playback
     pub fn stop_playback(&self) {
-        let state = unsafe { &mut *self.state.get() };
+        let state = self.state.lock();
         if !state.playing.load(Ordering::SeqCst) {
             return;
         }
         match state.device_type {
             AudioDeviceType::SoundBlaster16 => {
-                sb16::speaker_off();
+                sb16::speaker_disable::<SimulatedPort>();
                 // Tell the DSP to pause its DMA engine and clear any
                 // pending DMA count register so a later `start_playback`
                 // does not resume mid-buffer.
@@ -582,13 +570,13 @@ impl AudioDevice {
     
     /// Check if playing
     pub fn is_playing(&self) -> bool {
-        let state = unsafe { &*self.state.get() };
+        let state = self.state.lock();
         state.playing.load(Ordering::SeqCst)
     }
     
     /// Start recording
     pub fn start_recording(&self) -> Result<(), AudioError> {
-        let state = unsafe { &mut *self.state.get() };
+        let state = self.state.lock();
 
         if !state.enabled.load(Ordering::SeqCst) {
             return Err(AudioError::NotEnabled);
@@ -603,7 +591,7 @@ impl AudioDevice {
         state.half_events.store(0, Ordering::SeqCst);
         state.end_of_buffer.store(false, Ordering::SeqCst);
 
-        let (dma_addr, dma_size) = unsafe { dma_addr_size(state.dma_buf.get()) };
+        let (dma_addr, dma_size) = dma_addr_size(state.dma_buf.as_ref());
         let channels = state.config.channels as u8;
         let bits = state.config.format.bits_per_sample();
 
@@ -630,7 +618,7 @@ impl AudioDevice {
             _ => {}
         }
 
-        if let Some(dma) = unsafe { (*state.dma_buf.get()).as_ref() } {
+        if let Some(dma) = state.dma_buf.as_ref() {
             dma.reset();
         }
 
@@ -640,14 +628,14 @@ impl AudioDevice {
 
     /// Stop recording
     pub fn stop_recording(&self) {
-        let state = unsafe { &mut *self.state.get() };
+        let state = self.state.lock();
         state.recording.store(false, Ordering::SeqCst);
         state.last_consumed.store(0, Ordering::SeqCst);
     }
     
     /// Check if recording
     pub fn is_recording(&self) -> bool {
-        let state = unsafe { &*self.state.get() };
+        let state = self.state.lock();
         state.recording.load(Ordering::SeqCst)
     }
     
@@ -656,28 +644,29 @@ impl AudioDevice {
     /// Copies `data` into the device's DMA buffer and, if the device is
     /// not already playing, starts playback automatically.
     pub fn write(&self, data: &[u8]) -> Result<usize, AudioError> {
-        let state = unsafe { &mut *self.state.get() };
+        let state = self.state.lock();
 
         if !state.enabled.load(Ordering::SeqCst) {
             return Err(AudioError::NotEnabled);
         }
 
-        let dma = unsafe { (*state.dma_buf.get()).as_ref() }
-            .ok_or(AudioError::DMAError)?;
-        let copied = dma.copy_in(data);
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let dma = state.dma_buf.as_ref().ok_or(AudioError::DMAError)?;
 
         // If we are not yet playing, kick off playback. The hardware will
         // continue draining the buffer via the IRQ half-buffer handler.
         if !state.playing.load(Ordering::SeqCst) {
-            self.start_playback()?;
+            Self::start_playback_locked(&state)?;
         }
 
-        Ok(copied)
+        Ok(dma.copy_in(data))
     }
 
     /// Read audio data
     pub fn read(&self, buf: &mut [u8]) -> Result<usize, AudioError> {
-        let state = unsafe { &mut *self.state.get() };
+        let state = self.state.lock();
 
         if !state.enabled.load(Ordering::SeqCst) {
             return Err(AudioError::NotEnabled);
@@ -687,20 +676,19 @@ impl AudioDevice {
             return Err(AudioError::BufferEmpty);
         }
 
-        let dma = unsafe { (*state.dma_buf.get()).as_ref() }
-            .ok_or(AudioError::DMAError)?;
+        let dma = state.dma_buf.as_ref().ok_or(AudioError::DMAError)?;
         Ok(dma.copy_out(buf))
     }
     
     /// Get device type
     pub fn device_type(&self) -> AudioDeviceType {
-        let state = unsafe { &*self.state.get() };
+        let state = self.state.lock();
         state.device_type
     }
 
     /// Whether the device has been successfully initialized.
     pub fn is_enabled(&self) -> bool {
-        let state = unsafe { &*self.state.get() };
+        let state = self.state.lock();
         state.enabled.load(Ordering::SeqCst)
     }
 
@@ -713,7 +701,7 @@ impl AudioDevice {
     /// cycle so the caller can refill the just-drained half of the
     /// double buffer without polling.
     pub fn poll(&self, bytes_consumed: u32) -> PollResult {
-        let state = unsafe { &mut *self.state.get() };
+        let state = self.state.lock();
 
         if !state.enabled.load(Ordering::SeqCst) {
             return PollResult::default();
@@ -724,20 +712,12 @@ impl AudioDevice {
         }
 
         let mut result = PollResult::default();
-        let dma = match unsafe { (*state.dma_buf.get()).as_ref() } {
+        let dma = match state.dma_buf.as_ref() {
             Some(d) => d,
             None => return result,
         };
 
-        // Snapshot pending state, then drive the buffer forward.
-        let prev_halves = state.half_events.load(Ordering::SeqCst);
-        let prev_end = state.end_of_buffer.load(Ordering::SeqCst);
-
         dma.poll(bytes_consumed);
-
-        // Re-read after `poll` so we observe the freshly raised events.
-        let post_halves = state.half_events.load(Ordering::SeqCst);
-        let post_end = state.end_of_buffer.load(Ordering::SeqCst);
 
         // Drain pending half-buffer events from the dma buffer into the
         // device counters and into the result struct.
@@ -746,7 +726,8 @@ impl AudioDevice {
             result.half_completes.push(half);
         }
 
-        if dma.take_end_of_buffer() {
+        result.end_of_buffer = dma.take_end_of_buffer();
+        if result.end_of_buffer {
             state.end_of_buffer.store(true, Ordering::SeqCst);
         }
 
@@ -756,26 +737,20 @@ impl AudioDevice {
 
         result.consumed = bytes_consumed;
         result.total_consumed = consumed;
-        result.end_of_buffer = post_end || !prev_end && state.end_of_buffer.load(Ordering::SeqCst);
-        // `prev_halves` / `post_halves` used only to keep the borrow
-        // checker honest; result is built from the dma take_half_complete
-        // loop above.
-        let _ = (prev_halves, post_halves);
-
         result
     }
 
     /// Total number of half-buffer transitions seen since the device was
     /// last initialized.
     pub fn half_event_count(&self) -> u32 {
-        let state = unsafe { &*self.state.get() };
+        let state = self.state.lock();
         state.half_events.load(Ordering::SeqCst)
     }
 
     /// Total number of bytes the consumer has reported draining since
     /// the device was last initialized.
     pub fn total_consumed(&self) -> u32 {
-        let state = unsafe { &*self.state.get() };
+        let state = self.state.lock();
         state.last_consumed.load(Ordering::SeqCst)
     }
 
@@ -783,14 +758,8 @@ impl AudioDevice {
     /// next [`start_playback`](Self::start_playback) or
     /// [`start_recording`](Self::start_recording) call.
     pub fn end_of_buffer(&self) -> bool {
-        let state = unsafe { &*self.state.get() };
+        let state = self.state.lock();
         state.end_of_buffer.load(Ordering::SeqCst)
-    }
-
-    /// Access the underlying DMA buffer (read-only) for diagnostics.
-    pub fn dma_buffer(&self) -> Option<&DmaBuffer> {
-        let state = unsafe { &*self.state.get() };
-        unsafe { (*state.dma_buf.get()).as_ref() }
     }
 
     /// Apply volume scaling to an S16LE sample, clamping to i16 range.
@@ -839,27 +808,25 @@ pub enum MixerControl {
 
 /// Mixer device
 pub struct Mixer {
-    volume: UnsafeCell<[u8; 32]>,
+    volume: [Cell<u8>; 32],
 }
 
 impl Mixer {
     /// Create new mixer
     pub fn new() -> Self {
         Self {
-            volume: UnsafeCell::new([80; 32]),
+            volume: [const { Cell::new(80) }; 32],
         }
     }
     
     /// Set control volume
     pub fn set_volume(&self, control: MixerControl, volume: u8) {
-        let volumes = unsafe { &mut *self.volume.get() };
-        volumes[control as usize] = volume.min(100);
+        self.volume[control as usize].set(volume.min(100));
     }
     
     /// Get control volume
     pub fn volume(&self, control: MixerControl) -> u8 {
-        let volumes = unsafe { &*self.volume.get() };
-        volumes[control as usize]
+        self.volume[control as usize].get()
     }
 }
 
@@ -979,7 +946,7 @@ pub mod codec {
                         buf[off + 2],
                         buf[off + 3],
                     ]);
-                    s.abs() <= epsilon
+                    i64::from(s).abs() <= i64::from(epsilon)
                 })
             }
         }
@@ -1035,11 +1002,12 @@ pub mod sb16 {
     /// I/O port base
     pub const PORT_BASE: u16 = 0x220;
 
-    /// Write port (offset 6 from the base) - commands to the DSP go here.
-    pub const DSP_WRITE: u16 = PORT_BASE + 0x06;
-    /// Read port (offset 0xA) - DSP status register.
+    pub const DSP_RESET: u16 = PORT_BASE + 0x06;
+    /// DSP command and data write port.
+    pub const DSP_WRITE: u16 = PORT_BASE + 0x0C;
+    /// DSP read status register.
     pub const DSP_READ_STATUS: u16 = PORT_BASE + 0x0E;
-    /// Read port (offset 0xA) - DSP data read (16-bit ack).
+    /// DSP read data port.
     pub const DSP_READ_DATA: u16 = PORT_BASE + 0x0A;
 
     /// DSP commands
@@ -1115,8 +1083,8 @@ pub mod sb16 {
     ///
     /// Issues the canonical reset handshake:
     /// 1. Write 0x01 to PORT_BASE+6 (write-reset)
-    /// 2. Wait for status bit 7 to set
-    /// 3. Write 0x00 to PORT_BASE+6 (normal mode)
+    /// 2. Deassert reset by writing 0x00 after the reset delay
+    /// 3. Wait for status bit 7 to set
     /// 4. Read DSP_READ_DATA - 0xAA means a SB16 DSP is present.
     ///
     /// With the [`SimulatedPort`](super::SimulatedPort) backend the read
@@ -1125,18 +1093,11 @@ pub mod sb16 {
     /// case the function returns false and the caller should fall back
     /// to the AC97 probe.
     pub fn probe<IO: PortIo>() -> bool {
-        // Step 1: write-reset.
-        IO::outp(DSP_WRITE, 0x01);
-        // Step 2: poll status register bit 7 (data available). The SB16
-        // does not actually have a "data available" bit at this offset
-        // for this command, but the plan9 driver blindly writes 0x00
-        // after a short delay; we mirror that.
-        let _status = IO::inp(DSP_READ_STATUS);
-        // Step 3: take the DSP out of reset.
-        IO::outp(DSP_WRITE, 0x00);
-        // Step 4: read the magic byte.
-        let ack = IO::inp(DSP_READ_DATA);
-        let present = ack == 0xAA;
+        IO::outp(DSP_RESET, 0x01);
+        IO::delay_reset();
+        IO::outp(DSP_RESET, 0x00);
+        let ready = (0..1_000).any(|_| IO::inp(DSP_READ_STATUS) & 0x80 != 0);
+        let present = ready && IO::inp(DSP_READ_DATA) == 0xAA;
         if present {
             PROBED_PORT.store(PORT_BASE, Ordering::SeqCst);
         }
@@ -1161,23 +1122,36 @@ pub mod sb16 {
 
     /// Compute the SB16 time constant for the given sample rate.
     ///
-    /// `tc = 256 - 1_000_000 / rate`, clamped to the valid range.
+    /// `tc = 256 - round(1_000_000 / rate)`, clamped to the valid range.
     pub fn time_constant(rate: u32) -> u8 {
         if rate == 0 {
             return 0;
         }
-        let tc = 256u32 - (1_000_000 / rate);
+        let divisor = (1_000_000 + rate / 2) / rate;
+        let tc = 256u32.saturating_sub(divisor);
         tc.min(255) as u8
     }
 
     /// Enable the speaker output.
     pub fn speaker_on() {
-        SPEAKER_ON.store(1, Ordering::SeqCst);
+        speaker_enable::<super::SimulatedPort>();
     }
 
     /// Disable the speaker output.
     pub fn speaker_off() {
+        speaker_disable::<super::SimulatedPort>();
+    }
+
+    pub(super) fn speaker_enable<IO: PortIo>() {
+        IO::outp(DSP_WRITE, dsp::SPEAKER_ON);
+        SPEAKER_ON.store(1, Ordering::SeqCst);
+        DSP_CMD_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn speaker_disable<IO: PortIo>() {
+        IO::outp(DSP_WRITE, dsp::SPEAKER_OFF);
         SPEAKER_ON.store(0, Ordering::SeqCst);
+        DSP_CMD_COUNT.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Read the last probed sample rate.
@@ -1299,7 +1273,7 @@ pub mod sb16 {
         ACTIVE_DMA_ADDR.store(addr, Ordering::SeqCst);
         ACTIVE_DMA_COUNT.store(count, Ordering::SeqCst);
         ACTIVE_DSP_CMD.store(dsp_cmd, Ordering::SeqCst);
-        DSP_CMD_COUNT.fetch_add(1, Ordering::SeqCst);
+        DSP_CMD_COUNT.fetch_add(2, Ordering::SeqCst);
         Ok(())
     }
 
@@ -1362,7 +1336,7 @@ pub mod sb16 {
         ACTIVE_DMA_ADDR.store(addr, Ordering::SeqCst);
         ACTIVE_DMA_COUNT.store(count, Ordering::SeqCst);
         ACTIVE_DSP_CMD.store(dsp_cmd, Ordering::SeqCst);
-        DSP_CMD_COUNT.fetch_add(1, Ordering::SeqCst);
+        DSP_CMD_COUNT.fetch_add(2, Ordering::SeqCst);
         Ok(())
     }
 
@@ -1583,14 +1557,6 @@ pub enum AudioError {
 // Global Audio Instance
 // ============================================================================
 
-/// Global audio device. The `UnsafeCell` field would normally prevent
-/// `Sync`, but for our use the device is only ever touched through
-/// `&self` methods that take the `UnsafeCell` lock internally; the
-/// upper layer is responsible for serializing access if it is shared
-/// across threads. We assert `Sync` here to allow the static below to
-/// exist.
-unsafe impl Sync for AudioDevice {}
-
 static AUDIO_DEVICE: AudioDevice = AudioDevice::new();
 
 /// Get the global audio device
@@ -1610,6 +1576,7 @@ pub fn audio_init() -> Result<(), AudioError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static HARDWARE_TEST: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_audio_config_default() {
@@ -1718,6 +1685,7 @@ mod tests {
 
     #[test]
     fn test_playback_lifecycle() {
+        let _hardware = HARDWARE_TEST.lock();
         let dev = AudioDevice::new();
         dev.init().unwrap();
         assert!(!dev.is_playing());
@@ -1731,6 +1699,7 @@ mod tests {
 
     #[test]
     fn test_recording_lifecycle() {
+        let _hardware = HARDWARE_TEST.lock();
         let dev = AudioDevice::new();
         dev.init().unwrap();
         assert!(!dev.is_recording());
@@ -1744,6 +1713,7 @@ mod tests {
 
     #[test]
     fn test_write_data() {
+        let _hardware = HARDWARE_TEST.lock();
         let dev = AudioDevice::new();
         dev.init().unwrap();
         let data = [1u8, 2, 3, 4];
@@ -1784,6 +1754,7 @@ mod tests {
 
     #[test]
     fn test_sb16_sample_rate() {
+        let _hardware = HARDWARE_TEST.lock();
         sb16::set_sample_rate(22050).unwrap();
         assert_eq!(sb16::current_sample_rate(), 22050);
         assert!(sb16::set_sample_rate(0).is_err());
@@ -1791,6 +1762,8 @@ mod tests {
 
     #[test]
     fn test_sb16_speaker() {
+        let _hardware = HARDWARE_TEST.lock();
+        sb16::speaker_off();
         assert!(!sb16::speaker_state());
         sb16::speaker_on();
         assert!(sb16::speaker_state());
@@ -1834,15 +1807,15 @@ mod tests {
 
     #[test]
     fn test_sb16_time_constant() {
-        // Per the SB16 datasheet: tc = 256 - 1_000_000 / rate.
-        // For 44100 Hz: tc = 256 - 22.67 = 233 (truncated).
         assert_eq!(sb16::time_constant(44100), 233);
-        assert_eq!(sb16::time_constant(22050), 211); // 256 - 45
+        assert_eq!(sb16::time_constant(22050), 211);
+        assert_eq!(sb16::time_constant(100), 0);
         assert_eq!(sb16::time_constant(0), 0);
     }
 
     #[test]
     fn test_dma_program_playback_selects_channel_and_dsp_cmd() {
+        let _hardware = HARDWARE_TEST.lock();
         // Reset command count for a clean assertion.
         let before = sb16::dsp_command_count();
         let result = sb16::dma_program_playback::<SimulatedPort>(
@@ -1872,6 +1845,7 @@ mod tests {
 
     #[test]
     fn test_dma_program_capture_uses_record_commands() {
+        let _hardware = HARDWARE_TEST.lock();
         let before = sb16::dsp_command_count();
         sb16::dma_program_capture::<SimulatedPort>(
             48000, 2, 16, 0x3000, 16384,
@@ -1928,7 +1902,16 @@ mod tests {
         buf.poll(32);
         assert_eq!(buf.position(), 0);
         assert!(buf.take_end_of_buffer());
-        assert!(!buf.has_half_complete());
+        assert_eq!(buf.take_half_complete(), Some(1));
+        assert_eq!(buf.take_half_complete(), None);
+
+        buf.poll(96);
+        assert_eq!(buf.position(), 32);
+        assert!(buf.take_end_of_buffer());
+        assert_eq!(buf.take_half_complete(), Some(0));
+        assert_eq!(buf.take_half_complete(), Some(1));
+        assert_eq!(buf.take_half_complete(), Some(0));
+        assert_eq!(buf.take_half_complete(), None);
     }
 
     #[test]
@@ -1942,6 +1925,7 @@ mod tests {
 
     #[test]
     fn test_audio_device_poll_reports_half_events() {
+        let _hardware = HARDWARE_TEST.lock();
         let dev = AudioDevice::new();
         dev.init().unwrap();
         dev.configure(AudioConfig::default()).unwrap();
@@ -1952,9 +1936,13 @@ mod tests {
         // Drain more than one half of the 64KiB buffer.
         let half = 32 * 1024;
         let result = dev.poll(half + 1024);
+        assert!(!result.end_of_buffer);
+        assert_eq!(result.half_completes, [0]);
+        let result = dev.poll(half - 1024);
         assert!(result.end_of_buffer);
-        assert_eq!(result.half_completes.len(), 1);
-        assert!(dev.half_event_count() >= 1);
+        assert_eq!(result.half_completes, [1]);
+        assert_eq!(dev.half_event_count(), 2);
+        assert!(!dev.poll(1).end_of_buffer);
 
         // Polling with 0 bytes when not playing is a no-op.
         dev.stop_playback();
@@ -1995,7 +1983,9 @@ mod tests {
         assert!(codec::is_silence(&silence_u8, AudioFormat::U8, 0));
         assert!(codec::is_silence(&silence_s16, AudioFormat::S16LE, 0));
         assert!(!codec::is_silence(&noise, AudioFormat::U8, 0));
-        assert!(!codec::is_silence(&noise, AudioFormat::U8, 200));
+        assert!(!codec::is_silence(&noise, AudioFormat::U8, 127));
+        assert!(codec::is_silence(&noise, AudioFormat::U8, 128));
+        assert!(!codec::is_silence(&i32::MIN.to_le_bytes(), AudioFormat::S32LE, i32::MAX));
     }
 
     #[test]
@@ -2034,6 +2024,7 @@ mod tests {
 
     #[test]
     fn test_audio_device_start_playback_initializes_dma() {
+        let _hardware = HARDWARE_TEST.lock();
         let dev = AudioDevice::new();
         dev.init().unwrap();
         // Verify DMA is not programmed yet.
@@ -2051,6 +2042,7 @@ mod tests {
 
     #[test]
     fn test_audio_device_drain_via_poll() {
+        let _hardware = HARDWARE_TEST.lock();
         let dev = AudioDevice::new();
         dev.init().unwrap();
         dev.configure(AudioConfig {

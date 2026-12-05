@@ -22,8 +22,8 @@ pub fn main(argc: usize, argv: *const *const u8) -> i32 {
         return 2;
     }
 
-    let mut b1 = [0u8; 512];
-    let mut b2 = [0u8; 512];
+    let mut b1 = [0u8; 4096];
+    let mut b2 = [0u8; 4096];
     let mut line = 1u64;
     let mut pos = 0u64;
     let mut off1 = 0usize;
@@ -34,23 +34,37 @@ pub fn main(argc: usize, argv: *const *const u8) -> i32 {
 
     loop {
         if off1 >= len1 {
-            len1 = crate::syscall::read(fd1, b1.as_mut_ptr(), b1.len()) as usize;
+            let count = crate::syscall::read(fd1, b1.as_mut_ptr(), b1.len());
+            if count < 0 {
+                crate::out_str("cmp: can't read ");
+                crate::outln(f1);
+                status = 2;
+                break;
+            }
+            len1 = count as usize;
             off1 = 0;
         }
         if off2 >= len2 {
-            len2 = crate::syscall::read(fd2, b2.as_mut_ptr(), b2.len()) as usize;
+            let count = crate::syscall::read(fd2, b2.as_mut_ptr(), b2.len());
+            if count < 0 {
+                crate::out_str("cmp: can't read ");
+                crate::outln(f2);
+                status = 2;
+                break;
+            }
+            len2 = count as usize;
             off2 = 0;
         }
-        if len1 == 0 && len2 == 0 {
+        if off1 == len1 && off2 == len2 {
             break;
         }
-        if len2 == 0 || (len1 > 0 && off1 >= len1) {
+        if off1 == len1 {
             crate::out_str("cmp: EOF on ");
             crate::outln(f1);
             status = 1;
             break;
         }
-        if len1 == 0 {
+        if off2 == len2 {
             crate::out_str("cmp: EOF on ");
             crate::outln(f2);
             status = 1;

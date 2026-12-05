@@ -503,6 +503,7 @@ mod tests {
             r15: 6,
             rsp: 0x1000,
             ret: 0x2000,
+            ..Context::default()
         };
 
         let label = ctx.to_label();

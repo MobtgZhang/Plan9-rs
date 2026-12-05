@@ -19,16 +19,12 @@
 //! ## Usage
 //!
 //! ```rust
-//! use plan9_net::icmp::{IcmpHdr, IcmpType, IcmpPacket};
+//! use plan9_net::icmp::{IcmpPacket, IcmpType};
 //!
-//! // Parse incoming ICMP packet
-//! let packet = IcmpPacket::parse(data).unwrap();
-//! match packet.icmp_type() {
-//!     IcmpType::EchoRequest => { /* respond to ping */ }
-//!     IcmpType::Unreachable => { /* handle unreachable error */ }
-//!     _ => { /* other ICMP messages */ }
-//! }
- //! ```
+//! let bytes = IcmpPacket::echo_request(1, 2, b"ping".to_vec()).to_bytes();
+//! let packet = IcmpPacket::parse(&bytes).unwrap();
+//! assert_eq!(packet.icmp_type(), Some(IcmpType::EchoRequest));
+//! ```
  
 
  extern crate alloc;

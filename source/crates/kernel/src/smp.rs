@@ -626,14 +626,14 @@ static mut AP_GDT: ApGdt = ApGdt {
 /// Start one AP by APIC id.  Returns whether it reported online.
 #[cfg(target_arch = "x86_64")]
 fn start_ap(apic_id: u8, logical_id: u8) -> bool {
-    use plan9_arch::hal::gdt::INTERRUPT_STACK_SIZE;
+    use plan9_arch::hal::gdt::{EMERGENCY_STACK_SIZE, INTERRUPT_STACK_SIZE};
 
     // AP kernel stack (32 KiB).  Use the identity-mapped virtual address:
     // the AP page tables keep the 0..1 GiB identity map, while the
     // high-half mirror (phys_to_virt) is not guaranteed to cover this
     // freshly allocated frame in every page-table generation.
     const BOOT_STACK_PAGES: usize = 8;
-    const STACK_PAGES: usize = BOOT_STACK_PAGES + 4 * INTERRUPT_STACK_SIZE / PAGESIZE;
+    const STACK_PAGES: usize = BOOT_STACK_PAGES + (INTERRUPT_STACK_SIZE + 3 * EMERGENCY_STACK_SIZE) / PAGESIZE;
     let stack_phys = match crate::vm::alloc_frames(STACK_PAGES) {
         Some(p) => p,
         None => return false,

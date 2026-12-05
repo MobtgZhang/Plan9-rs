@@ -1967,7 +1967,25 @@ fn current_fat_time() -> (u16, u16) {
     (fat_time, fat_date)
 }
 
-/// Convert Unix timestamp (seconds since 1970-01-01) to FAT format
+const FAT_EPOCH_SECS: u64 = 315_532_800;
+const FAT_LAST_SECS: u64 = 4_354_819_198;
+const SECONDS_PER_DAY: u64 = 86_400;
+
+fn is_leap_year(year: u64) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn fat_month_days(year: u64, month: u64) -> u64 {
+    match month {
+        2 => 28 + u64::from(is_leap_year(year)),
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => 0,
+    }
+}
+
+/// Convert Unix timestamp (seconds since 1970-01-01) to FAT format in UTC.
+/// Dates outside the FAT range are clamped. Odd seconds are rounded down.
 ///
 /// # Arguments
 /// * `unix_secs` - Seconds since Unix epoch (1970-01-01 00:00:00 UTC)
@@ -1977,43 +1995,36 @@ fn current_fat_time() -> (u16, u16) {
 ///
 /// # Example
 /// ```
-/// let (time, date) = unix_to_fat_time(1577836800); // 2020-01-01 00:00:00 UTC
+/// use plan9_fs::fat::unix_to_fat_time;
+/// assert_eq!(unix_to_fat_time(1_577_836_800), (0, 0x5021));
+/// assert_eq!(unix_to_fat_time(951_827_697), (0x645c, 0x285d));
+/// assert_eq!(unix_to_fat_time(4_107_542_400), (0, 0xf061));
+/// assert_eq!(unix_to_fat_time(u64::MAX), (0xbf7d, 0xff9f));
 /// ```
 pub fn unix_to_fat_time(unix_secs: u64) -> (u16, u16) {
-    // FAT epoch is 1980-01-01 00:00:00 UTC
-    // Unix epoch is 1970-01-01 00:00:00 UTC
-    // Difference: 3658 days (10 years including 2 leap years: 1980 is leap year)
-    const FAT_EPOCH_SECS: u64 = 315532800; // Seconds from Unix epoch to FAT epoch
-
-    if unix_secs < FAT_EPOCH_SECS {
-        // Before FAT epoch - return minimum valid date
-        return (0, 0x0021); // 1980-01-01 00:00:00
+    let fat_secs = unix_secs.clamp(FAT_EPOCH_SECS, FAT_LAST_SECS) - FAT_EPOCH_SECS;
+    let mut days = fat_secs / SECONDS_PER_DAY;
+    let mut year = 1980;
+    loop {
+        let year_days = 365 + u64::from(is_leap_year(year));
+        if days < year_days {
+            break;
+        }
+        days -= year_days;
+        year += 1;
     }
-
-    let fat_secs = unix_secs - FAT_EPOCH_SECS;
-
-    // Extract components
-    let seconds_in_day = (fat_secs % 86400) as u16;
-    let days_since_fat_epoch = (fat_secs / 86400) as u32;
-
-    // Calculate calendar date
-    // This is a simplified calculation
-    let year = 1980 + days_since_fat_epoch / 365;
-    let remaining = days_since_fat_epoch % 365;
-    let month = 1 + remaining / 30;
-    let day = 1 + remaining % 30;
-
-    // Extract time components
-    let hour = seconds_in_day / 3600;
-    let minute = (seconds_in_day % 3600) / 60;
-    let second = seconds_in_day % 60;
-
-    // Encode to FAT format
-    // Date: [year-1980:7][month:4][day:5]
-    let date = (((year - 1980) << 9) | (month << 5) | day) as u16;
-    // Time: [hours:5][minutes:6][seconds/2:5]
-    let time = ((hour as u16) << 11) | ((minute as u16) << 5) | (second / 2) as u16;
-
+    let mut month = 1;
+    loop {
+        let month_days = fat_month_days(year, month);
+        if days < month_days {
+            break;
+        }
+        days -= month_days;
+        month += 1;
+    }
+    let date = (((year - 1980) << 9) | (month << 5) | (days + 1)) as u16;
+    let seconds = fat_secs % SECONDS_PER_DAY;
+    let time = (((seconds / 3600) << 11) | ((seconds / 60 % 60) << 5) | (seconds % 60 / 2)) as u16;
     (time, date)
 }
 
@@ -2024,7 +2035,14 @@ pub fn unix_to_fat_time(unix_secs: u64) -> (u16, u16) {
 /// * `date` - FAT date value (year-1980, month, day)
 ///
 /// # Returns
-/// * Unix timestamp (seconds since 1970-01-01 00:00:00 UTC)
+/// * Unix timestamp (seconds since 1970-01-01 00:00:00 UTC), or zero for an invalid timestamp.
+///
+/// ```
+/// use plan9_fs::fat::fat_time_to_unix;
+/// assert_eq!(fat_time_to_unix(0x645c, 0x285d), 951_827_696);
+/// assert_eq!(fat_time_to_unix(0, 0xf05d), 0);
+/// assert_eq!(fat_time_to_unix(0, 0), 0);
+/// ```
 pub fn fat_time_to_unix(time: u16, date: u16) -> u64 {
     // Decode time
     let hour = ((time >> 11) & 0x1F) as u64;
@@ -2036,12 +2054,13 @@ pub fn fat_time_to_unix(time: u16, date: u16) -> u64 {
     let month = ((date >> 5) & 0x0F) as u64;
     let day = (date & 0x1F) as u64;
 
-    // Calculate days since Unix epoch
-    // Simplified calculation (not accounting for leap years precisely)
-    let days = (year - 1970) * 365 + (month - 1) * 30 + day - 1;
-
-    // Calculate total seconds
-    days * 86400 + hour * 3600 + minute * 60 + second
+    if day == 0 || day > fat_month_days(year, month) || hour > 23 || minute > 59 || second > 59 {
+        return 0;
+    }
+    let year_days: u64 = (1980..year).map(|year| 365 + u64::from(is_leap_year(year))).sum();
+    let month_days: u64 = (1..month).map(|month| fat_month_days(year, month)).sum();
+    FAT_EPOCH_SECS + (year_days + month_days + day - 1) * SECONDS_PER_DAY
+        + hour * 3600 + minute * 60 + second
 }
 
 /// Get current FAT timestamp using system time

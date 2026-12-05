@@ -417,20 +417,33 @@ unsafe fn alloc_pte_page(root: PhysAddr) -> Option<u64> {
     Some(page.as_u64())
 }
 
-unsafe fn map_owned_page(root: PhysAddr, table: u64, index: usize, _vaddr: u64, page: MappedPage, entry: u64) {
+unsafe fn map_owned_page(root: PhysAddr, table: u64, index: usize, vaddr: u64, page: MappedPage, entry: u64) {
     let address = page.address();
+    let old_entry = read_pte(table, index);
     let previous = ADDRESS_SPACES.lock().entry(root.as_u64()).or_default()
         .pages.insert((table, index), page);
+    #[cfg(target_arch = "aarch64")]
+    if previous.is_some() && old_entry != entry {
+        write_pte(table, index, 0);
+        invalidate_user_page(vaddr);
+    }
     write_pte(table, index, entry);
+    #[cfg(not(target_arch = "aarch64"))]
+    if previous.is_some() && old_entry != entry {
+        invalidate_user_page(vaddr);
+    }
     if let Some(previous) = previous.filter(|previous| previous.address() != address) {
-        #[cfg(target_arch = "x86_64")]
-        crate::smp::invalidate_page(_vaddr);
-        #[cfg(target_arch = "mips64")]
-        crate::smp::mips::invalidate_page(_vaddr);
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "mips64")))]
-        crate::plan9_arch::hal::mmu::flush_tlb();
         previous.release();
     }
+}
+
+fn invalidate_user_page(address: u64) {
+    #[cfg(target_arch = "x86_64")]
+    crate::smp::invalidate_page(address);
+    #[cfg(target_arch = "mips64")]
+    crate::smp::mips::invalidate_page(address);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "mips64")))]
+    crate::plan9_arch::hal::mmu::invlpg(plan9_common::types::VirtAddr::new(address));
 }
 
 #[cfg(not(target_arch = "x86"))]
@@ -469,12 +482,7 @@ pub(crate) unsafe fn unmap_owned_user_page(root: PhysAddr, address: u64) {
         .and_then(|mappings| mappings.pages.remove(&(table, index)));
     if let Some(frame) = frame {
         write_pte(table, index, 0);
-        #[cfg(target_arch = "x86_64")]
-        crate::smp::invalidate_page(address);
-        #[cfg(target_arch = "mips64")]
-        crate::smp::mips::invalidate_page(address);
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "mips64")))]
-        crate::plan9_arch::hal::mmu::invlpg(plan9_common::types::VirtAddr::new(address));
+        invalidate_user_page(address);
         frame.release();
     }
 }

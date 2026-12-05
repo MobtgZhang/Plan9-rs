@@ -172,12 +172,12 @@ impl TcpHdr {
 
     /// Get header length in bytes
     pub fn header_len(&self) -> usize {
-        (((u16::from_be(self.offset_flags) >> 12) as usize) * 4).max(TCP_HEADER_LEN)
+        ((u16::from_be(self.offset_flags) >> 12) as usize) * 4
     }
 
     /// Get flags
     pub fn flags(&self) -> u8 {
-        (u16::from_be(self.offset_flags) & 0x3F) as u8
+        u16::from_be(self.offset_flags) as u8
     }
 
     /// Check if flag is set
@@ -187,8 +187,8 @@ impl TcpHdr {
 
     /// Set flags
     pub fn set_flags(&mut self, flags: u8) {
-        let offset = (((self.header_len() / 4) as u16) << 12).to_be();
-        self.offset_flags = offset | (flags as u16);
+        let offset = u16::from_be(self.offset_flags) & 0xff00;
+        self.offset_flags = (offset | u16::from(flags)).to_be();
     }
 
     /// Add flags
@@ -218,14 +218,14 @@ impl TcpHdr {
         }
 
         Some(Self {
-            src_port: u16::from_be_bytes([bytes[0], bytes[1]]),
-            dst_port: u16::from_be_bytes([bytes[2], bytes[3]]),
-            seq: u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            ack: u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-            offset_flags: u16::from_be_bytes([bytes[12], bytes[13]]),
-            window: u16::from_be_bytes([bytes[14], bytes[15]]),
-            checksum: u16::from_be_bytes([bytes[16], bytes[17]]),
-            urgent: u16::from_be_bytes([bytes[18], bytes[19]]),
+            src_port: u16::from_ne_bytes([bytes[0], bytes[1]]),
+            dst_port: u16::from_ne_bytes([bytes[2], bytes[3]]),
+            seq: u32::from_ne_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            ack: u32::from_ne_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            offset_flags: u16::from_ne_bytes([bytes[12], bytes[13]]),
+            window: u16::from_ne_bytes([bytes[14], bytes[15]]),
+            checksum: u16::from_ne_bytes([bytes[16], bytes[17]]),
+            urgent: u16::from_ne_bytes([bytes[18], bytes[19]]),
         })
     }
 
@@ -236,14 +236,14 @@ impl TcpHdr {
             return None;
         }
 
-        bytes[0..2].copy_from_slice(&self.src_port.to_be_bytes());
-        bytes[2..4].copy_from_slice(&self.dst_port.to_be_bytes());
-        bytes[4..8].copy_from_slice(&self.seq.to_be_bytes());
-        bytes[8..12].copy_from_slice(&self.ack.to_be_bytes());
-        bytes[12..14].copy_from_slice(&self.offset_flags.to_be_bytes());
-        bytes[14..16].copy_from_slice(&self.window.to_be_bytes());
-        bytes[16..18].copy_from_slice(&self.checksum.to_be_bytes());
-        bytes[18..20].copy_from_slice(&self.urgent.to_be_bytes());
+        bytes[0..2].copy_from_slice(&self.src_port.to_ne_bytes());
+        bytes[2..4].copy_from_slice(&self.dst_port.to_ne_bytes());
+        bytes[4..8].copy_from_slice(&self.seq.to_ne_bytes());
+        bytes[8..12].copy_from_slice(&self.ack.to_ne_bytes());
+        bytes[12..14].copy_from_slice(&self.offset_flags.to_ne_bytes());
+        bytes[14..16].copy_from_slice(&self.window.to_ne_bytes());
+        bytes[16..18].copy_from_slice(&self.checksum.to_ne_bytes());
+        bytes[18..20].copy_from_slice(&self.urgent.to_ne_bytes());
         Some(())
     }
 
@@ -312,7 +312,7 @@ impl TcpSegment {
         let header = TcpHdr::from_bytes(bytes)?;
         let header_len = header.header_len();
 
-        if bytes.len() < header_len {
+        if header_len < TCP_HEADER_LEN || bytes.len() < header_len {
             return None;
         }
 
@@ -352,7 +352,7 @@ impl TcpSegment {
 
     /// Get segment size (header including options + payload).
     pub fn size(&self) -> usize {
-        self.header.header_len() + self.payload.len()
+        TCP_HEADER_LEN + build_options(&self.options).len() + self.payload.len()
     }
 
     /// Serialize to bytes. The header is rendered, options are appended
@@ -362,28 +362,20 @@ impl TcpSegment {
         // Total header length including options, rounded up to a 4-byte
         // boundary. The data offset field in the header is expressed in
         // 32-bit words, so we have to keep the alignment correct.
-        let opt_padded = options_bytes.len();
-        let opt_pad = (4 - (opt_padded % 4)) % 4;
-        let header_len = TCP_HEADER_LEN + opt_padded + opt_pad;
+        let header_len = TCP_HEADER_LEN + options_bytes.len();
 
         // The header's data offset was set at construction time to the
         // minimum (5 words = 20 bytes). We need to update it now so the
         // on-wire bytes reflect the actual header length.
         let mut header = self.header;
         let offset = ((header_len / 4) as u16) << 12;
-        // Preserve the low six flag bits when rewriting the offset word.
-        let flags = header.flags();
-        header.offset_flags = offset.to_be() | (flags as u16);
+        header.offset_flags = (offset | (u16::from_be(header.offset_flags) & 0x0fff)).to_be();
 
         let total = header_len + self.payload.len();
         let mut bytes = Vec::with_capacity(total);
         bytes.resize(total, 0);
         header.to_bytes(&mut bytes).unwrap_or(());
-        bytes[TCP_HEADER_LEN..TCP_HEADER_LEN + opt_padded]
-            .copy_from_slice(&options_bytes);
-        bytes[TCP_HEADER_LEN + opt_padded..header_len]
-            .iter_mut()
-            .for_each(|b| *b = TcpOptionKind::End.to_byte());
+        bytes[TCP_HEADER_LEN..header_len].copy_from_slice(&options_bytes);
         bytes[header_len..].copy_from_slice(&self.payload);
         bytes
     }
@@ -1673,7 +1665,17 @@ impl TcpOption {
 pub fn build_options(options: &[TcpOption]) -> Vec<u8> {
     let mut bytes = Vec::new();
     for opt in options {
-        bytes.extend_from_slice(&opt.to_bytes());
+        if opt.data.len() > 38 {
+            break;
+        }
+        let encoded = opt.to_bytes();
+        if bytes.len() + encoded.len() > 40 {
+            break;
+        }
+        bytes.extend_from_slice(&encoded);
+        if opt.kind == TcpOptionKind::End {
+            break;
+        }
     }
 
     // Pad to 4-byte boundary using EOL bytes (per RFC 793 section 3.1)
@@ -1798,20 +1800,11 @@ impl TcpKeepalive {
             return false;
         }
 
-        // First check if we've been idle long enough
         let idle_time = current_time.saturating_sub(self.last_activity);
-        if idle_time < self.idle as u64 {
-            return false;
-        }
-
-        // In keepalive mode, check if it's time for next probe
         if self.in_keepalive {
-            let time_since_last = current_time.saturating_sub(self.last_activity);
-            return time_since_last >= self.interval as u64;
+            return idle_time >= self.interval as u64;
         }
-
-        // First probe after idle timeout
-        true
+        idle_time >= self.idle as u64
     }
 
     /// Call after sending a keepalive probe
@@ -1843,7 +1836,11 @@ impl TcpKeepalive {
 
     /// Get remaining probes
     pub fn remaining_probes(&self) -> u32 {
-        self.max_probes.saturating_sub(self.probe_count)
+        if self.enabled {
+            self.max_probes.saturating_sub(self.probe_count)
+        } else {
+            0
+        }
     }
 }
 
@@ -1919,7 +1916,7 @@ impl TcpSocket {
     /// Per RFC 1122 section 4.2.3.6, a TCP keepalive probe is sent as an
     /// empty segment with the ACK of `seq = snd_nxt - 1` (i.e. one byte
     /// behind the next data we would send). The receiver's response is a
-    /// regular ACK echoing `snd_nxt - 1`; anything else (e.g. RST)
+    /// regular ACK acknowledging `snd_nxt`; anything else (e.g. RST)
     /// indicates the connection is broken.
     ///
     /// The returned segment has no payload and no options - both the
@@ -1946,15 +1943,10 @@ impl TcpSocket {
     /// acknowledge our probe and another probe (or connection close)
     /// is required.
     pub fn handle_keepalive_response(&mut self, seg: &TcpSegment) -> bool {
-        if !self.keepalive.is_enabled() {
+        if !self.keepalive.is_enabled() || !self.keepalive.in_keepalive || seg.header.flags() != flag::ACK {
             return false;
         }
-        if !seg.header.has_flag(flag::ACK) {
-            return false;
-        }
-        // A healthy response echoes our probe sequence (snd_nxt - 1).
-        let expected = self.snd_nxt.wrapping_sub(1);
-        if seg.header.seq() == expected || seg.header.ack_num() == self.rcv_nxt {
+        if seg.header.seq() == self.rcv_nxt && seg.header.ack_num() == self.snd_nxt {
             self.keepalive.on_probe_response();
             true
         } else {
@@ -2099,11 +2091,12 @@ mod tests {
         let bytes = build_options(&opts);
         // After build: 4 bytes MSS + 4 bytes (WS + EOL padding) = 8 bytes
         let parsed = TcpOption::parse_options(&bytes);
-        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed.len(), 3);
         assert_eq!(parsed[0].kind, TcpOptionKind::MSS);
         assert_eq!(parsed[0].data, vec![0x05, 0xb4]);
         assert_eq!(parsed[1].kind, TcpOptionKind::WindowScale);
         assert_eq!(parsed[1].data, vec![7]);
+        assert_eq!(parsed[2].kind, TcpOptionKind::End);
     }
 
     #[test]
@@ -2343,13 +2336,11 @@ mod tests {
         assert_eq!(parsed.header.ack, 0xCAFEBABEu32.to_be());
         assert_eq!(parsed.header.flags() & (flag::SYN | flag::ACK),
                    flag::SYN | flag::ACK);
-        // Data offset in words should reflect 24-byte header (5 + 1
-        // padding word = 6 words = 24 bytes).
-        assert_eq!(parsed.header.header_len(), 24);
-        // Options decoded by parse_options should include MSS + NOP.
-        assert_eq!(parsed.options.len(), 2);
+        assert_eq!(parsed.header.header_len(), 28);
+        assert_eq!(parsed.options.len(), 3);
         assert_eq!(parsed.options[0].kind, TcpOptionKind::MSS);
         assert_eq!(parsed.options[1].kind, TcpOptionKind::NoOp);
+        assert_eq!(parsed.options[2].kind, TcpOptionKind::End);
     }
 
     #[test]
@@ -2446,9 +2437,9 @@ mod tests {
         sock.keepalive.on_probe_sent(123);
         assert_eq!(sock.keepalive.probe_count(), 1);
 
-        // Build a healthy response: ACK with seq = snd_nxt - 1.
         let mut resp = TcpSegment::new();
-        resp.header.ack = sock.snd_nxt.wrapping_sub(1).to_be();
+        resp.header.seq = sock.rcv_nxt.to_be();
+        resp.header.ack = sock.snd_nxt.to_be();
         resp.header.set_flags(flag::ACK);
         assert!(sock.handle_keepalive_response(&resp));
         // Probe counter reset on response.
@@ -2510,7 +2501,8 @@ mod tests {
 
         let probe = sock.build_keepalive_probe();
         let mut resp = TcpSegment::new();
-        resp.header.ack = u32::from_be(probe.header.seq);
+        resp.header.seq = probe.header.ack;
+        resp.header.ack = probe.header.seq().wrapping_add(1).to_be();
         resp.header.set_flags(flag::ACK);
         assert!(sock.handle_keepalive_response(&resp));
         // Connection healthy - no further probe needed at the same time.

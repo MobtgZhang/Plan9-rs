@@ -25,18 +25,15 @@
 //! ## Usage
 //!
 //! ```rust
-//! use plan9_net::ipv6::{Ipv6Hdr, Ipv6Packet};
+//! use plan9_net::ipv6::Ipv6Packet;
 //!
-//! // Parse incoming IPv6 packet
-//! let packet = Ipv6Packet::parse(data).unwrap();
-//! let src = packet.header.src_addr();
-//! let dst = packet.header.dst_addr();
-//! match packet.header.next_header() {
-//!     6 => { /* TCP */ }
-//!     17 => { /* UDP */ }
-//!     58 => { /* ICMPv6 */ }
-//!     _ => { /* other protocol */ }
-//! }
+//! let source = "2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().octets();
+//! let destination = "2001:db8::2".parse::<std::net::Ipv6Addr>().unwrap().octets();
+//! let bytes = Ipv6Packet::new(&source, &destination, 59).to_bytes();
+//! let packet = Ipv6Packet::parse(&bytes).unwrap();
+//! assert_eq!(packet.header.src_addr(), source);
+//! assert_eq!(packet.header.dst_addr(), destination);
+//! assert_eq!(packet.header.next_header(), 59);
 //! ```
 
 

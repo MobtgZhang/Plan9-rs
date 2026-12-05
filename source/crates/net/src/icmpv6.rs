@@ -30,15 +30,11 @@
 //! ## Usage
 //!
 //! ```rust
-//! use plan9_net::icmpv6::{Icmpv6Hdr, Icmpv6Type, Icmpv6Packet};
+//! use plan9_net::icmpv6::{Icmpv6Hdr, Icmpv6Packet, Icmpv6Type};
 //!
-//! // Parse incoming ICMPv6 packet
-//! let packet = Icmpv6Packet::parse(data).unwrap();
-//! match packet.icmp_type() {
-//!     Icmpv6Type::EchoRequest => { /* handle ping */ }
-//!     Icmpv6Type::NbrSolicit => { /* handle neighbor solicitation */ }
-//!     _ => { /* other ICMPv6 messages */ }
-//! }
+//! let bytes = Icmpv6Packet::echo_request(1, 2, b"ping".to_vec()).to_bytes();
+//! let header = Icmpv6Hdr::from_bytes(&bytes).unwrap();
+//! assert_eq!(header.icmp_type(), Some(Icmpv6Type::EchoRequest));
 //! ```
 
 

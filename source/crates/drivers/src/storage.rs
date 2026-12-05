@@ -277,33 +277,47 @@ impl AtaChannel {
         plan9_arch::hal::inb(self.ctrl)
     }
 
+    fn poll_status<T>(&self, timeout_ms: usize, mut check: impl FnMut(u8) -> Option<Result<T>>) -> Result<T> {
+        #[cfg(target_arch = "sparc64")]
+        let start = plan9_arch::hal::timer::ms_since_boot();
+        #[cfg(not(target_arch = "sparc64"))]
+        let mut polls = timeout_ms;
+        loop {
+            if let Some(result) = check(self.alt_status()) {
+                return result;
+            }
+            #[cfg(target_arch = "sparc64")]
+            let expired = plan9_arch::hal::timer::ms_since_boot().wrapping_sub(start) >= timeout_ms as u64;
+            #[cfg(not(target_arch = "sparc64"))]
+            let expired = {
+                polls = polls.saturating_sub(1);
+                polls == 0
+            };
+            if expired {
+                return Err(Error::Eio);
+            }
+            core::hint::spin_loop();
+        }
+    }
+
     /// Wait for ATA device to be ready
     pub fn wait_ready(&self, timeout_ms: usize) -> Result<()> {
-        // Use the kernel's timer if available, otherwise just loop
-        // The actual timing would use clock_gettime or similar
-        for _ in 0..timeout_ms {
-            let status = self.alt_status();
+        self.poll_status(timeout_ms, |status| {
             if status & ata_reg::ATA_SR_BSY == 0 {
                 if status & (ata_reg::ATA_SR_ERR | ata_reg::ATA_SR_DF) != 0 {
-                    return Err(Error::Eio);
+                    return Some(Err(Error::Eio));
                 }
                 if status & ata_reg::ATA_SR_DRQ != 0 {
-                    return Ok(());
+                    return Some(Ok(()));
                 }
             }
-        }
-        Err(Error::Eio)
+            None
+        })
     }
 
     /// Poll status register until not busy
     pub fn poll_not_busy(&self, timeout_ms: usize) -> Result<u8> {
-        for _ in 0..timeout_ms {
-            let status = self.alt_status();
-            if status & ata_reg::ATA_SR_BSY == 0 {
-                return Ok(status);
-            }
-        }
-        Err(Error::Eio)
+        self.poll_status(timeout_ms, |status| (status & ata_reg::ATA_SR_BSY == 0).then_some(Ok(status)))
     }
 
     /// Select device (master/slave)

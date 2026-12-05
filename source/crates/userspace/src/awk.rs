@@ -211,6 +211,9 @@ impl Awk {
         
         while pos < chars.len() {
             let (rule, new_pos) = Self::parse_rule(program, pos)?;
+            if new_pos <= pos {
+                return Err("invalid awk rule".to_string());
+            }
             self.program.push(rule);
             pos = new_pos;
             
@@ -346,6 +349,9 @@ impl Awk {
             }
             
             let (item, new_pos) = Self::parse_print_item(program, pos)?;
+            if new_pos <= pos {
+                return Err("invalid print expression".to_string());
+            }
             items.push(item);
             pos = new_pos;
             
@@ -661,7 +667,13 @@ impl Awk {
                         })
                         .collect();
                     
-                    output.push_str(&parts.join(&ofs));
+                    if items.is_empty() {
+                        if let Some(record) = self.vars.get("$0") {
+                            output.push_str(&record.to_string());
+                        }
+                    } else {
+                        output.push_str(&parts.join(&ofs));
+                    }
                     output.push_str(&ors);
                 }
                 AwkAction::Expression(expr) => {
@@ -748,9 +760,14 @@ pub fn run_awk(program: &str, input: &str) -> Result<String, String> {
         input_files: Vec::new(),
         ..Default::default()
     };
-    
-    let mut awk = Awk::new(opts);
-    awk.parse(program)?;
+
+    run_with_options(opts, input)
+}
+
+fn run_with_options(options: AwkOptions, input: &str) -> Result<String, String> {
+    let program = options.program.clone();
+    let mut awk = Awk::new(options);
+    awk.parse(&program)?;
     awk.run(input)
 }
 
@@ -762,11 +779,14 @@ pub fn main_awk(args: &[String]) -> i32 {
     while i < args.len() && args[i].starts_with('-') {
         match args[i].as_str() {
             "-F" => {
-                if i + 1 < args.len() {
-                    opts.field_separator = args[i + 1].clone();
-                    i += 1;
-                }
+                let Some(separator) = args.get(i + 1) else {
+                    eprintln!("awk: missing field separator after -F");
+                    return 1;
+                };
+                opts.field_separator = separator.clone();
+                i += 1;
             }
+            option if option.starts_with("-F") => opts.field_separator = option[2..].to_string(),
             "-v" => {
                 if i + 1 < args.len() {
                     let var_def = &args[i + 1];
@@ -804,7 +824,7 @@ pub fn main_awk(args: &[String]) -> i32 {
         input = io::read_to_string(io::stdin()).unwrap_or_default();
     }
     
-    match run_awk(&opts.program, &input) {
+    match run_with_options(opts, &input) {
         Ok(output) => {
             print!("{}", output);
             0
@@ -841,8 +861,14 @@ mod tests {
 
     #[test]
     fn test_field_separator() {
-        let result = run_awk("-F: { print $1 }", "a:b:c\n").unwrap();
+        let options = AwkOptions {
+            program: "{ print $1 }".to_string(),
+            field_separator: ":".to_string(),
+            ..Default::default()
+        };
+        let result = run_with_options(options, "a:b:c\n").unwrap();
         assert!(result.trim() == "a");
+        assert!(run_awk("-F: { print $1 }", "a:b:c\n").is_err());
     }
 
     #[test]

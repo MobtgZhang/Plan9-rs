@@ -133,6 +133,8 @@ pub fn is_text(ct: &ContentType) -> bool {
 pub fn is_compressible(ct: &ContentType) -> bool {
     is_text(ct)
         || matches!(ct.sub.as_str(), "svg" | "xml" | "json" | "javascript")
+        || ct.sub.ends_with("+xml")
+        || ct.sub.ends_with("+json")
 }
 
 // ---------------------------------------------------------------------------
@@ -213,6 +215,7 @@ mod tests {
     fn test_is_compressible() {
         assert!(is_compressible(&ContentType::parse("text/plain").unwrap()));
         assert!(is_compressible(&ContentType::parse("image/svg+xml").unwrap()));
+        assert!(is_compressible(&ContentType::parse("application/problem+json").unwrap()));
         assert!(!is_compressible(&ContentType::parse("image/png").unwrap()));
     }
 }

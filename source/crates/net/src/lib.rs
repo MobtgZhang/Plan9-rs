@@ -30,12 +30,13 @@
 //! ## Usage
 //!
 //! ```rust
-//! use plan9_net::{ipv4::Ipv4Packet, tcp::TcpSocket, udp::UdpSocket};
+//! use plan9_net::{ipv4::Ipv4Packet, tcp::TcpSocket};
 //!
-//! // Create IPv4 packet
-//! let packet = Ipv4Packet::new(src_ip, dst_ip, 6); // Protocol 6 = TCP
+//! let src_ip = u32::from_be_bytes([192, 0, 2, 1]);
+//! let dst_ip = u32::from_be_bytes([192, 0, 2, 2]);
+//! let packet = Ipv4Packet::new(src_ip, dst_ip, 6);
+//! assert_eq!(packet.header.protocol(), 6);
 //!
-//! // Use TCP socket
 //! let mut socket = TcpSocket::new();
 //! socket.bind(8080).unwrap();
 //! ```

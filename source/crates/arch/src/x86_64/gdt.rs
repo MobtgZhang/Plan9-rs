@@ -247,9 +247,10 @@ static mut SYSCALL_STACKS: [SyscallStack; MAX_CPUS] =
 
 /// Kernel stack used by interrupts that enter from ring 3. The CPU loads
 /// RSP0 from the TSS whenever it switches from user mode to kernel mode.
-pub const INTERRUPT_STACK_SIZE: usize = 16384;
+pub const INTERRUPT_STACK_SIZE: usize = 64 * 1024;
+pub const EMERGENCY_STACK_SIZE: usize = 16 * 1024;
 static mut INTERRUPT_STACK: [u8; INTERRUPT_STACK_SIZE] = [0; INTERRUPT_STACK_SIZE];
-static mut EMERGENCY_STACKS: [[u8; INTERRUPT_STACK_SIZE]; 3] = [[0; INTERRUPT_STACK_SIZE]; 3];
+static mut EMERGENCY_STACKS: [[u8; EMERGENCY_STACK_SIZE]; 3] = [[0; EMERGENCY_STACK_SIZE]; 3];
 
 pub fn interrupt_stack_range() -> core::ops::Range<usize> {
     let base = &raw const INTERRUPT_STACK as usize;
@@ -305,9 +306,9 @@ pub unsafe fn init_ap(cpu: usize, stacks: u64) {
 unsafe fn load_tss(cpu: usize, gdt: *mut GdtTable, tss: *mut Tss, stack_top: u64, emergency: u64) {
     (*tss).rsp0 = stack_top;
     (*tss).ist = [
-        emergency + INTERRUPT_STACK_SIZE as u64,
-        emergency + 2 * INTERRUPT_STACK_SIZE as u64,
-        emergency + 3 * INTERRUPT_STACK_SIZE as u64,
+        emergency + EMERGENCY_STACK_SIZE as u64,
+        emergency + 2 * EMERGENCY_STACK_SIZE as u64,
+        emergency + 3 * EMERGENCY_STACK_SIZE as u64,
         0, 0, 0, 0,
     ];
 

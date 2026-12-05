@@ -1198,15 +1198,16 @@ pub struct P9Decoder;
 impl P9Decoder {
     /// Decode a 9P message from bytes
     pub fn decode(buf: &[u8]) -> Result<P9Msg, P9Error> {
-        if buf.len() < 4 {
+        if buf.len() < 7 {
             return Err(P9Error::new(35)); // EINVAL
         }
 
         // Read message size (4 bytes, little-endian)
         let size = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-        if buf.len() < size {
+        if size < 7 || buf.len() < size {
             return Err(P9Error::new(35));
         }
+        let buf = &buf[..size];
 
         // Read message type (1 byte)
         let msg_type = buf[4];
@@ -1293,7 +1294,7 @@ impl P9Decoder {
     }
 
     fn decode_tattach(buf: &[u8], tag: u16) -> Result<P9Msg, P9Error> {
-        if buf.len() < 12 {
+        if buf.len() < 10 {
             return Err(P9Error::new(35));
         }
         let fid = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
@@ -1329,12 +1330,15 @@ impl P9Decoder {
     }
 
     fn decode_twalk(buf: &[u8], tag: u16) -> Result<P9Msg, P9Error> {
-        if buf.len() < 12 {
+        if buf.len() < 10 {
             return Err(P9Error::new(35));
         }
         let fid = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
         let new_fid = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
         let nwname = u16::from_le_bytes([buf[8], buf[9]]) as usize;
+        if nwname > buf.len() - 10 {
+            return Err(P9Error::new(35));
+        }
 
         let mut offset = 10;
         let mut names = Vec::with_capacity(nwname);

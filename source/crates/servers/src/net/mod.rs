@@ -83,6 +83,9 @@ pub mod protocol {
     /// Stat structure for Tstat/Rstat messages.
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
     pub struct Stat {
+        pub kind: u16,
+        pub dev: u32,
+        pub qid: Qid,
         pub name: String,
         pub uid: String,
         pub gid: String,
@@ -110,6 +113,7 @@ pub mod protocol {
                 n_uid: 0,
                 n_gid: 0,
                 n_muid: 0,
+                ..Self::default()
             }
         }
     }
@@ -221,6 +225,18 @@ pub mod protocol {
             Self
         }
 
+        pub fn encode_stat(&self, stat: &Stat) -> Result<Vec<u8>, &'static str> {
+            stat_record(stat)
+        }
+
+        pub fn decode_stat(&self, record: &[u8]) -> Result<Stat, &'static str> {
+            let size = u16::try_from(record.len()).map_err(|_| "stat message too long")?;
+            let mut message = Vec::with_capacity(2 + record.len());
+            message.extend_from_slice(&size.to_le_bytes());
+            message.extend_from_slice(record);
+            read_stat_message(&message)
+        }
+
         pub fn encode(&self, msg: &P9Msg) -> Result<Vec<u8>, &'static str> {
             let mut buf = Vec::new();
             let size_offset = buf.len();
@@ -250,24 +266,20 @@ pub mod protocol {
                     buf.push(100);
                     buf.extend_from_slice(&tag.to_le_bytes());
                     buf.extend_from_slice(&msize.to_le_bytes());
-                    buf.extend_from_slice(version.as_bytes());
-                    buf.push(0);
+                    write_string(buf, version)?;
                 }
                 P9Msg::RVersion { tag, msize, version } => {
                     buf.push(101);
                     buf.extend_from_slice(&tag.to_le_bytes());
                     buf.extend_from_slice(&msize.to_le_bytes());
-                    buf.extend_from_slice(version.as_bytes());
-                    buf.push(0);
+                    write_string(buf, version)?;
                 }
                 P9Msg::TAuth { tag, afid, uname, aname } => {
                     buf.push(102);
                     buf.extend_from_slice(&tag.to_le_bytes());
                     buf.extend_from_slice(&afid.to_le_bytes());
-                    buf.extend_from_slice(uname.as_bytes());
-                    buf.push(0);
-                    buf.extend_from_slice(aname.as_bytes());
-                    buf.push(0);
+                    write_string(buf, uname)?;
+                    write_string(buf, aname)?;
                 }
                 P9Msg::RAuth { tag, aqid } => {
                     buf.push(103);
@@ -279,10 +291,8 @@ pub mod protocol {
                     buf.extend_from_slice(&tag.to_le_bytes());
                     buf.extend_from_slice(&fid.to_le_bytes());
                     buf.extend_from_slice(&afid.to_le_bytes());
-                    buf.extend_from_slice(uname.as_bytes());
-                    buf.push(0);
-                    buf.extend_from_slice(aname.as_bytes());
-                    buf.push(0);
+                    write_string(buf, uname)?;
+                    write_string(buf, aname)?;
                 }
                 P9Msg::RAttach { tag, qid } => {
                     buf.push(105);
@@ -324,10 +334,9 @@ pub mod protocol {
                     buf.push(114);
                     buf.extend_from_slice(&tag.to_le_bytes());
                     buf.extend_from_slice(&fid.to_le_bytes());
-                    buf.extend_from_slice(name.as_bytes());
-                    buf.push(0);
-                    buf.extend_from_slice(&mode.to_le_bytes());
+                    write_string(buf, name)?;
                     buf.extend_from_slice(&perm.to_le_bytes());
+                    buf.push(u8::try_from(*mode).map_err(|_| "invalid create mode")?);
                 }
                 P9Msg::RCreate { tag, qid, iounit } => {
                     buf.push(115);
@@ -387,13 +396,13 @@ pub mod protocol {
                 P9Msg::RStat { tag, stat } => {
                     buf.push(125);
                     buf.extend_from_slice(&tag.to_le_bytes());
-                    self.write_stat(stat, buf);
+                    write_stat_message(stat, buf)?;
                 }
                 P9Msg::TWStat { tag, fid, stat } => {
                     buf.push(126);
                     buf.extend_from_slice(&tag.to_le_bytes());
                     buf.extend_from_slice(&fid.to_le_bytes());
-                    self.write_stat(stat, buf);
+                    write_stat_message(stat, buf)?;
                 }
                 P9Msg::RWStat { tag } => {
                     buf.push(127);
@@ -494,37 +503,12 @@ pub mod protocol {
                     buf.extend_from_slice(proc_id);
                 }
                 P9Msg::RError { tag, ename } => {
-                    buf.push(7);
+                    buf.push(107);
                     buf.extend_from_slice(&tag.to_le_bytes());
-                    buf.extend_from_slice(ename.as_bytes());
-                    buf.push(0);
+                    write_string(buf, ename)?;
                 }
             }
             Ok(())
-        }
-
-        fn write_stat(&self, stat: &Stat, buf: &mut Vec<u8>) {
-            let name_len = stat.name.len();
-            let uid_len = stat.uid.len();
-            let gid_len = stat.gid.len();
-            let muid_len = stat.muid.len();
-            let stat_size = 2 + name_len + 2 + uid_len + 2 + gid_len + 2 + muid_len + 4 + 4 + 4 + 8 + 4 + 4 + 4;
-            buf.extend_from_slice(&(stat_size as u16).to_le_bytes());
-            buf.extend_from_slice(&(name_len as u16).to_le_bytes());
-            buf.extend_from_slice(stat.name.as_bytes());
-            buf.extend_from_slice(&(uid_len as u16).to_le_bytes());
-            buf.extend_from_slice(stat.uid.as_bytes());
-            buf.extend_from_slice(&(gid_len as u16).to_le_bytes());
-            buf.extend_from_slice(stat.gid.as_bytes());
-            buf.extend_from_slice(&(muid_len as u16).to_le_bytes());
-            buf.extend_from_slice(stat.muid.as_bytes());
-            buf.extend_from_slice(&stat.mode.to_le_bytes());
-            buf.extend_from_slice(&stat.atime.to_le_bytes());
-            buf.extend_from_slice(&stat.mtime.to_le_bytes());
-            buf.extend_from_slice(&stat.length.to_le_bytes());
-            buf.extend_from_slice(&stat.n_uid.to_le_bytes());
-            buf.extend_from_slice(&stat.n_gid.to_le_bytes());
-            buf.extend_from_slice(&stat.n_muid.to_le_bytes());
         }
 
         fn read_message(&self, msg_type: u8, tag: u16, data: &[u8]) -> Result<P9Msg, &'static str> {
@@ -532,20 +516,20 @@ pub mod protocol {
                 100 => {
                     if data.len() < 4 { return Err("Tversion: too short"); }
                     let msize = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                    let version = read_string(&data[4..]).unwrap_or_default();
+                    let version = read_one_string(&data[4..])?;
                     Ok(P9Msg::TVersion { tag, msize, version })
                 }
                 101 => {
                     if data.len() < 4 { return Err("Rversion: too short"); }
                     let msize = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                    let version = read_string(&data[4..]).unwrap_or_default();
+                    let version = read_one_string(&data[4..])?;
                     Ok(P9Msg::RVersion { tag, msize, version })
                 }
                 102 => {
                     if data.len() < 4 { return Err("Tauth: too short"); }
                     let afid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                    let (uname, rest) = read_string_pair(&data[4..]).unwrap_or((String::new(), &[]));
-                    let aname = read_string(rest).unwrap_or_default();
+                    let (uname, rest) = take_string(&data[4..])?;
+                    let aname = read_one_string(rest)?;
                     Ok(P9Msg::TAuth { tag, afid, uname, aname })
                 }
                 103 => {
@@ -559,8 +543,8 @@ pub mod protocol {
                     if data.len() < 12 { return Err("Tattach: too short"); }
                     let fid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
                     let afid = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                    let (uname, rest) = read_string_pair(&data[8..]).unwrap_or((String::new(), &[]));
-                    let aname = read_string(rest).unwrap_or_default();
+                    let (uname, rest) = take_string(&data[8..])?;
+                    let aname = read_one_string(rest)?;
                     Ok(P9Msg::TAttach { tag, fid, afid, uname, aname })
                 }
                 105 => {
@@ -571,27 +555,26 @@ pub mod protocol {
                     Ok(P9Msg::RAttach { tag, qid })
                 }
                 110 => {
-                    if data.len() < 12 { return Err("Twalk: too short"); }
+                    if data.len() < 10 { return Err("Twalk: too short"); }
                     let fid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
                     let new_fid = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
                     let nwname = u16::from_le_bytes([data[8], data[9]]);
                     let mut names = Vec::new();
-                    let mut pos = 11;
+                    let mut rest = &data[10..];
                     for _ in 0..nwname {
-                        if pos + 2 > data.len() { break; }
-                        let name_len = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
-                        pos += 2;
-                        if pos + name_len > data.len() { break; }
-                        names.push(String::from_utf8_lossy(&data[pos..pos + name_len]).to_string());
-                        pos += name_len;
+                        let (name, remaining) = take_string(rest)?;
+                        names.push(name);
+                        rest = remaining;
                     }
+                    if !rest.is_empty() { return Err("Twalk: trailing bytes"); }
                     Ok(P9Msg::TWalk { tag, fid, new_fid, names })
                 }
                 111 => {
                     if data.len() < 2 { return Err("Rwalk: too short"); }
                     let nwqid = u16::from_le_bytes([data[0], data[1]]);
                     let mut qids = Vec::new();
-                    let mut pos = 3;
+                    let mut pos = 2;
+                    if data.len() != pos + 13 * nwqid as usize { return Err("Rwalk: invalid length"); }
                     for _ in 0..nwqid {
                         if pos + 13 > data.len() { break; }
                         let mut qid_buf = [0u8; 13];
@@ -618,10 +601,10 @@ pub mod protocol {
                 114 => {
                     if data.len() < 9 { return Err("Tcreate: too short"); }
                     let fid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                    let (name, rest) = read_string_pair(&data[4..]).unwrap_or((String::new(), &[]));
-                    if rest.len() < 8 { return Err("Tcreate: too short for perm"); }
-                    let mode = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
-                    let perm = u32::from_le_bytes([rest[4], rest[5], rest[6], rest[7]]);
+                    let (name, rest) = take_string(&data[4..])?;
+                    if rest.len() != 5 { return Err("Tcreate: invalid length"); }
+                    let perm = u32::from_le_bytes(rest[..4].try_into().unwrap());
+                    let mode = rest[4] as u32;
                     Ok(P9Msg::TCreate { tag, fid, name, mode, perm })
                 }
                 115 => {
@@ -633,7 +616,7 @@ pub mod protocol {
                     Ok(P9Msg::RCreate { tag, qid, iounit })
                 }
                 116 => {
-                    if data.len() < 20 { return Err("Tread: too short"); }
+                    if data.len() != 16 { return Err("Tread: invalid length"); }
                     let fid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
                     let offset = u64::from_le_bytes([data[4], data[5], data[6], data[7], data[8], data[9], data[10], data[11]]);
                     let count = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
@@ -641,14 +624,17 @@ pub mod protocol {
                 }
                 117 => {
                     if data.len() < 4 { return Err("Rread: too short"); }
+                    let count = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
+                    if data.len() - 4 != count { return Err("Rread: invalid count"); }
                     let d = data[4..].to_vec();
                     Ok(P9Msg::RRead { tag, data: d })
                 }
                 118 => {
-                    if data.len() < 20 { return Err("Twrite: too short"); }
+                    if data.len() < 16 { return Err("Twrite: too short"); }
                     let fid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
                     let offset = u64::from_le_bytes([data[4], data[5], data[6], data[7], data[8], data[9], data[10], data[11]]);
-                    let _count = u32::from_le_bytes([data[12], data[13], data[14], data[15]]) as usize;
+                    let count = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+                    if data.len() - 16 != count { return Err("Twrite: invalid count"); }
                     let d = data[16..].to_vec();
                     Ok(P9Msg::TWrite { tag, fid, offset, data: d })
                 }
@@ -675,13 +661,13 @@ pub mod protocol {
                     Ok(P9Msg::TStat { tag, fid })
                 }
                 125 => {
-                    let stat = self.read_stat(data).unwrap_or_default();
+                    let stat = read_stat_message(data)?;
                     Ok(P9Msg::RStat { tag, stat })
                 }
                 126 => {
                     if data.len() < 4 { return Err("Twstat: too short"); }
                     let fid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                    let stat = self.read_stat(&data[4..]).unwrap_or_default();
+                    let stat = read_stat_message(&data[4..])?;
                     Ok(P9Msg::TWStat { tag, fid, stat })
                 }
                 127 => Ok(P9Msg::RWStat { tag }),
@@ -706,68 +692,81 @@ pub mod protocol {
                     let iounit = u32::from_le_bytes([data[13], data[14], data[15], data[16]]);
                     Ok(P9Msg::ROpenAt { tag, qid, iounit })
                 }
-                7 => {
-                    let ename = read_string(data).unwrap_or_default();
+                107 => {
+                    let ename = read_one_string(data)?;
                     Ok(P9Msg::RError { tag, ename })
                 }
                 _ => Err("unknown message type"),
             }
         }
 
-        fn read_stat(&self, data: &[u8]) -> Result<Stat, &'static str> {
-            if data.len() < 2 { return Err("stat: too short"); }
-            let stat_len = u16::from_le_bytes([data[0], data[1]]) as usize;
-            if data.len() < 2 + stat_len { return Err("stat: invalid length"); }
-            let mut pos = 2;
-            let name = read_string_at(data, pos)?;
-            pos += 2 + name.len();
-            let uid = read_string_at(data, pos)?;
-            pos += 2 + uid.len();
-            let gid = read_string_at(data, pos)?;
-            pos += 2 + gid.len();
-            let muid = read_string_at(data, pos)?;
-            pos += 2 + muid.len();
-            if pos + 28 > data.len() { return Err("stat: truncated"); }
-            let mode = u32::from_le_bytes([data[pos], data[pos+1], data[pos+2], data[pos+3]]);
-            let atime = u32::from_le_bytes([data[pos+4], data[pos+5], data[pos+6], data[pos+7]]);
-            let mtime = u32::from_le_bytes([data[pos+8], data[pos+9], data[pos+10], data[pos+11]]);
-            let length = u64::from_le_bytes([data[pos+12], data[pos+13], data[pos+14], data[pos+15], data[pos+16], data[pos+17], data[pos+18], data[pos+19]]);
-            let n_uid = u32::from_le_bytes([data[pos+20], data[pos+21], data[pos+22], data[pos+23]]);
-            let n_gid = u32::from_le_bytes([data[pos+24], data[pos+25], data[pos+26], data[pos+27]]);
-            let n_muid = u32::from_le_bytes([data[pos+28], data[pos+29], data[pos+30], data[pos+31]]);
-            Ok(Stat { name, uid, gid, muid, mode, atime, mtime, length, n_uid, n_gid, n_muid })
-        }
     }
 
-    fn read_string(data: &[u8]) -> Option<String> {
-        let mut len = 0;
-        for (i, &b) in data.iter().enumerate() {
-            if b == 0 {
-                len = i;
-                break;
-            }
-        }
-        if len == 0 { return Some(String::new()); }
-        Some(String::from_utf8_lossy(&data[..len]).to_string())
+    fn write_string(buf: &mut Vec<u8>, value: &str) -> Result<(), &'static str> {
+        let size = u16::try_from(value.len()).map_err(|_| "string too long")?;
+        buf.extend_from_slice(&size.to_le_bytes());
+        buf.extend_from_slice(value.as_bytes());
+        Ok(())
     }
 
-    fn read_string_at(data: &[u8], pos: usize) -> Result<String, &'static str> {
-        if pos + 2 > data.len() { return Err("read_string_at: out of bounds"); }
-        let len = u16::from_le_bytes([data[pos], data[pos+1]]) as usize;
-        if pos + 2 + len > data.len() { return Err("read_string_at: string too long"); }
-        Ok(String::from_utf8_lossy(&data[pos+2..pos+2+len]).to_string())
+    fn take_string(data: &[u8]) -> Result<(String, &[u8]), &'static str> {
+        let (length, data) = data.split_at_checked(2).ok_or("missing string length")?;
+        let length = u16::from_le_bytes(length.try_into().unwrap()) as usize;
+        let (value, rest) = data.split_at_checked(length).ok_or("truncated string")?;
+        Ok((core::str::from_utf8(value).map_err(|_| "invalid string")?.into(), rest))
     }
 
-    fn read_string_pair(data: &[u8]) -> Option<(String, &[u8])> {
-        let mut len = 0;
-        for (i, &b) in data.iter().enumerate() {
-            if b == 0 {
-                len = i;
-                break;
-            }
+    fn read_one_string(data: &[u8]) -> Result<String, &'static str> {
+        let (value, rest) = take_string(data)?;
+        if !rest.is_empty() { return Err("trailing bytes"); }
+        Ok(value)
+    }
+
+    pub(crate) fn stat_record(stat: &Stat) -> Result<Vec<u8>, &'static str> {
+        let mut buf = alloc::vec![0; 2];
+        buf.extend_from_slice(&stat.kind.to_le_bytes());
+        buf.extend_from_slice(&stat.dev.to_le_bytes());
+        buf.extend_from_slice(&stat.qid.to_bytes());
+        buf.extend_from_slice(&stat.mode.to_le_bytes());
+        buf.extend_from_slice(&stat.atime.to_le_bytes());
+        buf.extend_from_slice(&stat.mtime.to_le_bytes());
+        buf.extend_from_slice(&stat.length.to_le_bytes());
+        for value in [&stat.name, &stat.uid, &stat.gid, &stat.muid] {
+            write_string(&mut buf, value)?;
         }
-        let s = String::from_utf8_lossy(&data[..len]).to_string();
-        Some((s, &data[len + 1..]))
+        let length = u16::try_from(buf.len() - 2).map_err(|_| "stat too long")?;
+        buf[..2].copy_from_slice(&length.to_le_bytes());
+        Ok(buf)
+    }
+
+    fn write_stat_message(stat: &Stat, buf: &mut Vec<u8>) -> Result<(), &'static str> {
+        let record = stat_record(stat)?;
+        let size = u16::try_from(record.len()).map_err(|_| "stat message too long")?;
+        buf.extend_from_slice(&size.to_le_bytes());
+        buf.extend_from_slice(&record);
+        Ok(())
+    }
+
+    fn read_stat_message(data: &[u8]) -> Result<Stat, &'static str> {
+        if data.len() < 51 { return Err("stat too short"); }
+        let length = u16::from_le_bytes(data[..2].try_into().unwrap()) as usize;
+        let inner_length = u16::from_le_bytes(data[2..4].try_into().unwrap()) as usize;
+        if length + 2 != data.len() || inner_length + 2 != length { return Err("invalid stat length"); }
+        let (name, rest) = take_string(&data[43..])?;
+        let (uid, rest) = take_string(rest)?;
+        let (gid, rest) = take_string(rest)?;
+        let muid = read_one_string(rest)?;
+        Ok(Stat {
+            kind: u16::from_le_bytes(data[4..6].try_into().unwrap()),
+            dev: u32::from_le_bytes(data[6..10].try_into().unwrap()),
+            qid: Qid::from_bytes(data[10..23].try_into().unwrap()),
+            mode: u32::from_le_bytes(data[23..27].try_into().unwrap()),
+            atime: u32::from_le_bytes(data[27..31].try_into().unwrap()),
+            mtime: u32::from_le_bytes(data[31..35].try_into().unwrap()),
+            length: u64::from_le_bytes(data[35..43].try_into().unwrap()),
+            name, uid, gid, muid,
+            ..Stat::default()
+        })
     }
 
     // ============================================================================

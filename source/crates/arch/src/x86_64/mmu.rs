@@ -17,17 +17,7 @@ use plan9_common::types::{PhysAddr, VirtAddr};
 /// Note: This automatically flushes the TLB for non-global pages.
 #[inline(always)]
 pub fn switch_page_table(pdb_phys: PhysAddr) {
-    unsafe {
-        core::arch::asm!(
-            "mov rax, rdi",
-            "mov cr3, rax",
-            // Optionally flush TLB completely
-            // "mov rax, cr3",
-            // "mov cr3, rax",
-            in("rdi") pdb_phys.as_u64(),
-            options(nostack, preserves_flags)
-        );
-    }
+    cr3_write(pdb_phys);
 }
 
 /// Get the current CR3 value (page directory base)
@@ -90,9 +80,8 @@ pub fn cr3_read() -> PhysAddr {
 pub fn cr3_write(pdb: PhysAddr) {
     unsafe {
         core::arch::asm!(
-            "mov rax, rdi",
-            "mov cr3, rax",
-            in("rdi") pdb.as_u64(),
+            "mov cr3, {}",
+            in(reg) pdb.as_u64(),
             options(nostack, preserves_flags)
         );
     }

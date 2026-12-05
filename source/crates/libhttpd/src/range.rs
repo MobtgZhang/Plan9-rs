@@ -87,7 +87,7 @@ impl RangeSpec {
 ///
 /// # Examples
 /// ```
-/// use libhttpd::range::{parse_range, RangeSpec};
+/// use plan9_libhttpd::{parse_range, RangeSpec};
 /// let specs = parse_range("bytes=0-99").unwrap();
 /// assert_eq!(specs.len(), 1);
 /// ```

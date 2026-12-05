@@ -445,7 +445,6 @@ impl Sed {
     fn process_line(&mut self, line: &str, output: &mut String, _is_last: bool) -> Result<(), String> {
         let mut current_line = line.to_string();
         let mut line_deleted = false;
-        let mut printed = false;
         
         for spec in &self.commands {
             if let Some(ref addr) = spec.address {
@@ -462,10 +461,9 @@ impl Sed {
                         } else {
                             current_line = pattern.replace(&current_line, replacement.as_str()).to_string();
                         }
-                        if *print_on_match && self.auto_print && !printed {
+                        if *print_on_match {
                             output.push_str(&current_line);
                             output.push('\n');
-                            printed = true;
                         }
                     }
                 }
@@ -474,11 +472,8 @@ impl Sed {
                     break;
                 }
                 SedCommand::Print => {
-                    if self.auto_print && !printed {
-                        output.push_str(&current_line);
-                        output.push('\n');
-                        printed = true;
-                    }
+                    output.push_str(&current_line);
+                    output.push('\n');
                 }
                 SedCommand::Append(text) => {
                     output.push_str(text);
@@ -516,7 +511,7 @@ impl Sed {
             }
         }
         
-        if !line_deleted && self.auto_print && !printed {
+        if !line_deleted && self.auto_print {
             output.push_str(&current_line);
             output.push('\n');
         }
@@ -650,6 +645,8 @@ mod tests {
         let result = run_sed("2p", "line1\nline2\nline3").unwrap();
         let lines: Vec<&str> = result.trim().lines().collect();
         assert_eq!(lines.len(), 4);
+        assert_eq!(run_sed_with("2p", "line1\nline2\nline3", true).unwrap(), "line2\n");
+        assert_eq!(run_sed_with("s/foo/bar/p", "foo\nother", true).unwrap(), "bar\n");
     }
 
     #[test]
@@ -664,11 +661,11 @@ mod tests {
 
     #[test]
     fn test_regex_address() {
-        let result = run_sed("/foo/s/bar/baz/", "foo\nbar\nfoo\nbaz").unwrap();
+        let result = run_sed("/foo/s/bar/baz/", "foobar\nbar\nfoo\nbaz").unwrap();
         let lines: Vec<&str> = result.trim().lines().collect();
-        assert_eq!(lines[0], "baz");
+        assert_eq!(lines[0], "foobaz");
         assert_eq!(lines[1], "bar");
-        assert_eq!(lines[2], "baz");
+        assert_eq!(lines[2], "foo");
         assert_eq!(lines[3], "baz");
     }
 }

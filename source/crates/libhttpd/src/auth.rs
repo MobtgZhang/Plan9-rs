@@ -43,16 +43,24 @@ fn b64_decode(input: &[u8]) -> Result<Vec<u8>, ()> {
             _ => None,
         }
     }
-    let stripped: Vec<u8> = input.iter().copied().filter(|&b| b != b'=').collect();
-    let mut out = Vec::with_capacity(stripped.len() * 3 / 4);
-    for chunk in stripped.chunks(4) {
-        if chunk.len() < 2 {
-            return Err(());
-        }
+    let encoded_len = input.iter().rposition(|&byte| byte != b'=').map_or(0, |index| index + 1);
+    let encoded = &input[..encoded_len];
+    let padding = input.len() - encoded.len();
+    let remainder = encoded.len() % 4;
+    if remainder == 1 || (padding != 0 && padding != (4 - remainder) % 4) {
+        return Err(());
+    }
+    let mut out = Vec::with_capacity(encoded.len() / 4 * 3 + remainder.saturating_sub(1));
+    for chunk in encoded.chunks(4) {
         let mut n = 0u32;
         for &b in chunk.iter() {
             n = (n << 6) | (dec(b).ok_or(())? as u32);
         }
+        let unused = (4 - chunk.len()) * 2;
+        if n & ((1 << unused) - 1) != 0 {
+            return Err(());
+        }
+        n <<= (4 - chunk.len()) * 6;
         out.push((n >> 16) as u8);
         if chunk.len() >= 3 {
             out.push((n >> 8) as u8);
@@ -517,18 +525,25 @@ mod tests {
 
     #[test]
     fn test_basic_round_trip() {
-        let header = Credentials::basic_header("glenda", "secret");
-        assert!(header.starts_with("Basic "));
-        let payload = &header[6..];
-        let c = Credentials::parse(AuthScheme::Basic, payload).expect("parse should succeed");
-        assert_eq!(c.user.as_deref(), Some("glenda"));
-        assert_eq!(c.password.as_deref(), Some("secret"));
+        for password in ["short", "secret", "longer:"] {
+            let header = Credentials::basic_header("glenda", password);
+            let payload = header.strip_prefix("Basic ").unwrap();
+            for encoded in [payload, payload.trim_end_matches('=')] {
+                let credentials = Credentials::parse(AuthScheme::Basic, encoded).unwrap();
+                assert_eq!(credentials.user.as_deref(), Some("glenda"));
+                assert_eq!(credentials.password.as_deref(), Some(password));
+            }
+        }
     }
 
     #[test]
     fn test_basic_decode_invalid() {
-        let res = Credentials::parse(AuthScheme::Basic, "!!!");
-        assert!(matches!(res, Err(HttpError::ParseError)));
+        for invalid in ["!!!", "ZDo=Zg==", "ZDo==", "ZDoA=", "ZDp=", "Og=", "Oh=="] {
+            assert!(matches!(
+                Credentials::parse(AuthScheme::Basic, invalid),
+                Err(HttpError::ParseError)
+            ));
+        }
     }
 
     #[test]

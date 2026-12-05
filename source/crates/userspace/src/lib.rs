@@ -2,6 +2,8 @@
 //!
 //! Provides user-space programs for Plan 9.
 
+extern crate self as plan9_userspace;
+
 pub mod cat;
 pub mod ls;
 pub mod sh;
