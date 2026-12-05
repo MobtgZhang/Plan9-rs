@@ -660,6 +660,44 @@ pub fn netcat(argc: usize, argv: *const *const u8) -> i32 {
     )
 }
 
+pub fn open_tcp(address: &str, listen: bool) -> Result<i64, &'static str> {
+    let address = address.strip_prefix("net!").unwrap_or(address);
+    let address = address.strip_prefix("tcp!").unwrap_or(address);
+    let (host, service) = address.split_once('!').ok_or("expected host!service")?;
+    let request = Text::new(format_args!("tcp!{host}!{service}"))?;
+    let resolver = File::query("/net/cs", request.as_bytes())?;
+    let mut reply = [0; 128];
+    loop {
+        let len = resolver.read(&mut reply)?;
+        if len == 0 {
+            return Err("no reachable address");
+        }
+        let (clone, destination) = str::from_utf8(&reply[..len]).ok()
+            .and_then(|text| text.trim_end().split_once(' '))
+            .ok_or("invalid connection service answer")?;
+        let ctl = File::open(format_args!("{clone}"), syscall::ORDWR | syscall::OCEXEC)
+            .map_err(|_| "cannot open TCP clone")?;
+        let conversation = ctl.id()?;
+        let action = if listen { "announce" } else { "connect" };
+        if ctl.write(Text::new(format_args!("{action} {destination}"))?.as_bytes()).is_err() {
+            continue;
+        }
+        let accepted;
+        let data_id = if listen {
+            accepted = File::open(format_args!("/net/tcp/{conversation}/listen"), syscall::OREAD | syscall::OCEXEC)
+                .map_err(|_| "cannot accept TCP connection")?;
+            accepted.id()?
+        } else {
+            conversation
+        };
+        let data = File::open(format_args!("/net/tcp/{data_id}/data"), syscall::ORDWR | syscall::OCEXEC)
+            .map_err(|_| "cannot open TCP data channel")?;
+        let fd = data.0;
+        core::mem::forget(data);
+        return Ok(fd);
+    }
+}
+
 fn send_ip_packet(path: &str) -> Result<(), &'static str> {
     let input = File::open(format_args!("{path}"), syscall::OREAD)?;
     let mut buffer = [0; 1501];

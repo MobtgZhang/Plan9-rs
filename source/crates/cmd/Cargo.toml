@@ -6,6 +6,15 @@ description = "Plan 9 user-space commands, ported to Rust and built for the bare
 
 [dependencies]
 linked_list_allocator = "0.10.6"
+plan9_libplumb = { path = "../libplumb" }
+plan9-security = { path = "../security", optional = true }
+plan9-servers = { path = "../servers", optional = true }
+plan9_libregexp = { path = "../libregexp", optional = true }
+zeroize = { version = "1.9.0", default-features = false }
+
+[features]
+tls = ["dep:plan9-security"]
+exportfs = ["dep:plan9-servers", "dep:plan9_libregexp"]
 
 [lib]
 name = "cmd"
@@ -257,3 +266,18 @@ path = "src/bin/uname.rs"
 [[bin]]
 name = "printf"
 path = "src/bin/printf.rs"
+
+[[bin]]
+name = "tlsclient"
+path = "src/bin/tlsclient.rs"
+required-features = ["tls"]
+
+[[bin]]
+name = "tlssrv"
+path = "src/bin/tlssrv.rs"
+required-features = ["tls"]
+
+[[bin]]
+name = "exportfs"
+path = "src/bin/exportfs.rs"
+required-features = ["exportfs"]

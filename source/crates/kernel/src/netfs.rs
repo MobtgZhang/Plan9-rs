@@ -162,6 +162,91 @@ pub(crate) fn tcp_data_channel(channel: &Chan) -> Option<u32> {
     }
 }
 
+pub(crate) fn is_listener(channel: &Chan) -> bool {
+    crate::dev::devs().find_by_char('I') == Some(channel.dev)
+        && matches!(decode(channel.qid.path), Some((_, _, Kind::Listen)))
+}
+
+pub(crate) fn poll_listener(channel: &mut Chan, mode: u8) -> Result<bool, Error> {
+    if mode & 3 != 0 {
+        return Err(Error::Eperm);
+    }
+    let Some((protocol, id, Kind::Listen)) = decode(channel.qid.path) else {
+        return Err(Error::Einval);
+    };
+    let accepted = netstack::with_network(|network| {
+        if channel.aux.is_none() {
+            channel.aux = Some(network.reference(protocol, id)?);
+        }
+        network.accept(protocol, id)
+    })?;
+    let Some((accepted, reference)) = accepted else { return Ok(false) };
+    channel.qid = protocol_qid(protocol, accepted, Kind::Ctl);
+    channel.aux = Some(reference);
+    channel.mode = mode;
+    Ok(true)
+}
+
+pub(crate) struct PendingTcp {
+    channel: alloc::boxed::Box<dyn crate::proc::Chan>,
+    id: u32,
+    address: u64,
+    buffer: alloc::vec::Vec<u8>,
+    write: bool,
+    positioned: bool,
+}
+
+impl PendingTcp {
+    pub(crate) fn start(
+        channel: alloc::boxed::Box<dyn crate::proc::Chan>,
+        address: u64,
+        size: usize,
+        write: bool,
+        positioned: bool,
+    ) -> core::result::Result<Self, alloc::boxed::Box<dyn crate::proc::Chan>> {
+        let Some(id) = channel.io_device_chan().as_ref().and_then(tcp_data_channel) else {
+            return Err(channel);
+        };
+        Ok(Self { channel, id, address, buffer: alloc::vec![0; size.min(16 * 1024)], write, positioned })
+    }
+
+    pub(crate) fn poll(&mut self, proc: &crate::proc::Proc) -> crate::syscall::Result<Option<usize>> {
+        use crate::syscall::{self, Error as SysError};
+        if proc.has_pending_signals() {
+            return Err(SysError::Eintr);
+        }
+        if (self.write && self.channel.access_mode() == 0)
+            || (!self.write && self.channel.access_mode() == 1)
+        {
+            return Err(SysError::Ebadusefd);
+        }
+        if self.write {
+            syscall::get_user_bytes(proc, self.address, &mut self.buffer)?;
+        }
+        let count = netstack::with_network(|network| {
+            let result = if self.write {
+                network.write(Protocol::Tcp, self.id, &self.buffer)
+            } else {
+                network.read(Protocol::Tcp, self.id, &mut self.buffer)
+            };
+            match &result {
+                Ok(Some(count)) => network.account(Protocol::Tcp, self.id, !self.write, &Ok(*count)),
+                Err(error) => network.account(Protocol::Tcp, self.id, !self.write, &Err(error.clone())),
+                Ok(None) => {}
+            }
+            result
+        }).map_err(SysError::from)?;
+        let Some(count) = count else { return Ok(None) };
+        if !self.write {
+            syscall::put_user_bytes(proc, self.address, &self.buffer[..count])?;
+        }
+        if !self.positioned {
+            self.channel.set_offset(self.channel.offset().saturating_add(count as u64));
+        }
+        Ok(Some(count))
+    }
+}
+
 fn endpoint(value: &str, protocol: Protocol) -> Option<IpEndpoint> {
     if let Some((address, port)) = value.split_once('!') {
         return Some(IpEndpoint::new(address.parse().ok()?, port.parse().ok()?));

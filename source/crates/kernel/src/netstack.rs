@@ -936,16 +936,20 @@ impl Network {
     }
 
     fn index(&self, protocol: Protocol, id: u32) -> Result<usize, Error> {
-        let index = self.conversations
-            .iter()
-            .position(|conv| {
-                conv.id == id && conv.protocol == protocol && conv.use_count.strong_count() != 0
-            })
-            .ok_or(Error::Enoent)?;
+        let index = self.live_index(protocol, id)?;
         if crate::proc::curproc().is_some_and(|process| process.uid != 0 && process.uid != self.conversations[index].owner) {
             return Err(Error::Eperm);
         }
         Ok(index)
+    }
+
+    fn live_index(&self, protocol: Protocol, id: u32) -> Result<usize, Error> {
+        self.conversations
+            .iter()
+            .position(|conv| {
+                conv.id == id && conv.protocol == protocol && conv.use_count.strong_count() != 0
+            })
+            .ok_or(Error::Enoent)
     }
 
     pub fn reference(&self, protocol: Protocol, id: u32) -> Result<Arc<()>, Error> {
@@ -1253,6 +1257,14 @@ impl Network {
             .ok_or(Error::Eclosed)
     }
 
+    fn data_binding(&self, protocol: Protocol, id: u32) -> Result<Binding, Error> {
+        if protocol == Protocol::Tcp {
+            self.conversations[self.live_index(protocol, id)?].binding.ok_or(Error::Eclosed)
+        } else {
+            self.binding(protocol, id)
+        }
+    }
+
     pub fn connected(&mut self, id: u32) -> Result<Option<()>, Error> {
         let binding = self.binding(Protocol::Tcp, id)?;
         match self
@@ -1384,7 +1396,7 @@ impl Network {
             buffer[..length].copy_from_slice(&packet[..length]);
             return Ok(Some(length));
         }
-        let mut binding = self.binding(protocol, id)?;
+        let mut binding = self.data_binding(protocol, id)?;
         if protocol == Protocol::Udp {
             let index = self.index(protocol, id)?;
             if self.conversations[index].udp_parent.is_some() {
@@ -1505,7 +1517,7 @@ impl Network {
             self.index(protocol, id)?;
             return self.write_ipmux(buffer);
         }
-        let mut binding = self.binding(protocol, id)?;
+        let mut binding = self.data_binding(protocol, id)?;
         if protocol == Protocol::Udp && binding.udp_headers && binding.local.addr.is_none() {
             let header = buffer.get(..UDP_HEADER).ok_or(Error::Einval)?;
             let destination = read_header_ip(header[..16].try_into().map_err(|_| Error::Einval)?);

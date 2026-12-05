@@ -79,6 +79,7 @@ mod rootdisk;
 mod crashdump;
 pub mod cpio;
 pub mod upasswd;
+mod krandom;
 pub mod keymap;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64"))]
 pub mod vkey;
@@ -99,7 +100,6 @@ pub mod devaudio;
 pub mod devmnt;
 pub mod devfd;
 mod devpci;
-pub mod devtls;
 pub mod devbridge;
 pub mod devusb;
 pub mod devsrv;

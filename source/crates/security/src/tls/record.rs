@@ -2,10 +2,15 @@
 //!
 //! Implements the TLS record layer for encrypting and decrypting records.
 
-use alloc::vec;
-use crate::tls::error::{TlsError, AlertLevel, AlertDescription};
+use crate::tls::error::{AlertDescription, AlertLevel, TlsError};
 use crate::tls::prf::CipherSuite;
 use alloc::vec::Vec;
+use chacha20poly1305::{aead::AeadInPlace, ChaCha20Poly1305, KeyInit, Nonce, Tag};
+
+const VERSION: u16 = 0x0303;
+const HEADER: usize = 5;
+const MAX_PLAINTEXT: usize = 16384;
+const TAG: usize = 16;
 
 /// TLS record types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,126 +42,155 @@ impl From<ContentType> for u8 {
     }
 }
 
-/// TLS record layer state
-#[derive(Debug, Clone)]
+/// TLS record layer state for one direction of a connection.
 pub struct RecordLayer {
-    cipher: Option<RecordCipher>,
-    mac_key: Vec<u8>,
+    state: CipherState,
     sequence_number: u64,
-    cipher_active: bool,
 }
 
-#[derive(Debug, Clone)]
-struct RecordCipher {
-    key: Vec<u8>,
-    iv: Vec<u8>,
-    cipher_suite: CipherSuite,
+enum CipherState {
+    Plaintext,
+    Protected {
+        cipher: ChaCha20Poly1305,
+        iv: [u8; 12],
+    },
+    Closed,
 }
 
 impl RecordLayer {
     pub fn new() -> Self {
         RecordLayer {
-            cipher: None,
-            mac_key: Vec::new(),
+            state: CipherState::Plaintext,
             sequence_number: 0,
-            cipher_active: false,
         }
     }
 
-    pub fn set_cipher(&mut self, key: &[u8], iv: &[u8], cipher_suite: CipherSuite) {
-        self.cipher = Some(RecordCipher {
-            key: key.to_vec(),
-            iv: iv.to_vec(),
-            cipher_suite,
-        });
-        self.cipher_active = true;
+    pub fn set_cipher(
+        &mut self,
+        key: &[u8],
+        iv: &[u8],
+        suite: CipherSuite,
+    ) -> Result<(), TlsError> {
+        if !matches!(self.state, CipherState::Plaintext) {
+            return Err(TlsError::UnexpectedMessage);
+        }
+        if suite != CipherSuite::PskWithChaCha20Poly1305 {
+            self.state = CipherState::Closed;
+            return Err(TlsError::InvalidCipherSuite(suite.code()));
+        }
+        let (Ok(cipher), Ok(iv)) = (ChaCha20Poly1305::new_from_slice(key), iv.try_into()) else {
+            self.state = CipherState::Closed;
+            return Err(TlsError::DecodeError);
+        };
+        self.state = CipherState::Protected { cipher, iv };
         self.sequence_number = 0;
-    }
-
-    pub fn set_mac_key(&mut self, key: &[u8]) {
-        self.mac_key = key.to_vec();
+        Ok(())
     }
 
     pub fn clear_cipher(&mut self) {
-        self.cipher = None;
-        self.cipher_active = false;
+        self.state = CipherState::Closed;
     }
 
     pub fn sequence_number(&self) -> u64 {
         self.sequence_number
     }
 
-    /// Encrypt a record
-    pub fn encrypt_record(&mut self, content_type: ContentType, data: &[u8]) -> Result<Vec<u8>, TlsError> {
-        let mut record = Vec::new();
-
-        // Add content type and version
-        record.push(content_type as u8);
-        record.push(3); // TLS version major
-        record.push(3); // TLS 1.2
-
-        if self.cipher_active {
-            // Reference the negotiated cipher suite so external callers
-            // (and the ciphersuite-aware code path below) can confirm
-            // the active key material is in place.
-            if let Some(cipher) = self.cipher.as_ref() {
-                self.observe_cipher(cipher);
-            }
-            // Simplified encryption - just copy data for now
-            // Full implementation would do proper CBC encryption + MAC
-            record.extend_from_slice(&(data.len() as u16).to_be_bytes());
-            record.extend_from_slice(data);
-        } else {
-            record.extend_from_slice(&(data.len() as u16).to_be_bytes());
-            record.extend_from_slice(data);
+    pub fn encrypt_record(
+        &mut self,
+        content_type: ContentType,
+        data: &[u8],
+    ) -> Result<Vec<u8>, TlsError> {
+        if data.len() > MAX_PLAINTEXT {
+            return Err(TlsError::RecordOverflow);
         }
-
-        self.sequence_number += 1;
+        let seq = self.sequence_number;
+        let mut record = Vec::with_capacity(HEADER + data.len() + TAG);
+        record.push(content_type.into());
+        record.extend_from_slice(&VERSION.to_be_bytes());
+        match &self.state {
+            CipherState::Plaintext if content_type != ContentType::ApplicationData => {
+                record.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                record.extend_from_slice(data);
+            }
+            CipherState::Plaintext => return Err(TlsError::UnexpectedMessage),
+            CipherState::Protected { cipher, iv } if seq < u64::MAX => {
+                record.extend_from_slice(&((data.len() + TAG) as u16).to_be_bytes());
+                record.extend_from_slice(data);
+                let nonce = nonce(*iv, seq);
+                let aad = additional_data(seq, content_type, data.len());
+                let tag = cipher
+                    .encrypt_in_place_detached(&nonce, &aad, &mut record[HEADER..])
+                    .map_err(|_| TlsError::EncryptionFailed)?;
+                record.extend_from_slice(&tag);
+                self.sequence_number += 1;
+            }
+            _ => return Err(TlsError::ConnectionClosed),
+        }
         Ok(record)
     }
 
-    /// Validate that the negotiated cipher material is consistent with
-    /// the active suite. The real TLS implementation would derive an
-    /// AEAD context from `key`/`iv` here; the simplified version just
-    /// asserts the lengths are non-zero so callers can rely on the
-    /// setup phase having produced usable material.
-    fn observe_cipher(&self, cipher: &RecordCipher) {
-        debug_assert!(!cipher.key.is_empty(), "record cipher key not initialized");
-        debug_assert!(!cipher.iv.is_empty(), "record cipher iv not initialized");
-        let _ = cipher.cipher_suite;
+    pub fn decrypt_record(&mut self, data: &[u8]) -> Result<(ContentType, Vec<u8>), TlsError> {
+        let result = self.open_record(data);
+        if result.is_err() {
+            self.state = CipherState::Closed;
+        }
+        result
     }
 
-    /// Decrypt a record
-    pub fn decrypt_record(&mut self, data: &[u8]) -> Result<(ContentType, Vec<u8>), TlsError> {
-        if data.len() < 5 {
+    fn open_record(&mut self, data: &[u8]) -> Result<(ContentType, Vec<u8>), TlsError> {
+        if data.len() < HEADER {
             return Err(TlsError::DecodeError);
         }
-
+        let version = u16::from_be_bytes([data[1], data[2]]);
+        if version != VERSION {
+            return Err(TlsError::InvalidVersion(version));
+        }
         let content_type = ContentType::try_from(data[0])?;
         let length = u16::from_be_bytes([data[3], data[4]]) as usize;
-
-        if data.len() < 5 + length {
+        if data.len() != HEADER + length {
             return Err(TlsError::DecodeError);
         }
-
-        let payload = data[5..5 + length].to_vec();
-
-        if self.cipher_active {
-            // Simplified decryption - return as-is for now
-            Ok((content_type, payload))
-        } else {
-            Ok((content_type, payload))
+        let seq = self.sequence_number;
+        match &self.state {
+            CipherState::Plaintext if length > MAX_PLAINTEXT => Err(TlsError::RecordOverflow),
+            CipherState::Plaintext if content_type == ContentType::ApplicationData => {
+                Err(TlsError::UnexpectedMessage)
+            }
+            CipherState::Plaintext => Ok((content_type, data[HEADER..].to_vec())),
+            CipherState::Protected { cipher, iv } if seq < u64::MAX => {
+                let len = length.checked_sub(TAG).ok_or(TlsError::InvalidMac)?;
+                if len > MAX_PLAINTEXT {
+                    return Err(TlsError::RecordOverflow);
+                }
+                let mut plaintext = data[HEADER..HEADER + len].to_vec();
+                let aad = additional_data(seq, content_type, len);
+                let tag = Tag::from_slice(&data[HEADER + len..]);
+                cipher
+                    .decrypt_in_place_detached(&nonce(*iv, seq), &aad, &mut plaintext, tag)
+                    .map_err(|_| TlsError::InvalidMac)?;
+                self.sequence_number += 1;
+                Ok((content_type, plaintext))
+            }
+            _ => Err(TlsError::ConnectionClosed),
         }
     }
 
     /// Build a handshake record
-    pub fn build_handshake_record(&mut self, _msg_type: u8, data: &[u8]) -> Result<Vec<u8>, TlsError> {
+    pub fn build_handshake_record(
+        &mut self,
+        _msg_type: u8,
+        data: &[u8],
+    ) -> Result<Vec<u8>, TlsError> {
         self.encrypt_record(ContentType::Handshake, data)
     }
 
     /// Build an alert record
-    pub fn build_alert_record(&mut self, level: AlertLevel, desc: AlertDescription) -> Result<Vec<u8>, TlsError> {
-        let data = vec![level as u8, desc as u8];
+    pub fn build_alert_record(
+        &mut self,
+        level: AlertLevel,
+        desc: AlertDescription,
+    ) -> Result<Vec<u8>, TlsError> {
+        let data = [level as u8, desc as u8];
         self.encrypt_record(ContentType::Alert, &data)
     }
 
@@ -166,8 +200,99 @@ impl RecordLayer {
     }
 }
 
+fn nonce(mut iv: [u8; 12], sequence: u64) -> Nonce {
+    for (byte, mask) in iv[4..].iter_mut().zip(sequence.to_be_bytes()) {
+        *byte ^= mask;
+    }
+    iv.into()
+}
+
+fn additional_data(sequence: u64, content_type: ContentType, len: usize) -> [u8; 13] {
+    let mut aad = [0; 13];
+    aad[..8].copy_from_slice(&sequence.to_be_bytes());
+    aad[8] = content_type.into();
+    aad[9..11].copy_from_slice(&VERSION.to_be_bytes());
+    aad[11..].copy_from_slice(&(len as u16).to_be_bytes());
+    aad
+}
+
 impl Default for RecordLayer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn protected() -> RecordLayer {
+        let key = core::array::from_fn::<u8, 32, _>(|index| index as u8);
+        let iv = core::array::from_fn::<u8, 12, _>(|index| index as u8);
+        let mut layer = RecordLayer::new();
+        layer
+            .set_cipher(&key, &iv, CipherSuite::PskWithChaCha20Poly1305)
+            .unwrap();
+        layer
+    }
+
+    #[test]
+    fn tls12_chacha_matches_reference_record_and_rejects_replay() {
+        let mut send = protected();
+        let mut receive = protected();
+        let first = send
+            .encrypt_record(ContentType::Handshake, b"finished")
+            .unwrap();
+        assert_eq!(receive.decrypt_record(&first).unwrap().1, b"finished");
+        let second = send.build_application_record(b"Plan 9 TLS record").unwrap();
+        assert_eq!(
+            second,
+            [
+                0x17, 0x03, 0x03, 0x00, 0x21, 0x16, 0xcd, 0x2a, 0x02, 0x94, 0x5f, 0xc8, 0x3c, 0xb9,
+                0x7c, 0x38, 0xf2, 0xaa, 0x27, 0x49, 0xa8, 0x31, 0x9e, 0x28, 0x67, 0xe5, 0x9e, 0x4f,
+                0x03, 0x89, 0x88, 0x0c, 0x4a, 0x1d, 0x85, 0x01, 0x7d, 0xbe,
+            ]
+        );
+        assert_eq!(
+            receive.decrypt_record(&second).unwrap().1,
+            b"Plan 9 TLS record"
+        );
+        assert_eq!(receive.decrypt_record(&second), Err(TlsError::InvalidMac));
+        assert_eq!(
+            receive.decrypt_record(&second),
+            Err(TlsError::ConnectionClosed)
+        );
+    }
+
+    #[test]
+    fn application_records_require_a_cipher_and_respect_limits() {
+        let mut plain = RecordLayer::new();
+        assert_eq!(
+            plain.build_application_record(b"hello"),
+            Err(TlsError::UnexpectedMessage)
+        );
+        assert_eq!(
+            plain.decrypt_record(b"\x17\x03\x03\0\x05hello"),
+            Err(TlsError::UnexpectedMessage)
+        );
+        let mut send = protected();
+        let mut receive = protected();
+        let data = alloc::vec![7; MAX_PLAINTEXT + 1];
+        assert_eq!(
+            send.build_application_record(&data),
+            Err(TlsError::RecordOverflow)
+        );
+        let record = send
+            .build_application_record(&data[..MAX_PLAINTEXT])
+            .unwrap();
+        assert_eq!(
+            receive.decrypt_record(&record).unwrap().1,
+            data[..MAX_PLAINTEXT]
+        );
+        send.sequence_number = u64::MAX;
+        assert_eq!(
+            send.build_application_record(b"next"),
+            Err(TlsError::ConnectionClosed)
+        );
     }
 }

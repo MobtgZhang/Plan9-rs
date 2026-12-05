@@ -2,7 +2,13 @@
 //!
 //! Implements the TLS PRF functions for key derivation.
 
+use super::TlsError;
 use crate::md5::hmac_md5;
+use alloc::vec::Vec;
+use hmac::{Hmac, Mac};
+use sha1::Sha1;
+use sha2::Sha256;
+use zeroize::{Zeroize, Zeroizing};
 
 /// TLS PRF output size
 pub const TLS_PRF_OUTPUT_SIZE: usize = 48;
@@ -20,33 +26,43 @@ pub const PREMASTER_SECRET_SIZE: usize = 48;
 ///   PRF(secret, label, seed) = P_MD5(S1, label + seed) XOR P_SHA1(S2, label + seed)
 /// where S1 and S2 are the first and second halves of the secret.
 pub fn tls10_prf(output: &mut [u8], secret: &[u8], label: &[u8], seed: &[u8]) {
-    let half = (secret.len() + 1) / 2;
-    let s1 = &secret[..half];
-    let _s2 = &secret[secret.len() - half..];
-
-    // Build label + seed
+    let half = secret.len().div_ceil(2);
     let label_seed = [label, seed].concat();
-    
-    // For simplicity, use just MD5-based PRF (simplified version)
-    // A full implementation would use MD5 + SHA-1 XOR
-    
-    // MD5-based P_hash
-    let mut offset = 0;
-    let mut a = label_seed.clone();
-    
-    while offset < output.len() {
-        // A(i) = MD5(secret, A(i-1))
-        let a_md5 = hmac_md5(s1, &a);
-        // result = MD5(secret, A(i) + label + seed)
-        let block = [a_md5.as_slice(), &label_seed].concat();
-        let hmac_result = hmac_md5(s1, &block);
-        
-        let copy_len = core::cmp::min(16, output.len() - offset); // MD5 output is 16 bytes
-        output[offset..offset + copy_len].copy_from_slice(&hmac_result.as_slice()[..copy_len]);
-        offset += copy_len;
-        
-        // A(i) = MD5(secret, A(i-1)) for next iteration
-        a = a_md5.to_vec();
+    let mut sha1 = Zeroizing::new(alloc::vec![0; output.len()]);
+    let sha1_key = Hmac::<Sha1>::new_from_slice(&secret[secret.len() - half..])
+        .expect("HMAC accepts any key length");
+    p_hash(output, &label_seed, |bytes| {
+        hmac_md5(&secret[..half], bytes)
+    });
+    p_hash(&mut sha1, &label_seed, |bytes| {
+        let mut state = sha1_key.clone();
+        state.update(bytes);
+        state.finalize().into_bytes().into()
+    });
+    for (out, mask) in output.iter_mut().zip(sha1.iter()) {
+        *out ^= mask;
+    }
+}
+
+/// TLS 1.2 PRF for cipher suites using SHA-256.
+pub fn tls12_prf(output: &mut [u8], secret: &[u8], label: &[u8], seed: &[u8]) {
+    let key = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts any key length");
+    p_hash(output, &[label, seed].concat(), |bytes| {
+        let mut state = key.clone();
+        state.update(bytes);
+        state.finalize().into_bytes().into()
+    });
+}
+
+fn p_hash<const N: usize>(output: &mut [u8], seed: &[u8], mac: impl Fn(&[u8]) -> [u8; N]) {
+    let mut input = Zeroizing::new(alloc::vec![0; N + seed.len()]);
+    let mut chaining = Zeroizing::new(mac(seed));
+    input[N..].copy_from_slice(seed);
+    for chunk in output.chunks_mut(N) {
+        input[..N].copy_from_slice(&chaining[..]);
+        let block = Zeroizing::new(mac(&input));
+        chunk.copy_from_slice(&block[..chunk.len()]);
+        *chaining = mac(&chaining[..]);
     }
 }
 
@@ -60,44 +76,76 @@ pub fn compute_master_secret(
 ) -> [u8; 48] {
     let label = b"master secret";
     let seed = [client_random.as_slice(), server_random.as_slice()].concat();
-    
+
     let mut master = [0u8; 48];
-    tls10_prf(&mut master, premaster, label, &seed);
+    tls12_prf(&mut master, premaster, label, &seed);
     master
 }
 
 /// Compute the key block
 pub fn compute_key_block(
-    _master_secret: &[u8; 48],
-    _server_random: &[u8; 32],
-    _client_random: &[u8; 32],
+    master_secret: &[u8; 48],
+    server_random: &[u8; 32],
+    client_random: &[u8; 32],
     needed: usize,
 ) -> alloc::vec::Vec<u8> {
-    // Simplified - return zeros of needed size
-    // Full implementation would compute proper key block
-    alloc::vec![0u8; needed]
+    let mut key_block = alloc::vec![0; needed];
+    tls12_prf(
+        &mut key_block,
+        master_secret,
+        b"key expansion",
+        &[server_random.as_slice(), client_random.as_slice()].concat(),
+    );
+    key_block
 }
 
 /// Expand the key block into individual keys
 pub struct ExpandedKeys {
-    pub client_write_mac_key: alloc::vec::Vec<u8>,
-    pub server_write_mac_key: alloc::vec::Vec<u8>,
-    pub client_write_key: alloc::vec::Vec<u8>,
-    pub server_write_key: alloc::vec::Vec<u8>,
-    pub client_write_iv: alloc::vec::Vec<u8>,
-    pub server_write_iv: alloc::vec::Vec<u8>,
+    pub client_write_mac_key: Vec<u8>,
+    pub server_write_mac_key: Vec<u8>,
+    pub client_write_key: Vec<u8>,
+    pub server_write_key: Vec<u8>,
+    pub client_write_iv: Vec<u8>,
+    pub server_write_iv: Vec<u8>,
+}
+
+impl Drop for ExpandedKeys {
+    fn drop(&mut self) {
+        self.client_write_mac_key.zeroize();
+        self.server_write_mac_key.zeroize();
+        self.client_write_key.zeroize();
+        self.server_write_key.zeroize();
+        self.client_write_iv.zeroize();
+        self.server_write_iv.zeroize();
+    }
 }
 
 impl ExpandedKeys {
-    pub fn from_key_block(_key_block: &[u8], _cipher_suite: CipherSuite) -> Self {
-        ExpandedKeys {
-            client_write_mac_key: alloc::vec::Vec::new(),
-            server_write_mac_key: alloc::vec::Vec::new(),
-            client_write_key: alloc::vec::Vec::new(),
-            server_write_key: alloc::vec::Vec::new(),
-            client_write_iv: alloc::vec::Vec::new(),
-            server_write_iv: alloc::vec::Vec::new(),
+    pub fn from_key_block(mut key_block: &[u8], suite: CipherSuite) -> Result<Self, TlsError> {
+        if matches!(suite, CipherSuite::Unknown(_)) {
+            return Err(TlsError::InvalidCipherSuite(suite.code()));
         }
+        let (mac, key, iv) = (
+            suite.mac_key_len(),
+            suite.enc_key_len(),
+            suite.fixed_iv_len(),
+        );
+        if key_block.len() < 2 * (mac + key + iv) {
+            return Err(TlsError::DecodeError);
+        }
+        let mut take = |len| {
+            let (head, tail) = key_block.split_at(len);
+            key_block = tail;
+            head.to_vec()
+        };
+        Ok(Self {
+            client_write_mac_key: take(mac),
+            server_write_mac_key: take(mac),
+            client_write_key: take(key),
+            server_write_key: take(key),
+            client_write_iv: take(iv),
+            server_write_iv: take(iv),
+        })
     }
 }
 
@@ -106,6 +154,7 @@ impl ExpandedKeys {
 pub enum CipherSuite {
     RsaWithAes128CbcSha,
     RsaWithAes256CbcSha,
+    PskWithChaCha20Poly1305,
     Unknown(u16),
 }
 
@@ -114,6 +163,7 @@ impl CipherSuite {
         match code {
             0x002F => CipherSuite::RsaWithAes128CbcSha,
             0x0035 => CipherSuite::RsaWithAes256CbcSha,
+            0xCCAB => CipherSuite::PskWithChaCha20Poly1305,
             other => CipherSuite::Unknown(other),
         }
     }
@@ -122,32 +172,43 @@ impl CipherSuite {
         match self {
             CipherSuite::RsaWithAes128CbcSha => 0x002F,
             CipherSuite::RsaWithAes256CbcSha => 0x0035,
+            CipherSuite::PskWithChaCha20Poly1305 => 0xCCAB,
             CipherSuite::Unknown(code) => *code,
         }
     }
 
     pub fn mac_key_len(&self) -> usize {
-        20 // SHA-1 MAC
+        self.mac_algorithm().mac_len()
     }
 
     pub fn enc_key_len(&self) -> usize {
         match self {
             CipherSuite::RsaWithAes128CbcSha => 16,
-            CipherSuite::RsaWithAes256CbcSha => 32,
+            CipherSuite::RsaWithAes256CbcSha | CipherSuite::PskWithChaCha20Poly1305 => 32,
             CipherSuite::Unknown(_) => 16,
         }
     }
 
     pub fn fixed_iv_len(&self) -> usize {
-        16
+        match self {
+            CipherSuite::PskWithChaCha20Poly1305 => 12,
+            _ => 0,
+        }
     }
 
     pub fn bulk_cipher(&self) -> BulkCipher {
-        BulkCipher::Aes
+        match self {
+            CipherSuite::PskWithChaCha20Poly1305 => BulkCipher::ChaCha20,
+            CipherSuite::Unknown(_) => BulkCipher::Null,
+            _ => BulkCipher::Aes,
+        }
     }
 
     pub fn mac_algorithm(&self) -> MacAlgorithm {
-        MacAlgorithm::HmacSha1
+        match self {
+            CipherSuite::PskWithChaCha20Poly1305 | CipherSuite::Unknown(_) => MacAlgorithm::Null,
+            _ => MacAlgorithm::HmacSha1,
+        }
     }
 }
 
@@ -180,5 +241,44 @@ impl MacAlgorithm {
             MacAlgorithm::HmacSha256 => 32,
             MacAlgorithm::HmacSha384 => 48,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_prf(prf: fn(&mut [u8], &[u8], &[u8], &[u8]), expected: &str) {
+        use core::fmt::Write;
+        let mut output = [0; 48];
+        prf(&mut output, b"odd secret!", b"test label", b"test seed");
+        let mut text = alloc::string::String::new();
+        for byte in output {
+            write!(text, "{byte:02x}").unwrap();
+        }
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn tls_prfs_match_reference_vectors() {
+        check_prf(tls10_prf, "22aeeeadd8ed7bcb9fc453ad2351f2a03407c49437b7bc2e185a3981e4c0060d43c0016292ed3554f8196ce655b7df29");
+        check_prf(tls12_prf, "cd99c21e3144d817e8945647e566cdaa59fe302b595455aa4c0d70ed1389966ae3864398ce2afd704c0ef9b1d9d912c2");
+    }
+
+    #[test]
+    fn tls12_psk_splits_traffic_keys_in_wire_order() {
+        let bytes: Vec<u8> = (0..88).collect();
+        let suite = CipherSuite::PskWithChaCha20Poly1305;
+        let keys = ExpandedKeys::from_key_block(&bytes, suite).unwrap();
+        assert!(keys.client_write_mac_key.is_empty());
+        assert!(keys.server_write_mac_key.is_empty());
+        assert_eq!(keys.client_write_key, bytes[..32]);
+        assert_eq!(keys.server_write_key, bytes[32..64]);
+        assert_eq!(keys.client_write_iv, bytes[64..76]);
+        assert_eq!(keys.server_write_iv, bytes[76..88]);
+        assert!(matches!(
+            ExpandedKeys::from_key_block(&bytes[..87], suite),
+            Err(TlsError::DecodeError)
+        ));
     }
 }
