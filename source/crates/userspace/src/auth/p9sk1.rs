@@ -7,10 +7,18 @@ pub const DOMLEN: usize = 48;
 pub const TICKREQLEN: usize = 141;
 pub const TICKETLEN: usize = 72;
 pub const AUTHENTLEN: usize = 13;
+pub const NETCHLEN: usize = 16;
+pub const VNC_CHALLENGE_LEN: usize = 16;
 pub const AUTH_TREQ: u8 = 1;
+pub const AUTH_CHAL: u8 = 2;
 pub const AUTH_PASS: u8 = 3;
 pub const AUTH_OK: u8 = 4;
 pub const AUTH_ERR: u8 = 5;
+pub const AUTH_APOP: u8 = 7;
+pub const AUTH_OK_VAR: u8 = 9;
+pub const AUTH_CHAP: u8 = 10;
+pub const AUTH_CRAM: u8 = 12;
+pub const AUTH_VNC: u8 = 14;
 pub const AUTH_TS: u8 = 64;
 pub const AUTH_TC: u8 = 65;
 pub const AUTH_AS: u8 = 66;
@@ -103,6 +111,59 @@ impl<'a> TicketRequest<'a> {
         encode_name(&mut wire[113..141], self.user)?;
         Ok(wire)
     }
+
+    pub fn encode_mail(&self, kind: u8) -> Result<[u8; TICKREQLEN], AuthError> {
+        if !matches!(kind, AUTH_APOP | AUTH_CHAP | AUTH_CRAM | AUTH_CHAL | AUTH_VNC | super::dp9ik::AUTH_PAK)
+            || !self.auth_id.is_empty()
+        {
+            return Err(AuthError::InvalidFormat);
+        }
+        let mut wire = [0; TICKREQLEN];
+        wire[0] = kind;
+        encode_name(&mut wire[29..77], self.domain)?;
+        wire[77..85].copy_from_slice(&self.challenge);
+        encode_name(&mut wire[85..113], self.host_id)?;
+        if !self.user.is_empty() {
+            encode_name(&mut wire[113..141], self.user)?;
+        }
+        Ok(wire)
+    }
+}
+
+pub fn network_response(key: &DesKey, challenge: u32) -> Option<[u8; 8]> {
+    let text = challenge.to_string();
+    if text.len() >= 8 {
+        return None;
+    }
+    let mut block = [0; 8];
+    block[..text.len()].copy_from_slice(text.as_bytes());
+    encrypt(key, &mut block);
+    let hex = b"0123456789abcdef";
+    Some(core::array::from_fn(|index| {
+        let byte = block[index / 2];
+        hex[(if index % 2 == 0 { byte >> 4 } else { byte & 0xf }) as usize]
+    }))
+}
+
+pub fn vnc_response(password: &[u8], challenge: &[u8; VNC_CHALLENGE_LEN]) -> [u8; VNC_CHALLENGE_LEN] {
+    let mut key = zeroize::Zeroizing::new([0; 8]);
+    for (byte, source) in key.iter_mut().zip(password) {
+        *byte = source.reverse_bits();
+    }
+    let cipher = plan9_security::des::DesCipher::new(&key);
+    let mut result = [0; VNC_CHALLENGE_LEN];
+    for (source, destination) in challenge.chunks_exact(8).zip(result.chunks_exact_mut(8)) {
+        cipher.encrypt_block(source.try_into().unwrap(), destination.try_into().unwrap());
+    }
+    result
+}
+
+pub fn chap_digest(id: u8, secret: &[u8], challenge: &[u8; CHALLEN]) -> [u8; 16] {
+    let mut digest = plan9_security::md5::MD5::new();
+    digest.update(&[id]);
+    digest.update(secret);
+    digest.update(challenge);
+    digest.finalize()
 }
 
 pub fn create_authenticator(key: &DesKey, kind: u8, challenge: &[u8; CHALLEN]) -> [u8; AUTHENTLEN] {
@@ -157,13 +218,16 @@ pub struct KeyFile {
 
 #[cfg(unix)]
 pub fn load_key_file(path: impl AsRef<std::path::Path>) -> std::io::Result<KeyFile> {
+    read_key_file(std::fs::File::open(path)?)
+}
+
+#[cfg(unix)]
+pub fn read_key_file(file: std::fs::File) -> std::io::Result<KeyFile> {
     use std::collections::HashMap;
-    use std::fs::File;
     use std::io::{self, BufRead, BufReader};
     use std::os::unix::fs::MetadataExt;
     use zeroize::Zeroizing;
 
-    let file = File::open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file()
         || metadata.mode() & 0o077 != 0

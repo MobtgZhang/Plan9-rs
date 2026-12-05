@@ -399,7 +399,9 @@ fn serve(mut stream: TcpStream, store: &KeyStore, policy: &TicketPolicy) -> io::
             return change_password(&mut stream, &wire, &keys, store, policy);
         }
         let request = match wire[0] {
-            mail::AUTH_APOP | mail::AUTH_CRAM => TicketRequest::decode_mail(&wire, wire[0]),
+            mail::AUTH_APOP | mail::AUTH_CHAP | mail::AUTH_CRAM | mail::AUTH_CHAL | mail::AUTH_VNC => {
+                TicketRequest::decode_mail(&wire, wire[0])
+            }
             AUTH_PAK if wire[1] == 0 => TicketRequest::decode_mail(&wire, AUTH_PAK),
             kind => TicketRequest::decode_with_kind(&wire, kind),
         };
@@ -413,8 +415,11 @@ fn serve(mut stream: TcpStream, store: &KeyStore, policy: &TicketPolicy) -> io::
             (AUTH_PAK, Ok(request)) => {
                 return issue_dp9ik(&mut stream, request, &keys.keys, policy);
             }
-            (mail::AUTH_APOP | mail::AUTH_CRAM, Ok(request)) => {
+            (mail::AUTH_APOP | mail::AUTH_CHAP | mail::AUTH_CRAM, Ok(request)) => {
                 return mail::serve(&mut stream, wire[0], &request, store, policy, None);
+            }
+            (mail::AUTH_CHAL | mail::AUTH_VNC, Ok(request)) => {
+                return mail::serve_network(&mut stream, wire[0], &request, &keys, policy, None);
             }
             _ => return reply_error(&mut stream, b"invalid or unsupported ticket request"),
         }
