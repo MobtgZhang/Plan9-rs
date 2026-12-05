@@ -8,6 +8,8 @@
 #![no_std]
 
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
 
 pub mod attr;
@@ -25,7 +27,7 @@ pub mod plumber;   // Plumber daemon
 // Re-export commonly used types
 pub use attr::Plumbattr;
 pub use message::Plumbmsg;
-pub use port::{Port, RecvBuffer, PLUMB_MOUNT_POINT, MAX_MESSAGE_SIZE};
+pub use port::{Port, PortIo, RecvBuffer, PLUMB_MOUNT_POINT, MAX_MESSAGE_SIZE};
 pub use error::PlumbError;
 pub use pack::plumbpack;
 pub use unpack::{plumbunpack, plumbunpackpartial, plumbneedmore};

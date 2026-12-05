@@ -17,46 +17,10 @@ use crate::port::{Port, RecvBuffer};
 /// Result of an [`eplumb`] call.
 pub type PlumbEventResult = Result<Plumbmsg, PlumbError>;
 
-/// Wait for a single plumb event.
-///
-/// In a real implementation this would `poll(2)` on the underlying
-/// file descriptor and call [`Port::recv`] when the fd becomes
-/// readable. In this `no_std` build we instead loop on the supplied
-/// [`RecvBuffer`] until a complete message is available or the
-/// optional deadline is exceeded.
-///
-/// # Arguments
-/// * `port`     — the [`Port`] to receive on
-/// * `buf`      — the [`RecvBuffer`] holding partially-decoded bytes
-/// * `deadline` — optional iteration cap (a monotonically increasing
-///                counter; the caller is responsible for choosing a
-///                clock that is meaningful in their environment).
-pub fn eplumb(port: &mut Port, _buf: &mut RecvBuffer, deadline: Option<u64>) -> PlumbEventResult {
-    // Try a single non-blocking receive. In a real implementation we
-    // would `poll(2)` on the fd until it becomes readable (subject to
-    // `deadline`) and then call `Port::recv` to obtain the message.
-    //
-    // Without an OS to do the actual polling we surface `WouldBlock`
-    // immediately so callers can either retry or back off.
-    let mut count: u64 = 0;
-    loop {
-        match port.recv_timeout(0) {
-            Ok(msg) => return Ok(msg),
-            Err(PlumbError::NotConnected) => return Err(PlumbError::NotConnected),
-            Err(PlumbError::WouldBlock) => {
-                // Increment first, then compare so the deadline check
-                // observes the post-increment value.
-                count = count.saturating_add(1);
-                if let Some(d) = deadline {
-                    if count >= d {
-                        return Err(PlumbError::Timeout);
-                    }
-                }
-                return Err(PlumbError::WouldBlock);
-            }
-            Err(e) => return Err(e),
-        }
-    }
+/// Receive the next framed message using the supplied receive buffer.
+/// A deadline is an absolute millisecond value on the port transport's clock.
+pub fn eplumb(port: &mut Port, buf: &mut RecvBuffer, deadline: Option<u64>) -> PlumbEventResult {
+    port.recv_buffered(buf, deadline)
 }
 
 /// Higher-level event loop helper.
@@ -67,8 +31,8 @@ pub fn eplumb(port: &mut Port, _buf: &mut RecvBuffer, deadline: Option<u64>) -> 
 /// # Example
 /// ```ignore
 /// let mut port = Port::open("/mnt/plumb/send")?;
-/// let mut buf = RecvBuffer::default();
-/// let mut eloop = PlumbEventLoop::new(port, buf);
+/// port.connect(transport);
+/// let mut eloop = PlumbEventLoop::new(port, RecvBuffer::default());
 /// eloop.run(|msg| {
 ///     // do something with msg
 ///     PlumbLoopControl::Continue
@@ -84,7 +48,11 @@ pub struct PlumbEventLoop {
 impl PlumbEventLoop {
     /// Construct a new event loop.
     pub fn new(port: Port, buf: RecvBuffer) -> Self {
-        Self { port, buf, quit: false }
+        Self {
+            port,
+            buf,
+            quit: false,
+        }
     }
 
     /// Borrow the inner port.
@@ -123,7 +91,7 @@ impl PlumbEventLoop {
                     seen += 1;
                     match handler(&msg) {
                         PlumbLoopControl::Continue => continue,
-                        PlumbLoopControl::Quit => break,
+                        PlumbLoopControl::Quit => self.quit(),
                     }
                 }
                 Err(PlumbError::WouldBlock) => break,
@@ -167,17 +135,29 @@ mod tests {
         assert!(!eloop.should_quit());
         eloop.quit();
         assert!(eloop.should_quit());
-        let seen = eloop.run(|_| PlumbLoopControl::Continue).expect("run should not error");
+        let seen = eloop
+            .run(|_| PlumbLoopControl::Continue)
+            .expect("run should not error");
         assert_eq!(seen, 0);
     }
 
     #[test]
     fn test_event_loop_quit_from_handler() {
+        let message = Plumbmsg::new_text("test", "edit", "hello");
         let port = Port::open("/mnt/plumb/none").expect("port open should succeed");
-        let buf = RecvBuffer::default();
+        let mut buf = RecvBuffer::default();
+        buf.push(&crate::plumbpack(&message).unwrap());
+        buf.push(&crate::plumbpack(&message).unwrap());
         let mut eloop = PlumbEventLoop::new(port, buf);
-        let seen = eloop.run(|_| PlumbLoopControl::Quit).expect("run should not error");
-        assert_eq!(seen, 0);
+        let seen = eloop
+            .run(|received| {
+                assert_eq!(received.data_as_str(), Some("hello"));
+                PlumbLoopControl::Quit
+            })
+            .expect("run should not error");
+        assert_eq!(seen, 1);
+        assert!(eloop.should_quit());
+        assert!(eloop.buffer().has_message());
     }
 
     #[test]

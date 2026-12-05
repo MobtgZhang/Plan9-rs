@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Plan 9 Plumb message library"
 
+[dependencies]
+plan9_libregexp = { path = "../libregexp" }
+
 [features]
 default = ["alloc"]
 alloc = []
+std = ["alloc"]

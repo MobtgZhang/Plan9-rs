@@ -67,7 +67,7 @@ mod basic_match_tests {
     fn test_literal_partial_no_match() {
         let re = Regexp::compile("hello").unwrap();
         assert!(re.execute("hell").is_none());
-        assert!(re.execute("hello!").is_none());
+        assert_eq!(re.execute("hello!").unwrap().text("hello!"), "hello");
     }
 
     /// Test literal match at start of string
@@ -97,7 +97,7 @@ mod basic_match_tests {
     #[test]
     fn test_any_char_not_multiple() {
         let re = Regexp::compile("a.c").unwrap();
-        assert!(re.execute("abcc").is_none());
+        assert!(re.execute("abbc").is_none());
     }
 
     /// Test start of line anchor
@@ -443,7 +443,7 @@ mod combination_tests {
         let re = Regexp::compile("^a+b*c+$").unwrap();
         assert!(re.execute("aabcc").is_some());
         assert!(re.execute("bcc").is_none()); // must have at least one a
-        assert!(re.execute("aacc").is_none()); // must have at least one c
+        assert!(re.execute("aab").is_none()); // must have at least one c
     }
 
     /// Test pattern with char class and quantifier
@@ -522,7 +522,7 @@ mod boundary_tests {
     /// Test very long match
     #[test]
     fn test_long_match() {
-        let pattern = "a";
+        let pattern = "a+";
         let text = "a".repeat(1000);
         let re = Regexp::compile(pattern).unwrap();
         let m = re.execute(&text).unwrap();
@@ -621,7 +621,7 @@ mod regression_tests {
 
 #[cfg(test)]
 mod convenience_tests {
-    use plan9_libregexp::{regex_match, regex_contains};
+    use plan9_libregexp::{regex_contains, regex_match};
 
     /// Test regex_match convenience function
     #[test]

@@ -11,6 +11,7 @@ pub enum PlumbError {
     PortNotFound,
     /// I/O error
     IoError,
+    Unsupported,
     /// Unpack error
     UnpackError,
     /// Pack error
@@ -40,6 +41,7 @@ impl PlumbError {
             PlumbError::NotConnected => alloc::string::String::from("not connected to plumb server"),
             PlumbError::PortNotFound => alloc::string::String::from("port not found"),
             PlumbError::IoError => alloc::string::String::from("I/O error"),
+            PlumbError::Unsupported => alloc::string::String::from("operation not supported"),
             PlumbError::UnpackError => alloc::string::String::from("failed to unpack message"),
             PlumbError::PackError => alloc::string::String::from("failed to pack message"),
             PlumbError::InvalidMessage(s) => alloc::string::String::from("invalid message format: ") + s,
