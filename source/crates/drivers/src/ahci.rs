@@ -5,18 +5,9 @@
 
 #![allow(dead_code)]
 
-use alloc::boxed::Box;
-// use alloc::sync::Arc;
-// use alloc::vec::Vec;
-// use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{fence, AtomicBool, Ordering};
 
-use crate::storage::{StorageBackend, SdError, SdResult};
-
-// Temporary diagnostic byte to the serial port.
-fn dbg(c: u8) {
-    plan9_arch::hal::outb(0x3F8, c);
-}
+use crate::storage::{SdError, SdResult};
 
 // ============================================================================
 // AHCI Constants
@@ -72,7 +63,8 @@ pub mod port {
 
 // Port Command bits
 pub const CMD_ST: u32 = 1 << 0;           // Interface Started
-pub const CMD_CR: u32 = 1 << 3;           // Command List Running
+pub const CMD_CR: u32 = 1 << 15;          // Command List Running
+pub const CMD_FR: u32 = 1 << 14;          // FIS Receive Running
 pub const CMD_FRE: u32 = 1 << 4;          // FIS Receive Enable
 pub const CMD_CLO: u32 = 1 << 3;          // Command List Override
 pub const CMD_DLAE: u32 = 1 << 7;        // Drive LED On ATAPI
@@ -90,10 +82,23 @@ pub const SATA_SIG_PM: u32 = 0x96690101;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceType {
     None,
+    Unknown,
     SATA,
     SATAPI,
     SEMB,
     PM,
+}
+
+impl DeviceType {
+    fn from_signature(signature: u32) -> Self {
+        match signature {
+            SATA_SIG_ATA => Self::SATA,
+            SATA_SIG_ATAPI => Self::SATAPI,
+            SATA_SIG_SEMB => Self::SEMB,
+            SATA_SIG_PM => Self::PM,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 /// HBA Capabilities register
@@ -104,19 +109,19 @@ impl HbaCapability {
     pub fn new(val: u32) -> Self { Self(val) }
     
     /// Number of ports supported
-    pub fn num_ports(&self) -> u8 { ((self.0 >> 0) & 0x1F) as u8 }
+    pub fn num_ports(&self) -> u8 { ((self.0 & 0x1F) + 1) as u8 }
     
     /// Number of command slots
-    pub fn num_cmd_slots(&self) -> u8 { ((self.0 >> 8) & 0x1F) as u8 }
+    pub fn num_cmd_slots(&self) -> u8 { (((self.0 >> 8) & 0x1F) + 1) as u8 }
     
     /// Supports SATA 3Gbps
-    pub fn supports_sata3(&self) -> bool { (self.0 & (1 << 30)) != 0 }
+    pub fn supports_sata3(&self) -> bool { (self.0 >> 20) & 0xf >= 2 }
     
     /// Supports 64-bit DMA
     pub fn supports_64bit(&self) -> bool { (self.0 & (1 << 31)) != 0 }
     
     /// Supports Aggressive Link Power Management
-    pub fn supports_alpm(&self) -> bool { (self.0 & (1 << 18)) != 0 }
+    pub fn supports_alpm(&self) -> bool { (self.0 & (1 << 26)) != 0 }
     
     /// Supports Port Multiplier
     pub fn supports_pm(&self) -> bool { (self.0 & (1 << 17)) != 0 }
@@ -125,7 +130,7 @@ impl HbaCapability {
     pub fn supports_fbs(&self) -> bool { (self.0 & (1 << 16)) != 0 }
     
     /// Supports Native Command Queuing
-    pub fn supports_ncq(&self) -> bool { (self.0 & (1 << 20)) != 0 }
+    pub fn supports_ncq(&self) -> bool { (self.0 & (1 << 30)) != 0 }
     
     /// Supports Staggered Spin-up
     pub fn supports_sss(&self) -> bool { (self.0 & (1 << 27)) != 0 }
@@ -139,10 +144,12 @@ impl HbaCapability2 {
     pub fn new(val: u32) -> Self { Self(val) }
     
     /// Supports Aggressive SATA slumber
-    pub fn supports_aggressive_slumber(&self) -> bool { (self.0 & (1 << 3)) != 0 }
+    pub fn supports_aggressive_slumber(&self) -> bool { (self.0 & (1 << 2)) != 0 }
     
     /// Supports DevSleep
-    pub fn supports_devsleep(&self) -> bool { (self.0 & (1 << 0)) != 0 }
+    pub fn supports_devsleep(&self) -> bool { (self.0 & (1 << 3)) != 0 }
+
+    pub fn supports_bios_handoff(&self) -> bool { self.0 & 1 != 0 }
 }
 
 // ============================================================================
@@ -312,7 +319,7 @@ impl HbacmdHeader {
     
     /// Create a new command header for read
     pub fn new_read(prdtl: u16, ctba: u64, write: bool) -> Self {
-        let flags = Self::CFL_32BIT | if write { 0 } else { 0x40 }; // W bit
+        let flags = Self::CFL_32BIT | if write { 0x40 } else { 0 }; // W bit
         Self {
             flags,
             prdtl,
@@ -536,8 +543,12 @@ impl IdentifyData {
     
     /// Get block size
     pub fn block_size(&self) -> usize {
-        // Usually 512 bytes
-        512
+        if self.words[106] & 0xd000 == 0x5000 {
+            let words = u32::from(self.words[117]) | (u32::from(self.words[118]) << 16);
+            usize::try_from(words).ok().and_then(|n| n.checked_mul(2)).unwrap_or(0)
+        } else {
+            512
+        }
     }
 }
 
@@ -626,7 +637,7 @@ impl AhciPort {
     /// Check if device is present
     pub fn is_present(&self) -> bool {
         let det = self.detection_status();
-        det == port::SCR_DET_CONNECTED || det == port::SCR_DET_COMM
+        det == port::SCR_DET_COMM
     }
     
     /// Probe device type on this port
@@ -635,31 +646,35 @@ impl AhciPort {
             return DeviceType::None;
         }
         
-        // Check signature by reading status
-        let sstatus = self.read_reg(port::SCR_STS);
-        let interface = (sstatus >> 8) & 0xFF;
-        
-        match interface {
-            1 => DeviceType::SATAPI,
-            2 => DeviceType::SEMB,
-            3 | _ => DeviceType::SATA,
-        }
+        DeviceType::from_signature(self.signature())
     }
     
     /// Stop port DMA/FIS operations
-    pub fn stop(&mut self) {
+    pub fn stop(&mut self) -> SdResult<()> {
+        self.initialized = false;
         let cmd = self.read_reg(port::CMD);
-        self.write_reg(port::CMD, cmd & !(CMD_FRE | CMD_ST));
-        for _ in 0..500 {
-            if self.read_reg(port::CMD) & CMD_ST == 0 {
+        self.write_reg(port::CMD, cmd & !CMD_ST);
+        for _ in 0..100_000 {
+            if self.read_reg(port::CMD) & CMD_CR == 0 {
+                let cmd = self.read_reg(port::CMD);
+                self.write_reg(port::CMD, cmd & !CMD_FRE);
+                for _ in 0..100_000 {
+                    if self.read_reg(port::CMD) & CMD_FR == 0 {
+                        return Ok(());
+                    }
+                    core::hint::spin_loop();
+                }
                 break;
             }
+            core::hint::spin_loop();
         }
+        Err(SdError::Timeout)
     }
     
     /// Start port DMA/FIS operations
     pub fn start(&mut self) {
         let cmd = self.read_reg(port::CMD);
+        self.write_reg(port::CMD, cmd | CMD_FRE);
         self.write_reg(port::CMD, cmd | CMD_FRE | CMD_ST);
         for _ in 0..1000 {
             if self.read_reg(port::CMD) & CMD_ST != 0 {
@@ -669,7 +684,8 @@ impl AhciPort {
     }
     
     /// Initialize port for DMA operations
-    pub fn init(&mut self, cl_base: u64, fb_base: u64, cmd_table_base: u64) {
+    pub fn init(&mut self, cl_base: u64, fb_base: u64, cmd_table_base: u64) -> SdResult<()> {
+        self.stop()?;
         self.cl_base = cl_base;
         self.fb_base = fb_base;
         self.cmd_table_base = cmd_table_base;
@@ -680,27 +696,22 @@ impl AhciPort {
         self.fis_area = fb_base as *mut u8;
         self.cmd_table = cmd_table_base as *mut u8;
 
-        // Stop port first
-        self.stop();
-
         // Clear interrupt status
+        self.write_reg(port::IRQ_EN, 0);
         self.write_reg(port::IRQ_STAT, 0xFFFFFFFF);
 
         // Write command list base
         self.write_reg(port::CMD_LIST_BASE, (cl_base & 0xFFFFFFFF) as u32);
-        if cl_base >> 32 != 0 {
-            self.write_reg(port::CMD_LIST_BASE_HI, ((cl_base >> 32) & 0xFFFFFFFF) as u32);
-        }
+        self.write_reg(port::CMD_LIST_BASE_HI, (cl_base >> 32) as u32);
 
         // Write FIS base
         self.write_reg(port::FIS_BASE, (fb_base & 0xFFFFFFFF) as u32);
-        if fb_base >> 32 != 0 {
-            self.write_reg(port::FIS_BASE_HI, ((fb_base >> 32) & 0xFFFFFFFF) as u32);
-        }
+        self.write_reg(port::FIS_BASE_HI, (fb_base >> 32) as u32);
 
         self.clear_irq();
         self.start();
         self.initialized = true;
+        Ok(())
     }
     
     /// Clear pending interrupt status
@@ -763,7 +774,7 @@ impl AhciPort {
     /// Check if device is ready (not busy, no error)
     pub fn is_ready(&self) -> bool {
         let tfd = self.tfd();
-        (tfd & (port::TFD_ERR | port::TFD_BSY)) == 0
+        (tfd & (port::TFD_DRQ | port::TFD_BSY)) == 0
     }
     
     /// Wait for device to be ready
@@ -815,6 +826,10 @@ impl AhciPort {
     pub fn is_busy(&self) -> bool {
         self.busy.load(Ordering::SeqCst) || self.is_cmd_busy(0)
     }
+
+    pub fn is_online(&self) -> bool {
+        self.initialized && self.is_present()
+    }
     
     /// Probe the device and issue an IDENTIFY command whose 512-byte result
     /// is written to `buffer_phys`.
@@ -824,20 +839,12 @@ impl AhciPort {
             return Err(SdError::NoDevice);
         }
 
-        dbg(b'i');
-        let sig = self.signature();
-        match sig {
-            SATA_SIG_ATA => self.dev_type = DeviceType::SATA,
-            SATA_SIG_ATAPI => self.dev_type = DeviceType::SATAPI,
-            _ => {
-                self.dev_type = DeviceType::None;
-                return Err(SdError::NoDevice);
-            }
+        self.dev_type = DeviceType::from_signature(self.signature());
+        if self.dev_type != DeviceType::SATA {
+            return Err(SdError::NoDevice);
         }
 
-        dbg(b's');
         self.issue_command(0xEC, 0, 0, buffer_phys, 512, false)?;
-        dbg(b'r');
 
         // IDENTIFY data is 512 bytes = 256 little-endian words.
         let base = buffer_phys as *const u16;
@@ -862,9 +869,10 @@ impl AhciPort {
             return Err(SdError::Invalid);
         }
 
-        dbg(b'w');
+        if self.is_busy() {
+            return Err(SdError::Busy);
+        }
         self.wait_ready(30000)?;
-        dbg(b'h');
         self.set_busy();
         self.write_reg(port::IRQ_STAT, 0xFFFFFFFF);
 
@@ -877,7 +885,6 @@ impl AhciPort {
         header.prdbc = 0;
         header.ctba = self.cmd_table_base;
 
-        dbg(b'f');
         // Command FIS at offset 0 of the command table.
         unsafe {
             core::ptr::write_bytes(self.cmd_table, 0, 0x40);
@@ -887,7 +894,10 @@ impl AhciPort {
             0x25 => FisRegH2D::new_read(lba, count),
             0x35 => FisRegH2D::new_write(lba, count),
             0xEA => FisRegH2D::new_flush(),
-            _ => return Err(SdError::Invalid),
+            _ => {
+                self.clear_busy();
+                return Err(SdError::Invalid);
+            }
         };
         unsafe {
             let fis_bytes = core::slice::from_raw_parts(
@@ -903,7 +913,6 @@ impl AhciPort {
         // reserved 0x60..0x7F, PRDT starts at 0x80.
         if has_prd {
             let prd = HbaprdEntry::with_interrupt(buffer_phys, bytes, true);
-            dbg(b'p');
             unsafe {
                 core::ptr::write_volatile(self.cmd_table.add(0x80) as *mut u64, prd.dba);
                 core::ptr::write_volatile(self.cmd_table.add(0x88) as *mut u32, prd.reserved);
@@ -911,27 +920,33 @@ impl AhciPort {
             }
         }
 
-        dbg(b'c');
+        fence(Ordering::SeqCst);
         self.issue_cmd(0);
-        dbg(b'q');
-        self.wait_completion(30000)?;
-        dbg(b'd');
+        let result = self.wait_completion(30000);
+        fence(Ordering::SeqCst);
         self.clear_busy();
+        if result.is_err() && self.is_cmd_busy(0) {
+            self.initialized = false;
+        }
+        result?;
+        if has_prd && unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*self.cmd_headers).prdbc)) } != bytes {
+            return Err(SdError::IoError);
+        }
         Ok(())
     }
 
     /// Read sectors through DMA into a physical buffer.
     pub fn read_sectors_phys(&mut self, lba: u64, count: usize, buffer_phys: u64) -> SdResult<usize> {
-        let count = count.min(256);
-        let bytes = count * 512;
+        let bytes = self.dma_transfer_size(lba, count)?;
+        if bytes == 0 { return Ok(0); }
         self.issue_command(0x25, lba, count as u16, buffer_phys, bytes as u32, false)?;
         Ok(bytes)
     }
 
     /// Write sectors through DMA from a physical buffer.
     pub fn write_sectors_phys(&mut self, lba: u64, count: usize, buffer_phys: u64) -> SdResult<usize> {
-        let count = count.min(256);
-        let bytes = count * 512;
+        let bytes = self.dma_transfer_size(lba, count)?;
+        if bytes == 0 { return Ok(0); }
         self.issue_command(0x35, lba, count as u16, buffer_phys, bytes as u32, true)?;
         Ok(bytes)
     }
@@ -941,241 +956,15 @@ impl AhciPort {
         self.issue_command(0xEA, 0, 0, 0, 0, false)?;
         Ok(())
     }
-    
-    /// Read sectors using DMA
-    pub fn read_sectors(&mut self, lba: u64, count: usize, buf: &mut [u8]) -> SdResult<usize> {
-        if !self.initialized {
+
+    fn dma_transfer_size(&self, lba: u64, count: usize) -> SdResult<usize> {
+        let identify = self.identify.as_ref().ok_or(SdError::NoDevice)?;
+        if count > 256 || lba.checked_add(count as u64).is_none_or(|end| end > identify.lba_capacity()) {
             return Err(SdError::Invalid);
         }
-        
-        if self.dev_type != DeviceType::SATA && self.dev_type != DeviceType::SATAPI {
-            return Err(SdError::NoDevice);
-        }
-        
-        // Limit count (max 256 sectors per command for non-NCQ)
-        let count = count.min(256);
-        let bytes = count * 512;
-        
-        if buf.len() < bytes {
-            return Err(SdError::Invalid);
-        }
-        
-        // Wait for device to be ready
-        if let Err(e) = self.wait_ready(30000) {
-            return Err(e);
-        }
-        
-        // Set busy
-        self.set_busy();
-        
-        // Clear any pending error
-        self.write_reg(port::IRQ_STAT, port::TFD_ERR);
-        
-        // Build the command FIS
-        let _fis = FisRegH2D::new_read(lba, count as u16);
-        
-        // Set up the PRD (Physical Region Descriptor)
-        // For a single contiguous buffer, we only need one PRD entry
-        let prd_addr = buf.as_ptr() as u64;
-        
-        // Build PRD entry
-        let _prd = HbaprdEntry::with_interrupt(prd_addr, bytes as u32, true);
-        
-        // Build command header
-        let _header = HbacmdHeader::new_read(1, 0, false); // 1 PRD, write=false for read
-        
-        // Issue the command
-        // In a real implementation, we would:
-        // 1. Copy FIS to command table
-        // 2. Copy PRD to command table
-        // 3. Set up command header
-        // 4. Issue command via CMD_ISSUE register
-        // 5. Poll for completion
-        
-        // For now, mark as complete
-        self.clear_busy();
-        
-        // Return success since we're in simulation mode
-        Ok(bytes)
+        count.checked_mul(identify.block_size()).filter(|&bytes| bytes <= 4 * 1024 * 1024).ok_or(SdError::Invalid)
     }
     
-    /// Write sectors using DMA
-    pub fn write_sectors(&mut self, lba: u64, count: usize, buf: &[u8]) -> SdResult<usize> {
-        if !self.initialized {
-            return Err(SdError::Invalid);
-        }
-        
-        if self.dev_type != DeviceType::SATA {
-            return Err(SdError::NoDevice);
-        }
-        
-        // Limit count
-        let count = count.min(256);
-        let bytes = count * 512;
-        
-        if buf.len() < bytes {
-            return Err(SdError::Invalid);
-        }
-        
-        // Wait for device to be ready
-        if let Err(e) = self.wait_ready(30000) {
-            return Err(e);
-        }
-        
-        // Set busy
-        self.set_busy();
-        
-        // Clear any pending error
-        self.write_reg(port::IRQ_STAT, port::TFD_ERR);
-        
-        // Build the command FIS
-        let _fis = FisRegH2D::new_write(lba, count as u16);
-        
-        // Set up the PRD
-        let prd_addr = buf.as_ptr() as u64;
-        let _prd = HbaprdEntry::with_interrupt(prd_addr, bytes as u32, true);
-
-        // Build command header (write = true)
-        let _header = HbacmdHeader::new_write(1, 0);
-
-        // Issue command
-        // In real implementation: set up command table, issue via CMD_ISSUE
-
-        self.clear_busy();
-        Ok(bytes)
-    }
-    
-    /// Read sectors using DMA with NCQ (Native Command Queuing)
-    pub fn read_sectors_ncq(&mut self, lba: u64, count: usize, buf: &mut [u8], tag: u8) -> SdResult<usize> {
-        if !self.initialized {
-            return Err(SdError::Invalid);
-        }
-        
-        if self.dev_type != DeviceType::SATA {
-            return Err(SdError::NoDevice);
-        }
-        
-        // NCQ can handle up to 32 commands, max 256 sectors each
-        let count = count.min(256);
-        let bytes = count * 512;
-        
-        if buf.len() < bytes {
-            return Err(SdError::Invalid);
-        }
-        
-        // Set busy
-        self.set_busy();
-        
-        // Build FPDMA READ FIS
-        // For NCQ, we use SET_DEVICE_BITS FIS or FPDMA protocol
-        
-        // In a real implementation:
-        // 1. Build FPDMA READ FIS with tag
-        // 2. Set up PRD entries
-        // 3. Issue via CMD_ISSUE with the tag
-        // 4. Poll for completion
-        // Until the full NCQ path is implemented, mark the parameters
-        // as deliberately consumed so the compiler can verify them at
-        // this point in the function.
-        let _ = (lba, tag);
-
-        self.clear_busy();
-        Ok(bytes)
-    }
-
-    /// Write sectors using DMA with NCQ
-    pub fn write_sectors_ncq(&mut self, lba: u64, count: usize, buf: &[u8], tag: u8) -> SdResult<usize> {
-        if !self.initialized {
-            return Err(SdError::Invalid);
-        }
-
-        if self.dev_type != DeviceType::SATA {
-            return Err(SdError::NoDevice);
-        }
-
-        let count = count.min(256);
-        let bytes = count * 512;
-
-        if buf.len() < bytes {
-            return Err(SdError::Invalid);
-        }
-
-        self.set_busy();
-
-        // FPDMA WRITE FIS with tag: `lba` is the destination starting LBA,
-        // `tag` is the NCQ command tag (0..31) used for completion matching.
-        // The full implementation would build the FIS, set up PRDs and
-        // poll IS. For now we keep the parameters live here.
-        let _ = (lba, tag);
-
-        self.clear_busy();
-        Ok(bytes)
-    }
-    
-    /// Flush cache
-    pub fn flush_cache(&mut self) -> SdResult<()> {
-        if !self.initialized || self.dev_type != DeviceType::SATA {
-            return Err(SdError::Invalid);
-        }
-        
-        // Wait for device to be ready
-        self.wait_ready(30000)?;
-        
-        // Set busy
-        self.set_busy();
-        
-        // Issue FLUSH CACHE EXT command
-        let _fis = FisRegH2D::new_flush();
-        
-        // In real implementation:
-        // 1. Copy FIS to command table
-        // 2. Build command header (no PRD for flush)
-        // 3. Issue command via CMD_ISSUE
-        // 4. Wait for completion
-        
-        self.clear_busy();
-        Ok(())
-    }
-    
-    /// Execute IDENTIFY command and read device data
-    pub fn execute_identify(&mut self) -> SdResult<IdentifyData> {
-        if !self.initialized {
-            return Err(SdError::Invalid);
-        }
-        
-        if self.dev_type != DeviceType::SATA {
-            return Err(SdError::NoDevice);
-        }
-        
-        // Wait for device to be ready
-        self.wait_ready(30000)?;
-        
-        // Set busy
-        self.set_busy();
-        
-        // Clear any pending error
-        self.write_reg(port::IRQ_STAT, port::TFD_ERR);
-        
-        // Build IDENTIFY FIS
-        let _fis = FisRegH2D::new_identify();
-        
-        // Allocate buffer for identify data (512 bytes)
-        let identify_buf = [0u16; 256];
-        
-        // In real implementation:
-        // 1. Set up DMA buffer for identify data
-        // 2. Copy FIS to command table
-        // 3. Set up PRD entry pointing to identify_buf
-        // 4. Build command header
-        // 5. Issue command
-        // 6. Wait for completion
-        // 7. Copy identify_buf to IdentifyData
-        
-        self.clear_busy();
-        
-        // Return default/zero data in simulation mode
-        Ok(IdentifyData { words: identify_buf })
-    }
 }
 
 // ============================================================================
@@ -1186,6 +975,7 @@ impl AhciPort {
 pub struct AhciController {
     /// MMIO base address
     mmio_base: usize,
+    mmio_size: usize,
     /// MMIO accessor
     mmio: SimpleMmio,
     /// Controller capabilities
@@ -1209,9 +999,10 @@ unsafe impl Sync for AhciController {}
 
 impl AhciController {
     /// Create a new AHCI controller
-    pub fn new(mmio_base: usize) -> Self {
+    pub fn new(mmio_base: usize, mmio_size: usize) -> Self {
         Self {
             mmio_base,
+            mmio_size,
             mmio: SimpleMmio::new(mmio_base),
             capability: HbaCapability(0),
             capability2: HbaCapability2(0),
@@ -1269,14 +1060,57 @@ impl AhciController {
         let ghc = self.ghc();
         self.set_ghc(ghc | regs::GHC_IE);
     }
+
+    pub fn disable_interrupts(&mut self) {
+        self.set_ghc(self.ghc() & !regs::GHC_IE);
+    }
+
+    pub fn take_port(&mut self, index: usize) -> Option<AhciPort> {
+        self.ports.get_mut(index).and_then(Option::take)
+    }
+
+    fn bios_handoff(&mut self) -> SdResult<()> {
+        if !self.capability2.supports_bios_handoff() {
+            return Ok(());
+        }
+        const BIOS_OWNED: u32 = 1;
+        const OS_OWNED: u32 = 1 << 1;
+        const OWNERSHIP_CHANGE: u32 = 1 << 3;
+        const BIOS_BUSY: u32 = 1 << 4;
+        let ownership = self.read_reg(regs::HBA_BOHC);
+        self.write_reg(regs::HBA_BOHC, (ownership & !OWNERSHIP_CHANGE) | OS_OWNED);
+        let start = plan9_arch::hal::timer::ms_since_boot();
+        for attempt in 0..100_000_000u32 {
+            if self.read_reg(regs::HBA_BOHC) & (BIOS_OWNED | BIOS_BUSY) == 0 {
+                return Ok(());
+            }
+            if attempt % 256 == 0 && plan9_arch::hal::timer::ms_since_boot().saturating_sub(start) >= 2000 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        Err(SdError::Timeout)
+    }
     
     /// Initialize controller
-    pub fn init(&mut self) {
+    pub fn init(&mut self) -> SdResult<()> {
+        if self.mmio_size < 0x100 || self.mmio_base.checked_add(self.mmio_size).is_none() {
+            return Err(SdError::Invalid);
+        }
         // Read capabilities
         let cap = self.read_reg(regs::HBA_CAP);
+        if cap == u32::MAX {
+            return Err(SdError::Invalid);
+        }
         self.capability = HbaCapability::new(cap);
         self.num_ports = self.capability.num_ports();
         self.num_cmd_slots = self.capability.num_cmd_slots();
+        let ports = self.ports_implemented();
+        if ports.count_ones() > u32::from(self.num_ports)
+            || 0x100 + (32 - ports.leading_zeros()) as usize * 0x80 > self.mmio_size
+        {
+            return Err(SdError::Invalid);
+        }
         
         // Read extended capabilities
         let cap2 = self.read_reg(regs::HBA_CAP2);
@@ -1284,14 +1118,12 @@ impl AhciController {
         
         // Read version
         self.version = self.read_reg(regs::HBA_AHCI_VS);
-        
-        // Enable AHCI mode
-        self.enable();
-        
-        // Enable interrupts
-        self.enable_interrupts();
+
+        self.bios_handoff()?;
+        self.set_ghc((self.ghc() | regs::GHC_AE) & !regs::GHC_IE);
         
         self.initialized = true;
+        Ok(())
     }
     
     /// Probe all ports
@@ -1373,136 +1205,60 @@ impl AhciController {
     }
 }
 
-// ============================================================================
-// Global AHCI Instance
-// ============================================================================
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-static AHCI_CONTROLLER: AtomicPtr<AhciController> = AtomicPtr::new(core::ptr::null_mut());
+    #[test]
+    fn identify_uses_valid_logical_sector_size() {
+        let mut data = IdentifyData { words: [0; 256] };
+        assert_eq!(data.block_size(), 512);
+        data.words[106] = 0x5000;
+        data.words[117] = 2048;
+        assert_eq!(data.block_size(), 4096);
+        data.words[106] = 0x1000;
+        assert_eq!(data.block_size(), 512);
+    }
 
-/// Initialize AHCI controller
-pub fn init_ahci(mmio_base: usize) {
-    let mut controller = Box::new(AhciController::new(mmio_base));
-    controller.init();
-    controller.probe_ports();
-    let ptr = Box::into_raw(controller);
-    AHCI_CONTROLLER.store(ptr, Ordering::SeqCst);
-}
+    #[test]
+    fn capability_counts_and_flags_match_hba_layout() {
+        let cap = HbaCapability::new(5 | (31 << 8) | (3 << 20) | (1 << 26) | (1 << 30));
+        assert_eq!(cap.num_ports(), 6);
+        assert_eq!(cap.num_cmd_slots(), 32);
+        assert!(cap.supports_sata3());
+        assert!(cap.supports_alpm());
+        assert!(cap.supports_ncq());
+        assert!(!cap.supports_64bit());
+    }
 
-/// Get global AHCI controller
-pub fn ahci_controller() -> Option<&'static mut AhciController> {
-    let ptr = AHCI_CONTROLLER.load(Ordering::SeqCst);
-    if ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { &mut *ptr })
+    #[test]
+    fn dma_command_header_has_correct_transfer_direction() {
+        assert_eq!(HbacmdHeader::new_read(1, 0x1000, false).flags, 5);
+        assert_eq!(HbacmdHeader::new_write(1, 0x1000).flags, 5 | 0x40);
     }
-}
 
-/// Check if AHCI is available
-pub fn ahci_available() -> bool {
-    !AHCI_CONTROLLER.load(Ordering::SeqCst).is_null()
-}
+    #[test]
+    fn distinguishes_link_status_from_device_signature() {
+        let mut registers = [0u32; 32];
+        registers[port::SCR_STS / 4] = 0x123;
+        registers[port::SIG / 4] = SATA_SIG_ATA;
+        let mut port = AhciPort::new(0, registers.as_mut_ptr() as usize);
+        assert_eq!(port.probe(), DeviceType::SATA);
+        registers[port::SIG / 4] = SATA_SIG_ATAPI;
+        assert_eq!(port.probe(), DeviceType::SATAPI);
+        registers[port::SIG / 4] = u32::MAX;
+        assert_eq!(port.probe(), DeviceType::Unknown);
+        registers[port::SCR_STS / 4] = 1;
+        assert_eq!(port.probe(), DeviceType::None);
+    }
 
-// ============================================================================
-// AHCI Storage Backend
-// ============================================================================
-
-/// AHCI storage backend for devsd
-pub struct AhciStorageBackend {
-    controller: *mut AhciController,
-    port_index: usize,
-}
-
-unsafe impl Send for AhciStorageBackend {}
-unsafe impl Sync for AhciStorageBackend {}
-
-impl AhciStorageBackend {
-    /// Create a new AHCI storage backend
-    pub fn new(controller: *mut AhciController, port_index: usize) -> Self {
-        Self {
-            controller,
-            port_index,
-        }
-    }
-    
-    /// Get port reference
-    fn get_port(&self) -> Option<&'static mut AhciPort> {
-        unsafe {
-            (*self.controller).get_port_mut(self.port_index)
-        }
-    }
-}
-
-impl StorageBackend for AhciStorageBackend {
-    fn read_sectors(&mut self, lba: u64, count: u16, buf: &mut [u8]) -> SdResult<()> {
-        if let Some(ref mut port) = self.get_port() {
-            port.read_sectors(lba, count as usize, buf).map(|_| ())
-        } else {
-            Err(SdError::NoDevice)
-        }
-    }
-    
-    fn write_sectors(&mut self, lba: u64, count: u16, buf: &[u8]) -> SdResult<()> {
-        if let Some(ref mut port) = self.get_port() {
-            port.write_sectors(lba, count as usize, buf).map(|_| ())
-        } else {
-            Err(SdError::NoDevice)
-        }
-    }
-    
-    fn flush(&mut self) -> SdResult<()> {
-        if let Some(ref mut port) = self.get_port() {
-            port.flush_cache()
-        } else {
-            Err(SdError::NoDevice)
-        }
-    }
-    
-    fn capacity(&self) -> u64 {
-        if let Some(ref port) = self.get_port() {
-            if let Some(ref ident) = port.identify {
-                ident.lba_capacity() * 512
-            } else {
-                0
-            }
-        } else {
-            0
-        }
-    }
-    
-    fn block_size(&self) -> usize {
-        512
-    }
-    
-    fn is_online(&self) -> bool {
-        if let Some(ref port) = self.get_port() {
-            port.is_present()
-        } else {
-            false
-        }
-    }
-    
-    fn model(&self) -> [u8; 40] {
-        if let Some(ref port) = self.get_port() {
-            if let Some(ref ident) = port.identify {
-                ident.model()
-            } else {
-                [0; 40]
-            }
-        } else {
-            [0; 40]
-        }
-    }
-    
-    fn serial(&self) -> [u8; 20] {
-        if let Some(ref port) = self.get_port() {
-            if let Some(ref ident) = port.identify {
-                ident.serial()
-            } else {
-                [0; 20]
-            }
-        } else {
-            [0; 20]
-        }
+    #[test]
+    fn controller_refuses_ports_outside_mmio_resource() {
+        let mut registers = [0u32; 64];
+        registers[regs::HBA_CAP / 4] = 5;
+        registers[regs::HBA_PI / 4] = 1 << 5;
+        let mut controller = AhciController::new(registers.as_mut_ptr() as usize, 0x100);
+        assert!(matches!(controller.init(), Err(SdError::Invalid)));
+        assert_eq!(registers[regs::HBA_GHC / 4], 0);
     }
 }

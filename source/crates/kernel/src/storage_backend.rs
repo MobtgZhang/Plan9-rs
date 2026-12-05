@@ -120,99 +120,69 @@ impl StorageBackend for AtaBackend {
 // ============================================================================
 
 pub struct AhciBackend {
-    controller: *mut plan9_drivers::ahci::AhciController,
-    port_index: usize,
+    port: Spinlock<plan9_drivers::ahci::AhciPort>,
+    dma_frames: [PhysAddr; 4],
     sectors: u64,
+    block_size: usize,
     model: [u8; 40],
     serial: [u8; 20],
 }
 
-// The kernel runs these backends in a single-threaded boot/init context;
-// the raw controller pointer is never used concurrently.
-unsafe impl Send for AhciBackend {}
-unsafe impl Sync for AhciBackend {}
-
 impl AhciBackend {
-    fn port(&self) -> Option<&'static mut plan9_drivers::ahci::AhciPort> {
-        unsafe { (*self.controller).get_port_mut(self.port_index) }
+    fn transfer_size(&self, lba: u64, count: usize, len: usize) -> SdResult<usize> {
+        if lba.checked_add(count as u64).is_none_or(|end| end > self.sectors) {
+            return Err(SdError::Invalid);
+        }
+        count.checked_mul(self.block_size).filter(|&bytes| bytes <= len).ok_or(SdError::Invalid)
+    }
+
+    fn dma_chunk_size(&self) -> usize {
+        (plan9_arch::hal::paging::PAGESIZE / self.block_size).min(256) * self.block_size
     }
 }
 
 impl StorageBackend for AhciBackend {
     fn read_sectors(&self, lba: u64, count: usize, buf: &mut [u8]) -> SdResult<usize> {
-        let block = 512usize;
-        if buf.len() < count * block {
-            return Err(SdError::Invalid);
-        }
-        let mut done = 0usize;
-        let mut left = count;
-        while left > 0 {
-            let chunk = left.min(256);
-            let offset = done * block;
-            let bytes = chunk * block;
-            let frame = crate::frame_alloc::frame_alloc_zeroed();
-            if frame.is_none() {
+        let bytes = self.transfer_size(lba, count, buf.len())?;
+        let mut port = self.port.lock();
+        let mut sector = lba;
+        let phys = self.dma_frames[3].as_u64();
+        let virt = crate::vm::boot_memory_virt(phys).as_u64();
+        for chunk in buf[..bytes].chunks_mut(self.dma_chunk_size()) {
+            let sectors = chunk.len() / self.block_size;
+            if port.read_sectors_phys(sector, sectors, phys).map_err(|_| SdError::IoError)? != chunk.len() {
                 return Err(SdError::IoError);
             }
-            let phys = frame.unwrap().as_u64();
-            if let Some(port) = self.port() {
-                match port.read_sectors_phys(lba + done as u64, chunk, phys) {
-                    Ok(_) => {}
-                    Err(_) => return Err(SdError::IoError),
-                }
-            } else {
-                return Err(SdError::NoDevice);
-            }
-            // DMA frames are in the low identity-mapped boot window.
-            let src = unsafe { core::slice::from_raw_parts(phys as *const u8, bytes) };
-            buf[offset..offset + bytes].copy_from_slice(src);
-            done += chunk;
-            left -= chunk;
+            let src = unsafe { core::slice::from_raw_parts(virt as *const u8, chunk.len()) };
+            chunk.copy_from_slice(src);
+            sector += sectors as u64;
         }
-        Ok(done * block)
+        Ok(bytes)
     }
 
     fn write_sectors(&self, lba: u64, count: usize, buf: &[u8]) -> SdResult<usize> {
-        let block = 512usize;
-        if buf.len() < count * block {
-            return Err(SdError::Invalid);
-        }
-        let mut done = 0usize;
-        let mut left = count;
-        while left > 0 {
-            let chunk = left.min(256);
-            let offset = done * block;
-            let bytes = chunk * block;
-            let frame = crate::frame_alloc::frame_alloc_zeroed();
-            if frame.is_none() {
+        let bytes = self.transfer_size(lba, count, buf.len())?;
+        let mut port = self.port.lock();
+        let mut sector = lba;
+        let phys = self.dma_frames[3].as_u64();
+        let virt = crate::vm::boot_memory_virt(phys).as_u64();
+        for chunk in buf[..bytes].chunks(self.dma_chunk_size()) {
+            if !port.is_online() || port.is_busy() {
                 return Err(SdError::IoError);
             }
-            let phys = frame.unwrap().as_u64();
-            let dst = unsafe { core::slice::from_raw_parts_mut(phys as *mut u8, bytes) };
-            dst.copy_from_slice(&buf[offset..offset + bytes]);
-            if let Some(port) = self.port() {
-                match port.write_sectors_phys(lba + done as u64, chunk, phys) {
-                    Ok(_) => {}
-                    Err(_) => return Err(SdError::IoError),
-                }
-            } else {
-                return Err(SdError::NoDevice);
+            let sectors = chunk.len() / self.block_size;
+            let dst = unsafe { core::slice::from_raw_parts_mut(virt as *mut u8, chunk.len()) };
+            dst.copy_from_slice(chunk);
+            if port.write_sectors_phys(sector, sectors, phys).map_err(|_| SdError::IoError)? != chunk.len() {
+                return Err(SdError::IoError);
             }
-            done += chunk;
-            left -= chunk;
+            sector += sectors as u64;
         }
-        Ok(done * block)
+        Ok(bytes)
     }
 
     fn flush(&self) -> SdResult<()> {
-        if let Some(port) = self.port() {
-            match port.flush_cache_phys() {
-                Ok(()) => Ok(()),
-                Err(_) => Err(SdError::IoError),
-            }
-        } else {
-            Err(SdError::NoDevice)
-        }
+        self.port.lock().flush_cache_phys().map_err(|_| SdError::IoError)
     }
 
     fn capacity(&self) -> u64 {
@@ -220,11 +190,11 @@ impl StorageBackend for AhciBackend {
     }
 
     fn block_size(&self) -> usize {
-        512
+        self.block_size
     }
 
     fn is_online(&self) -> bool {
-        self.sectors > 0
+        self.sectors > 0 && self.port.lock().is_online()
     }
 
     fn model(&self) -> [u8; 40] {
@@ -233,6 +203,16 @@ impl StorageBackend for AhciBackend {
 
     fn serial(&self) -> [u8; 20] {
         self.serial
+    }
+}
+
+impl Drop for AhciBackend {
+    fn drop(&mut self) {
+        if self.port.lock().stop().is_ok() {
+            for frame in self.dma_frames {
+                let _ = crate::vm::free_frame(frame);
+            }
+        }
     }
 }
 
@@ -302,6 +282,24 @@ impl NvmeController {
         unsafe { core::ptr::write_volatile((self.base + off) as *mut u64, val) }
     }
 
+    fn wait_ready(&self, ready: bool) -> bool {
+        let timeout = ((self.read64(0) >> 24) & 0xff).max(1) * 500;
+        let deadline = plan9_arch::hal::timer::ms_since_boot().saturating_add(timeout);
+        for attempt in 0..100_000_000u32 {
+            let status = self.read32(0x1c);
+            if (status & 1 != 0) == ready {
+                return !ready || status & 2 == 0;
+            }
+            if (ready && status & 2 != 0)
+                || (attempt % 256 == 0 && plan9_arch::hal::timer::ms_since_boot() >= deadline)
+            {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        false
+    }
+
     fn init(base: usize) -> Option<Self> {
         let mut c = Self {
             base,
@@ -331,22 +329,12 @@ impl NvmeController {
 
         // Reset controller.
         c.write32(0x14, 0);
-        for _ in 0..1000 {
-            if c.read32(0x1C) & 1 == 0 {
-                break;
-            }
-        }
-        if c.read32(0x1c) & 1 != 0 {
+        if !c.wait_ready(false) {
             return None;
         }
 
-        let asq = crate::frame_alloc::frame_alloc_zeroed().map(|p| p.as_u64());
-        let acq = crate::frame_alloc::frame_alloc_zeroed().map(|p| p.as_u64());
-        if asq.is_none() || acq.is_none() {
-            return None;
-        }
-        c.asq = asq.unwrap();
-        c.acq = acq.unwrap();
+        c.asq = crate::frame_alloc::frame_alloc_zeroed()?.as_u64();
+        c.acq = crate::frame_alloc::frame_alloc_zeroed()?.as_u64();
 
         // Admin queue size: 4 entries => AQA value 3.
         c.write32(0x24, (3 << 16) | 3);
@@ -355,23 +343,15 @@ impl NvmeController {
 
         // Enable controller.
         c.write32(0x14, (4 << 20) | (6 << 16) | 1);
-        for _ in 0..10000 {
-            if c.read32(0x1C) & 1 != 0 {
-                break;
-            }
-        }
-        if c.read32(0x1C) & 1 == 0 {
+        if !c.wait_ready(true) {
             return None;
         }
 
         // Identify namespace 1.  Identify Controller is not required for
         // block I/O, but Identify Namespace gives the sector count and LBA
         // format.
-        let ns_buf = crate::frame_alloc::frame_alloc_zeroed().map(|p| p.as_u64());
-        if ns_buf.is_none() {
-            return None;
-        }
-        let ns_ptr = ns_buf.unwrap();
+        c.bounce = crate::frame_alloc::frame_alloc_zeroed()?.as_u64();
+        let ns_ptr = c.bounce;
         if !c.submit_admin(0x06, 1, ns_ptr, 0, 0) {
             return None;
         }
@@ -391,16 +371,10 @@ impl NvmeController {
             return None;
         }
         c.block_size = 1 << block_shift;
-        c.bounce = ns_ptr;
 
         // Create one I/O completion and submission queue pair.
-        let io_sq = crate::frame_alloc::frame_alloc_zeroed().map(|p| p.as_u64());
-        let io_cq = crate::frame_alloc::frame_alloc_zeroed().map(|p| p.as_u64());
-        if io_sq.is_none() || io_cq.is_none() {
-            return None;
-        }
-        c.io_sq = io_sq.unwrap();
-        c.io_cq = io_cq.unwrap();
+        c.io_sq = crate::frame_alloc::frame_alloc_zeroed()?.as_u64();
+        c.io_cq = crate::frame_alloc::frame_alloc_zeroed()?.as_u64();
 
         // QID 1, queue size 4.
         if !c.submit_admin(0x05, 0, c.io_cq, (3 << 16) | 1, 1) {
@@ -489,22 +463,26 @@ impl NvmeController {
 
     fn complete(&mut self, io: bool, cid: u16) -> bool {
         let (queue, head, phase, doorbell) = if io {
-            (self.io_cq, &mut self.io_cq_head, &mut self.io_phase, 3)
+            (self.io_cq, self.io_cq_head, self.io_phase, 3)
         } else {
-            (self.acq, &mut self.cq_head, &mut self.admin_phase, 1)
+            (self.acq, self.cq_head, self.admin_phase, 1)
         };
-        let entry = Self::dma(queue + u64::from(*head) * 16);
+        let entry = Self::dma(queue + u64::from(head) * 16);
         let deadline = plan9_arch::hal::timer::ms_since_boot().saturating_add(2_000);
         for attempt in 0u32.. {
             let result = u32::from_le(unsafe { entry.add(12).cast::<u32>().read_volatile() });
             let status = (result >> 16) as u16;
-            if (status & 1 != 0) == *phase {
+            if (status & 1 != 0) == phase {
                 fence(Ordering::SeqCst);
-                *head = (*head + 1) & 3;
-                if *head == 0 {
-                    *phase = !*phase;
+                let next_head = (head + 1) & 3;
+                let next_phase = if next_head == 0 { !phase } else { phase };
+                if io {
+                    self.io_cq_head = next_head;
+                    self.io_phase = next_phase;
+                } else {
+                    self.cq_head = next_head;
+                    self.admin_phase = next_phase;
                 }
-                let next_head = *head;
                 self.write32(0x1000 + doorbell * self.stride, next_head);
                 self.online &= result as u16 == cid;
                 if !self.online || status & 0x0ffe != 0 {
@@ -516,7 +494,7 @@ impl NvmeController {
                 }
                 return self.online && status & 0x0ffe == 0;
             }
-            if attempt % 256 == 0 && (attempt >= 100_000_000
+            if attempt % 256 == 0 && (self.read32(0x1c) & 2 != 0 || attempt >= 100_000_000
                 || plan9_arch::hal::timer::ms_since_boot() >= deadline)
             {
                 break;
@@ -528,6 +506,21 @@ impl NvmeController {
         crate::serial::put_bytes(b"\n");
         self.online = false;
         false
+    }
+}
+
+impl Drop for NvmeController {
+    fn drop(&mut self) {
+        let frames = [self.asq, self.acq, self.io_sq, self.io_cq, self.bounce];
+        if frames.iter().all(|&frame| frame == 0) {
+            return;
+        }
+        self.write32(0x14, 0);
+        if self.wait_ready(false) {
+            for frame in frames.into_iter().filter(|&frame| frame != 0) {
+                let _ = crate::vm::free_frame(PhysAddr::new(frame));
+            }
+        }
     }
 }
 
@@ -609,25 +602,6 @@ impl StorageBackend for NvmeBackend {
 // Probing
 // ============================================================================
 
-fn read_bar(base: u8, dev: u8, func: u8) -> Option<u64> {
-    let header = plan9_drivers::pci::PciHeader::read(base, dev, func);
-    for i in 0..6 {
-        let bar = header.read_bar(base, dev, func, i);
-        crate::serial::put_bytes(b"[sd] bar ");
-        crate::serial::put_hex_u32(i as u32);
-        crate::serial::put_bytes(b"=");
-        crate::serial::put_hex_u32(bar);
-        crate::serial::put_bytes(b"\n");
-        if bar == 0 || plan9_drivers::pci::PciHeader::bar_is_io(bar) {
-            continue;
-        }
-        let addr = bar & !0xF;
-        if addr != 0 && addr != 0xFFFFFFFFu32 {
-            return Some(addr as u64);
-        }
-    }
-    None
-}
 
 #[cfg(any(target_arch = "x86_64", target_arch = "sparc64"))]
 fn probe_ata_channel(mut channel: AtaChannel, backends: &mut Vec<Arc<dyn StorageBackend>>) {
@@ -690,213 +664,92 @@ fn probe_sabre_ata(backends: &mut Vec<Arc<dyn StorageBackend>>) {
 }
 
 pub fn probe_ahci(device: &PciDeviceInfo) -> Vec<Arc<dyn StorageBackend>> {
-    let mut out = Vec::new();
-    // AHCI is class 0x01 (mass storage), subclass 0x06 (SATA), prog_if 0x01.
-    let base = match read_bar(device.bus, device.dev, device.func) {
-        Some(b) => b,
-        None => return out,
-    };
-    crate::serial::put_bytes(b"[sd] ahci base=");
-    crate::serial::put_hex_u64(base);
-    crate::serial::put_bytes(b"\n");
-    plan9_drivers::ahci::init_ahci(base as usize);
+    use plan9_drivers::ahci::AhciController;
+    use plan9_drivers::pci::{pci_config_read, pci_config_write_word, PciConfigAddr};
 
-    let controller = match plan9_drivers::ahci::ahci_controller() {
-        Some(c) => c,
-        None => return out,
-    };
-    let controller_ptr: *mut plan9_drivers::ahci::AhciController = controller;
+    let mut out: Vec<Arc<dyn StorageBackend>> = Vec::new();
+    let config = |register| PciConfigAddr::new(device.bus, device.dev, device.func, register);
+    let Some(bars) = crate::devpci::bar_resources(device) else { return out };
+    let Some((base, size)) = bars[5].memory_range(0x100) else { return out };
+    let size = size.min(0x1100);
+    let registers = unsafe { crate::vm::map_phys_range(base, size) };
+    if registers.is_null() {
+        return out;
+    }
+    let command = pci_config_read(config(4)) as u16;
+    pci_config_write_word(device.bus, device.dev, device.func, 4, command | 2);
+    let mut controller = AhciController::new(registers as usize, size as usize);
+    if controller.init().is_err() {
+        return out;
+    }
+    pci_config_write_word(device.bus, device.dev, device.func, 4, command | 6);
+    controller.probe_ports();
+    let supports_64bit = controller.capability().supports_64bit();
 
-    let mask = controller_ptr_ports(controller_ptr);
-    crate::serial::put_bytes(b"[sd] ahci pi=");
-    crate::serial::put_hex_u32(mask);
-    crate::serial::put_bytes(b"\n");
     for port_index in 0..32 {
-        if mask & (1 << port_index) == 0 {
+        let Some(mut port) = controller.take_port(port_index) else { continue };
+        let mut frames = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let Some(frame) = crate::frame_alloc::frame_alloc_zeroed() else { break };
+            if !supports_64bit && frame.as_u64() >= (1u64 << 32) {
+                let _ = crate::vm::free_frame(frame);
+                break;
+            }
+            frames.push(frame);
+        }
+        if frames.len() != 4 || port.init(frames[0].as_u64(), frames[1].as_u64(), frames[2].as_u64()).is_err() {
+            for frame in frames { let _ = crate::vm::free_frame(frame); }
             continue;
         }
-        if let Some(port) = unsafe { (*controller_ptr).get_port_mut(port_index) } {
-            crate::serial::put_bytes(b"[sd] port ");
-            crate::serial::put_hex_u32(port_index as u32);
-            crate::serial::put_bytes(b" present=");
-            crate::serial::put_hex_u32(if port.is_present() { 1 } else { 0 });
-            crate::serial::put_bytes(b"\n");
-            if port.is_present() {
-                let cl = crate::frame_alloc::frame_alloc_zeroed().map(|p| p.as_u64());
-                let fb = crate::frame_alloc::frame_alloc_zeroed().map(|p| p.as_u64());
-                let ct = crate::frame_alloc::frame_alloc_zeroed().map(|p| p.as_u64());
-                if let (Some(cl), Some(fb), Some(ct)) = (cl, fb, ct) {
-                    crate::serial::put_bytes(b"[sd] init start\n");
-                    port.init(cl, fb, ct);
-                    crate::serial::put_bytes(b"[sd] init done\n");
-
-                    let ident_buf = crate::frame_alloc::frame_alloc_zeroed().map(|p| p.as_u64());
-                    crate::serial::put_bytes(b"[sd] identify start\n");
-                    crate::serial::put_bytes(b"[sd] port cmd=");
-                    crate::serial::put_hex_u32(port.cmd_status());
-                    crate::serial::put_bytes(b" issue=");
-                    crate::serial::put_hex_u32(port.cmd_issue_status());
-                    crate::serial::put_bytes(b" clb=");
-                    crate::serial::put_hex_u32(port.cmd_list_base_status());
-                    crate::serial::put_bytes(b" fb=");
-                    crate::serial::put_hex_u32(port.fis_base_status());
-                    crate::serial::put_bytes(b"\n");
-                    if let Some(ident_phys) = ident_buf {
-                        match port.identify_device(ident_phys) {
-                            Ok(ident) => {
-                                crate::serial::put_bytes(b"[sd] identify sectors=");
-                                crate::serial::put_hex_u64(ident.lba_capacity());
-                                crate::serial::put_bytes(b" lba28=");
-                                crate::serial::put_hex_u64(ident.lba_capacity_28() as u64);
-                                crate::serial::put_bytes(b" w60=");
-                                crate::serial::put_hex_u32(ident.words[60] as u32);
-                                crate::serial::put_bytes(b" w61=");
-                                crate::serial::put_hex_u32(ident.words[61] as u32);
-                                crate::serial::put_bytes(b" w100=");
-                                crate::serial::put_hex_u32(ident.words[100] as u32);
-                                crate::serial::put_bytes(b" w101=");
-                                crate::serial::put_hex_u32(ident.words[101] as u32);
-                                crate::serial::put_bytes(b"\n");
-                                port.identify = Some(ident);
-                            }
-                            Err(e) => {
-                                crate::serial::put_bytes(b"[sd] after cmd=");
-                                crate::serial::put_hex_u32(port.cmd_status());
-                                crate::serial::put_bytes(b" issue=");
-                                crate::serial::put_hex_u32(port.cmd_issue_status());
-                                crate::serial::put_bytes(b" tfd=");
-                                crate::serial::put_hex_u32(port.tfd());
-                                crate::serial::put_bytes(b" irq=");
-                                crate::serial::put_hex_u32(port.irq_status());
-                                crate::serial::put_bytes(b" sig=");
-                                crate::serial::put_hex_u32(port.signature());
-                                crate::serial::put_bytes(b" ssts=");
-                                crate::serial::put_hex_u32(port.sata_status());
-                                crate::serial::put_bytes(b"\n");
-                                crate::serial::put_bytes(b"[sd] header:");
-                                for w in port.header_dwords() {
-                                    crate::serial::put_bytes(b" ");
-                                    crate::serial::put_hex_u32(w);
-                                }
-                                crate::serial::put_bytes(b"\n[sd] table:");
-                                for w in port.cmd_table_dwords().iter().take(16) {
-                                    crate::serial::put_bytes(b" ");
-                                    crate::serial::put_hex_u32(*w);
-                                }
-                                crate::serial::put_bytes(b"\n");
-                                crate::serial::put_bytes(b"[sd] identify failed code=");
-                                let code = match e {
-                                    plan9_drivers::storage::SdError::NotFound => 0u32,
-                                    plan9_drivers::storage::SdError::NoDevice => 1,
-                                    plan9_drivers::storage::SdError::InvalidSector => 2,
-                                    plan9_drivers::storage::SdError::Invalid => 3,
-                                    plan9_drivers::storage::SdError::ReadError => 4,
-                                    plan9_drivers::storage::SdError::WriteError => 5,
-                                    plan9_drivers::storage::SdError::Timeout => 6,
-                                    plan9_drivers::storage::SdError::Busy => 7,
-                                    plan9_drivers::storage::SdError::IoError => 8,
-                                    plan9_drivers::storage::SdError::General => 9,
-                                };
-                                crate::serial::put_hex_u32(code);
-                                crate::serial::put_bytes(b"\n");
-                            }
-                        }
-                    }
+        let identify = match port.identify_device(frames[3].as_u64()) {
+            Ok(identify) if identify.supports_lba48() && identify.supports_dma()
+                && identify.lba_capacity() > 0 && identify.lba_capacity() <= (1u64 << 48)
+                && identify.block_size() >= 512 && identify.block_size().is_power_of_two()
+                && identify.block_size() <= plan9_arch::hal::paging::PAGESIZE => identify,
+            _ => {
+                if port.stop().is_ok() {
+                    for frame in frames { let _ = crate::vm::free_frame(frame); }
                 }
-                let sectors = port.identify.as_ref().map(|i| i.lba_capacity()).unwrap_or(0);
-                let backend = AhciBackend {
-                    controller: controller_ptr,
-                    port_index,
-                    sectors,
-                    model: port.identify.as_ref().map(|i| i.model()).unwrap_or([0u8; 40]),
-                    serial: port.identify.as_ref().map(|i| i.serial()).unwrap_or([0u8; 20]),
-                };
-
-                // Validate the physical-DMA path with a read-only probe.
-                // Boot probing must not write to user disks; a failed test
-                // may corrupt data if the pattern is left behind.
-                let mut read_ok = false;
-                if sectors > 0 {
-                    let mut buf = [0u8; 512];
-                    crate::serial::put_bytes(b"[sd] dma read test\n");
-                    match backend.read_sectors(0, 1, &mut buf) {
-                        Ok(n) => {
-                            crate::serial::put_bytes(b"[sd] dma read ok n=");
-                            crate::serial::put_hex_u32(n as u32);
-                            crate::serial::put_bytes(b" first=");
-                            crate::serial::put_hex_u32(buf[0] as u32);
-                            crate::serial::put_bytes(b"\n");
-                            read_ok = true;
-                        }
-                        Err(e) => {
-                            crate::serial::put_bytes(b"[sd] dma read failed code=");
-                            crate::serial::put_hex_u32(ahci_error_code(e) as u32);
-                            crate::serial::put_bytes(b"\n");
-                        }
-                    }
-                }
-
-                // Only publish ports that identified as ATA disks and passed
-                // the read-only DMA probe.  Plan 9 numbers `sdN` units only
-                // for working devices; publishing a failed port would shift
-                // later disks to the wrong index and break `#f/sd1` on
-                // machines whose AHCI reports an unimplemented/ATAPI port in
-                // between.
-                if read_ok {
-                    out.push(Arc::new(backend));
-                } else {
-                    crate::serial::put_bytes(b"[sd] skipping unusable port\n");
-                }
+                continue;
             }
+        };
+        let block_size = identify.block_size();
+        let sectors = identify.lba_capacity();
+        let model = identify.model();
+        let serial = identify.serial();
+        port.identify = Some(identify);
+        let backend = AhciBackend { port: Spinlock::new(port), dma_frames: [frames[0], frames[1], frames[2], frames[3]], sectors, block_size, model, serial };
+        let mut buffer = alloc::vec![0; block_size];
+        if matches!(backend.read_sectors(0, 1, &mut buffer), Ok(bytes) if bytes == block_size) {
+            out.push(Arc::new(backend));
         }
     }
     out
 }
 
-fn ahci_error_code(e: SdError) -> u32 {
-    match e {
-        SdError::NoDevice => 1,
-        SdError::NotOnline => 2,
-        SdError::Invalid => 3,
-        SdError::IoError => 4,
-        SdError::Timeout => 5,
-        SdError::MediaError => 6,
-        SdError::WriteProtected => 7,
-        SdError::NoMedia => 8,
-    }
-}
-
-fn controller_ptr_ports(controller: *mut plan9_drivers::ahci::AhciController) -> u32 {
-    unsafe { (*controller).ports_implemented() }
-}
 
 pub fn probe_nvme(device: &PciDeviceInfo) -> Option<Arc<dyn StorageBackend>> {
     use plan9_drivers::pci::{pci_config_read, pci_config_write_word, PciConfigAddr};
 
     let config = |register| PciConfigAddr::new(device.bus, device.dev, device.func, register);
-    let low = pci_config_read(config(0x10));
-    if low == u32::MAX || low & 1 != 0 {
-        return None;
-    }
-    let mut base = u64::from(low & !0xf);
-    if low & 6 == 4 {
-        base |= u64::from(pci_config_read(config(0x14))) << 32;
-    }
-    if base == 0 {
-        return None;
-    }
+    let bars = crate::devpci::bar_resources(device)?;
+    let (base, bar_size) = bars[0].memory_range(0x1000)?;
     let registers = unsafe { crate::vm::map_phys_range(base, 0x1000) };
     if registers.is_null() {
         return None;
     }
     let command = pci_config_read(config(4)) as u16;
-    pci_config_write_word(device.bus, device.dev, device.func, 4, command | 6);
+    pci_config_write_word(device.bus, device.dev, device.func, 4, command | 2);
     let cap = unsafe { registers.cast::<u64>().read_volatile() };
-    let size = 0x1000 + (16 << ((cap >> 32) & 0xf));
+    let size = 0x1000 + (12 << ((cap >> 32) & 0xf)) + 4;
+    if cap == 0 || cap == u64::MAX || size > bar_size {
+        return None;
+    }
     let registers = unsafe { crate::vm::map_phys_range(base, size) };
     if registers.is_null() {
         return None;
     }
+    pci_config_write_word(device.bus, device.dev, device.func, 4, command | 6);
     let ctrl = Spinlock::new(NvmeController::init(registers as usize)?);
     let model = [0u8; 40];
     let serial = [0u8; 20];

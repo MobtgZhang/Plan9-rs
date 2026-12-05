@@ -320,7 +320,7 @@ impl SdUnit {
         let backend = self.backend.lock();
         
         if let Some(ref be) = *backend {
-            be.read_sectors(lba, buf.len() / self.block_size, buf)
+            self.read_blocks(be.as_ref(), lba, buf)
         } else {
             Err(SdError::NoDevice)
         }
@@ -336,9 +336,117 @@ impl SdUnit {
         let backend = self.backend.lock();
         
         if let Some(be) = backend.as_ref() {
-            be.write_sectors(lba, buf.len() / self.block_size, buf)
+            self.write_blocks(be.as_ref(), lba, buf)
         } else {
             Err(SdError::NoDevice)
+        }
+    }
+
+    fn block_count(&self, lba: u64, length: usize) -> SdResult<usize> {
+        if self.block_size == 0 || length % self.block_size != 0 {
+            return Err(SdError::Invalid);
+        }
+        let count = length / self.block_size;
+        if lba > self.sectors || count as u64 > self.sectors - lba {
+            return Err(SdError::Invalid);
+        }
+        Ok(count)
+    }
+
+    fn read_blocks(&self, backend: &dyn StorageBackend, lba: u64, buf: &mut [u8]) -> SdResult<usize> {
+        let count = self.block_count(lba, buf.len())?;
+        if count == 0 { return Ok(0); }
+        let actual = backend.read_sectors(lba, count, buf)?;
+        if actual != buf.len() { return Err(SdError::IoError); }
+        Ok(actual)
+    }
+
+    fn write_blocks(&self, backend: &dyn StorageBackend, lba: u64, buf: &[u8]) -> SdResult<usize> {
+        let count = self.block_count(lba, buf.len())?;
+        if count == 0 { return Ok(0); }
+        let actual = backend.write_sectors(lba, count, buf)?;
+        if actual != buf.len() { return Err(SdError::IoError); }
+        Ok(actual)
+    }
+
+    fn byte_window(&self, start: u64, end: u64, offset: u64, length: usize) -> SdResult<(u64, usize, usize)> {
+        if self.block_size == 0 || start > end || end > self.sectors {
+            return Err(SdError::Invalid);
+        }
+        let block = self.block_size as u64;
+        let sector = offset / block;
+        if sector >= end - start || length == 0 { return Ok((end, 0, 0)); }
+        let within = (offset % block) as usize;
+        let available = u128::from(end - start - sector) * u128::from(block) - within as u128;
+        Ok((start + sector, within, (length as u128).min(available) as usize))
+    }
+
+    fn read_bytes(&self, start: u64, end: u64, offset: u64, buf: &mut [u8]) -> SdResult<usize> {
+        if !self.online.load(Ordering::SeqCst) { return Err(SdError::NotOnline); }
+        let (mut lba, mut within, length) = self.byte_window(start, end, offset, buf.len())?;
+        if length == 0 { return Ok(0); }
+        let _guard = self.io_lock.lock();
+        let backend = self.backend.lock();
+        let backend = backend.as_deref().ok_or(SdError::NoDevice)?;
+        let mut done = 0;
+        let mut scratch = Vec::new();
+        while done < length {
+            let remaining = length - done;
+            if within == 0 && remaining >= self.block_size {
+                let bytes = remaining / self.block_size * self.block_size;
+                self.read_blocks(backend, lba, &mut buf[done..done + bytes])?;
+                done += bytes;
+                lba += (bytes / self.block_size) as u64;
+            } else {
+                scratch.resize(self.block_size, 0);
+                self.read_blocks(backend, lba, &mut scratch)?;
+                let bytes = remaining.min(self.block_size - within);
+                buf[done..done + bytes].copy_from_slice(&scratch[within..within + bytes]);
+                done += bytes;
+                lba += 1;
+                within = 0;
+            }
+        }
+        Ok(done)
+    }
+
+    fn write_bytes(&self, start: u64, end: u64, offset: u64, buf: &[u8]) -> SdResult<usize> {
+        if !self.online.load(Ordering::SeqCst) { return Err(SdError::NotOnline); }
+        let (mut lba, mut within, length) = self.byte_window(start, end, offset, buf.len())?;
+        if length == 0 { return Ok(0); }
+        let _guard = self.io_lock.lock();
+        let backend = self.backend.lock();
+        let backend = backend.as_deref().ok_or(SdError::NoDevice)?;
+        let mut done = 0;
+        let mut scratch = Vec::new();
+        while done < length {
+            let remaining = length - done;
+            if within == 0 && remaining >= self.block_size {
+                let bytes = remaining / self.block_size * self.block_size;
+                self.write_blocks(backend, lba, &buf[done..done + bytes])?;
+                done += bytes;
+                lba += (bytes / self.block_size) as u64;
+            } else {
+                scratch.resize(self.block_size, 0);
+                self.read_blocks(backend, lba, &mut scratch)?;
+                let bytes = remaining.min(self.block_size - within);
+                scratch[within..within + bytes].copy_from_slice(&buf[done..done + bytes]);
+                self.write_blocks(backend, lba, &scratch)?;
+                done += bytes;
+                lba += 1;
+                within = 0;
+            }
+        }
+        Ok(done)
+    }
+
+    fn file_range(&self, path: u64) -> Result<(u64, u64), DevError> {
+        let part = sd_qid::part(path);
+        if path & 0xf == sd_qid::QRAW || part == 0 {
+            Ok((0, self.sectors))
+        } else {
+            let part = self.get_part(part - 1).ok_or(DevError::Enoent)?;
+            Ok((part.start, part.end))
         }
     }
     
@@ -653,46 +761,9 @@ impl Dev for SdDev {
                 buf[..slice.len()].copy_from_slice(slice);
                 Ok(slice.len())
             }
-            sd_qid::QRAW => {
-                // Read from raw device
-                let lba = offset / unit_ref.block_size as u64;
-                let bytes_read = unit_ref.read(lba, buf)
-                    .map_err(|e| DevError::from(e))?;
-                Ok(bytes_read)
-            }
-            sd_qid::QPART => {
-                // Read from partition
-                let part_num = sd_qid::part(qid.path);
-                
-                if part_num > 0 {
-                    // Partition read
-                    if let Some(part) = unit_ref.get_part(part_num - 1) {
-                        // Calculate offset within partition
-                        let part_offset = offset;
-                        let part_lba = part.start + (part_offset / unit_ref.block_size as u64);
-                        
-                        // Calculate how many bytes we can read from this partition
-                        let part_remaining = part.end.saturating_sub(part_lba);
-                        let bytes_available = (part_remaining * unit_ref.block_size as u64) as usize;
-                        let bytes_to_read = buf.len().min(bytes_available);
-                        
-                        if bytes_to_read > 0 {
-                            let mut tmp_buf = &mut buf[..bytes_to_read];
-                            let _ = unit_ref.read(part_lba, &mut tmp_buf)
-                                .map_err(|e| DevError::from(e))?;
-                        }
-                        
-                        Ok(bytes_to_read)
-                    } else {
-                        Err(DevError::Enoent)
-                    }
-                } else {
-                    // part_num == 0, treat as raw
-                    let lba = offset / unit_ref.block_size as u64;
-                    let bytes_read = unit_ref.read(lba, buf)
-                        .map_err(|e| DevError::from(e))?;
-                    Ok(bytes_read)
-                }
+            sd_qid::QRAW | sd_qid::QPART => {
+                let (start, end) = unit_ref.file_range(qid.path)?;
+                unit_ref.read_bytes(start, end, offset, buf).map_err(DevError::from)
             }
             _ => {
                 Err(DevError::Enoent)
@@ -744,42 +815,9 @@ impl Dev for SdDev {
                 
                 Err(DevError::Einval)
             }
-            sd_qid::QRAW => {
-                // Write to raw device
-                let lba = offset / unit_ref.block_size as u64;
-                let bytes_written = unit_ref.write(lba, buf)
-                    .map_err(|e| DevError::from(e))?;
-                Ok(bytes_written)
-            }
-            sd_qid::QPART => {
-                // Write to partition
-                let part_num = sd_qid::part(qid.path);
-                
-                if part_num > 0 {
-                    if let Some(part) = unit_ref.get_part(part_num - 1) {
-                        let part_offset = offset;
-                        let part_lba = part.start + (part_offset / unit_ref.block_size as u64);
-                        
-                        // Verify write doesn't exceed partition
-                        let part_remaining = part.end.saturating_sub(part_lba);
-                        let bytes_available = (part_remaining * unit_ref.block_size as u64) as usize;
-                        let bytes_to_write = buf.len().min(bytes_available);
-                        
-                        if bytes_to_write > 0 {
-                            let _ = unit_ref.write(part_lba, &buf[..bytes_to_write])
-                                .map_err(|e| DevError::from(e))?;
-                        }
-                        
-                        Ok(bytes_to_write)
-                    } else {
-                        Err(DevError::Enoent)
-                    }
-                } else {
-                    let lba = offset / unit_ref.block_size as u64;
-                    let bytes_written = unit_ref.write(lba, buf)
-                        .map_err(|e| DevError::from(e))?;
-                    Ok(bytes_written)
-                }
+            sd_qid::QRAW | sd_qid::QPART => {
+                let (start, end) = unit_ref.file_range(qid.path)?;
+                unit_ref.write_bytes(start, end, offset, buf).map_err(DevError::from)
             }
             _ => {
                 Err(DevError::Eperm)
