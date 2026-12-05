@@ -1,29 +1,38 @@
-use crate::auth::{AuthError, AuthGetkey};
-use crate::auth::conv::CHALLEN;
+use super::auth_proxy::{AuthProxy, AuthRpcRet, FACTOTUM_RPC};
+use super::{AuthError, AuthInfo};
 
-pub fn auth_challenge_client(
-    _addr: &str,
-    _chal: &mut [u8; CHALLEN],
-    _key: &mut [u8],
-    _getkey: AuthGetkey,
-) -> Result<(), AuthError> {
-    Err(AuthError::Timeout)
+pub struct Challenge {
+    proxy: AuthProxy,
+    bytes: Vec<u8>,
 }
 
-pub fn auth_challenge_server(
-    _addr: &str,
-    _challenge: &mut [u8; CHALLEN],
-    _response: &mut [u8; CHALLEN],
-    _key: &mut [u8],
-    _getkey: AuthGetkey,
-) -> Result<(), AuthError> {
-    Err(AuthError::Timeout)
-}
+impl Challenge {
+    pub fn start(params: &str) -> Result<Self, AuthError> {
+        let mut proxy = AuthProxy::new();
+        proxy.connect(FACTOTUM_RPC)?;
+        if proxy.start(params)? != AuthRpcRet::ARok || proxy.read()? != AuthRpcRet::ARok {
+            return Err(AuthError::ProtocolError);
+        }
+        let bytes = proxy.reply().to_vec();
+        Ok(Self { proxy, bytes })
+    }
 
-pub fn auth_response(_chal: &[u8; CHALLEN], _key: &[u8]) -> [u8; CHALLEN] {
-    [0u8; CHALLEN]
-}
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
 
-pub fn auth_verify(_response: &[u8; CHALLEN], _expected: &[u8; CHALLEN]) -> bool {
-    true
+    pub fn respond(mut self, user: Option<&str>, domain: Option<&str>, response: &[u8]) -> Result<AuthInfo, AuthError> {
+        if response.is_empty() {
+            return Err(AuthError::InvalidFormat);
+        }
+        for attribute in user.into_iter().chain(domain) {
+            if self.proxy.write(attribute.as_bytes())? != AuthRpcRet::ARok {
+                return Err(AuthError::ProtocolError);
+            }
+        }
+        if self.proxy.write(response)? != AuthRpcRet::ARok || self.proxy.read()? != AuthRpcRet::ARdone {
+            return Err(AuthError::AuthFailed);
+        }
+        self.proxy.get_info()
+    }
 }

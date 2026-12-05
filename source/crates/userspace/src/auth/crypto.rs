@@ -1,26 +1,76 @@
-use crate::auth::AuthInfo;
+use plan9_security::des::DesCipher;
 
-/// Convert a password to a DES key.
-///
-/// Plan 9 convention is to take the first 8 bytes of the password
-/// and use them directly as a DES key (the DES cipher handles parity).
-pub fn passtokey(pass: &[u8]) -> [u8; 8] {
-    let mut key = [0u8; 8];
-    let len = pass.len().min(8);
-    key[..len].copy_from_slice(&pass[..len]);
-    key
+pub type DesKey = [u8; 7];
+
+pub fn passtokey(password: &[u8]) -> DesKey {
+    let length = password.iter().take(27).position(|&byte| byte == 0)
+        .unwrap_or(password.len().min(27));
+    let mut buffer = [b' '; 28];
+    buffer[..length].copy_from_slice(&password[..length]);
+    buffer[length] = 0;
+    let mut end = 8;
+    loop {
+        let block = &buffer[end - 8..end];
+        let key = core::array::from_fn(|index| {
+            (block[index] >> index).wrapping_add(block[index + 1] << (7 - index))
+        });
+        if end >= length {
+            return key;
+        }
+        end = (end + 8).min(length);
+        let mut next: [u8; 8] = buffer[end - 8..end].try_into().unwrap();
+        encrypt(&key, &mut next);
+        buffer[end - 8..end].copy_from_slice(&next);
+    }
 }
 
-/// Encrypt an authentication info record with the given key.
-pub fn auth_encrypt(a: &AuthInfo, _key: &[u8]) -> [u8; 8] {
-    let mut out = [0u8; 8];
-    let secret = a.secret.as_slice();
-    let len = secret.len().min(8);
-    out[..len].copy_from_slice(&secret[..len]);
-    out
+pub fn expand_key(key: &DesKey) -> [u8; 8] {
+    let mut packed = [0; 8];
+    packed[..7].copy_from_slice(key);
+    let bits = u64::from_be_bytes(packed);
+    core::array::from_fn(|index| {
+        let byte = ((bits >> (56 - index * 7)) as u8) & 0xfe;
+        byte | ((byte.count_ones() as u8 & 1) ^ 1)
+    })
 }
 
-/// Decrypt an authentication info record with the given key.
-pub fn auth_decrypt(_data: &[u8], _key: &[u8]) -> Option<AuthInfo> {
-    None
+pub fn encrypt(key: &DesKey, data: &mut [u8]) -> bool {
+    if data.len() < 8 {
+        return false;
+    }
+    let cipher = DesCipher::new(&expand_key(key));
+    let last = data.len() - 8;
+    for offset in (0..=last).step_by(7) {
+        apply_block(&cipher, data, offset, DesCipher::encrypt_block);
+    }
+    if last % 7 != 0 {
+        apply_block(&cipher, data, last, DesCipher::encrypt_block);
+    }
+    true
+}
+
+pub fn decrypt(key: &DesKey, data: &mut [u8]) -> bool {
+    if data.len() < 8 {
+        return false;
+    }
+    let cipher = DesCipher::new(&expand_key(key));
+    let last = data.len() - 8;
+    if last % 7 != 0 {
+        apply_block(&cipher, data, last, DesCipher::decrypt_block);
+    }
+    for block in (0..=last / 7).rev() {
+        apply_block(&cipher, data, block * 7, DesCipher::decrypt_block);
+    }
+    true
+}
+
+fn apply_block(
+    cipher: &DesCipher,
+    data: &mut [u8],
+    offset: usize,
+    transform: fn(&DesCipher, &[u8; 8], &mut [u8; 8]),
+) {
+    let mut output = [0; 8];
+    transform(cipher, data[offset..offset + 8].try_into().unwrap(), &mut output);
+    data[offset..offset + 8].copy_from_slice(&output);
 }

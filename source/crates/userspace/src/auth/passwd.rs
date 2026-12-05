@@ -1,231 +1,224 @@
-//! Passwd Command
-//!
-//! Change user password for Plan 9.
+use plan9_userspace::auth::{dp9ik, p9sk1};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+use zeroize::Zeroizing;
 
-use std::env;
-use std::io::{self, Write};
+const TIMEOUT: Duration = Duration::from_secs(5);
 
-// ============================================================================
-// Passwd Options
-// ============================================================================
-
-#[derive(Debug, Clone)]
-pub struct PasswdOptions {
-    pub user: Option<String>,
-    pub debug: bool,
-    pub verbose: bool,
-    pub delete: bool,
-    pub lock: bool,
-    pub unlock: bool,
-    pub minlen: Option<usize>,
-    pub warndays: Option<usize>,
-    pub inactive: Option<usize>,
-}
-
-impl Default for PasswdOptions {
-    fn default() -> Self {
-        PasswdOptions {
-            user: None,
-            debug: false,
-            verbose: false,
-            delete: false,
-            lock: false,
-            unlock: false,
-            minlen: None,
-            warndays: None,
-            inactive: None,
+fn response(stream: &mut TcpStream) -> io::Result<()> {
+    let mut status = [0];
+    stream.read_exact(&mut status)?;
+    match status[0] {
+        p9sk1::AUTH_OK => Ok(()),
+        p9sk1::AUTH_ERR => {
+            let mut message = [0; 64];
+            stream.read_exact(&mut message)?;
+            let end = message
+                .iter()
+                .position(|&byte| byte == 0)
+                .unwrap_or(message.len());
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                String::from_utf8_lossy(&message[..end]).into_owned(),
+            ))
         }
+        _ => Err(io::Error::other("unexpected authentication response")),
     }
 }
 
-impl PasswdOptions {
-    pub fn parse(args: &[String]) -> Self {
-        let mut opts = PasswdOptions::default();
-
-        let mut i = 1;
-        while i < args.len() {
-            match args[i].as_str() {
-                "--debug" => opts.debug = true,
-                "--verbose" => opts.verbose = true,
-                "--delete" => opts.delete = true,
-                "--lock" => opts.lock = true,
-                "--unlock" => opts.unlock = true,
-                "-m" | "--minlen" => {
-                    if i + 1 < args.len() {
-                        i += 1;
-                        opts.minlen = args[i].parse().ok();
-                    }
-                }
-                "-w" | "--warndays" => {
-                    if i + 1 < args.len() {
-                        i += 1;
-                        opts.warndays = args[i].parse().ok();
-                    }
-                }
-                "-i" | "--inactive" => {
-                    if i + 1 < args.len() {
-                        i += 1;
-                        opts.inactive = args[i].parse().ok();
-                    }
-                }
-                "-h" | "--help" => {
-                    print_usage();
-                    std::process::exit(0);
-                }
-                _ if !args[i].starts_with('-') && opts.user.is_none() => {
-                    opts.user = Some(args[i].clone());
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-
-        opts
+fn change_password(
+    address: SocketAddr,
+    user: &str,
+    domain: &str,
+    old: &[u8],
+    new: &[u8],
+    secret: Option<&[u8]>,
+    legacy: bool,
+) -> io::Result<()> {
+    if user.is_empty()
+        || user.len() >= p9sk1::NAMELEN
+        || user.contains('\0')
+        || domain.len() >= p9sk1::DOMLEN
+        || domain.contains('\0')
+        || [old, new]
+            .iter()
+            .any(|field| field.len() >= dp9ik::PASSWORD_LEN || field.contains(&0))
+        || secret.is_some_and(|field| field.len() >= 32 || field.contains(&0))
+        || (new.is_empty() && secret.is_none())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid user, domain, or password length",
+        ));
     }
+    let mut challenge = [0; p9sk1::CHALLEN];
+    plan9_security::random::fill_secure(&mut challenge)
+        .map_err(|_| io::Error::other("random source unavailable"))?;
+    let mut request = [0; p9sk1::TICKREQLEN];
+    request[0] = p9sk1::AUTH_PASS;
+    request[29..29 + domain.len()].copy_from_slice(domain.as_bytes());
+    request[77..85].copy_from_slice(&challenge);
+    request[113..113 + user.len()].copy_from_slice(user.as_bytes());
+
+    let mut stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+
+    let mut body = Zeroizing::new([0; dp9ik::PASSWORD_REQUEST_BODY]);
+    body[..old.len()].copy_from_slice(old);
+    body[dp9ik::PASSWORD_LEN..dp9ik::PASSWORD_LEN + new.len()].copy_from_slice(new);
+    if let Some(secret) = secret {
+        let offset = 2 * dp9ik::PASSWORD_LEN;
+        body[offset] = 1;
+        body[offset + 1..offset + 1 + secret.len()].copy_from_slice(secret);
+    }
+    if legacy {
+        use plan9_userspace::auth::crypto::passtokey;
+        stream.write_all(&request)?;
+        response(&mut stream)?;
+        let mut wire = [0; p9sk1::TICKETLEN];
+        stream.read_exact(&mut wire)?;
+        let key = Zeroizing::new(passtokey(old));
+        let ticket = p9sk1::verify_ticket(&key, p9sk1::AUTH_TP, &challenge, wire)
+            .ok()
+            .filter(|ticket| ticket.client == user && ticket.server == user)
+            .ok_or_else(invalid_password)?;
+        let session = Zeroizing::new(ticket.session_key);
+        stream.write_all(p9sk1::seal_password_request(&session, &body).as_ref())?;
+        return response(&mut stream);
+    }
+
+    request[0] = dp9ik::AUTH_PAK;
+    let key = Zeroizing::new(dp9ik::password_key(old));
+    let pak = dp9ik::Pak::start(user, &key, true).map_err(io::Error::other)?;
+    stream.write_all(&request)?;
+    stream.write_all(pak.public())?;
+    response(&mut stream)?;
+    let mut peer = [0; dp9ik::PAK_PUBLIC_LEN];
+    stream.read_exact(&mut peer)?;
+    let key = pak.finish(&peer).map_err(io::Error::other)?;
+    request[0] = p9sk1::AUTH_PASS;
+    stream.write_all(&request)?;
+    response(&mut stream)?;
+    let mut wire = [0; dp9ik::TICKET_LEN];
+    stream.read_exact(&mut wire)?;
+    let ticket = dp9ik::Ticket::open(&key, p9sk1::AUTH_TP, &challenge, wire)
+        .ok()
+        .filter(|ticket| ticket.user == user && ticket.server_user == user)
+        .ok_or_else(invalid_password)?;
+    let request = dp9ik::seal_password_request(&ticket.key, &body).map_err(io::Error::other)?;
+    stream.write_all(&request)?;
+    response(&mut stream)
 }
 
-// ============================================================================
-// Password Operations
-// ============================================================================
+fn invalid_password() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, "authentication failed")
+}
 
-fn get_password(prompt: &str) -> Option<String> {
-    print!("{}", prompt);
-    io::stdout().flush().ok();
+#[cfg(unix)]
+fn without_echo(
+    fd: std::os::fd::RawFd,
+    read: impl FnOnce() -> io::Result<usize>,
+) -> io::Result<usize> {
+    let mut previous = std::mem::MaybeUninit::uninit();
+    if unsafe { libc::tcgetattr(fd, previous.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let previous = unsafe { previous.assume_init() };
+    let mut settings = previous;
+    settings.c_lflag &= !libc::ECHO;
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &settings) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let result = read();
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &previous) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    eprintln!();
+    result
+}
 
-    let mut password = String::new();
-    if io::stdin().read_line(&mut password).is_ok() {
-        Some(password.trim().to_string())
+fn read_password(input: &mut io::StdinLock<'_>, prompt: &str) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut password = Zeroizing::new(Vec::new());
+    let size = if input.is_terminal() {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            eprint!("{prompt}");
+            io::stderr().flush()?;
+            without_echo(input.as_raw_fd(), || {
+                input.take(64).read_until(b'\n', &mut password)
+            })?
+        }
+        #[cfg(not(unix))]
+        return Err(io::Error::other("read passwords from redirected stdin"));
+    } else {
+        input.take(64).read_until(b'\n', &mut password)?
+    };
+    if size == 0 || size == 64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing or overlong password",
+        ));
+    }
+    if password.last() == Some(&b'\n') {
+        password.pop();
+        if password.last() == Some(&b'\r') {
+            password.pop();
+        }
+    }
+    Ok(password)
+}
+
+fn run(arguments: &[String]) -> io::Result<()> {
+    let usage = || io::Error::new(io::ErrorKind::InvalidInput, "usage: passwd [-1] [-s] ADDRESS USER [DOMAIN]");
+    let mut arguments = arguments;
+    let mut legacy = false;
+    let mut change_secret = false;
+    while let Some((option, remaining)) = arguments.split_first().filter(|(option, _)| option.starts_with('-')) {
+        match option.as_str() {
+            "-1" if !legacy => legacy = true,
+            "-s" if !change_secret => change_secret = true,
+            _ => return Err(usage()),
+        }
+        arguments = remaining;
+    }
+    let [address, user, options @ ..] = arguments else { return Err(usage()) };
+    if options.len() > 1 { return Err(usage()); }
+    let address = address.parse().map_err(io::Error::other)?;
+    let mut input = io::stdin().lock();
+    let old = read_password(&mut input, "Old password: ")?;
+    let new = read_password(&mut input, "New password: ")?;
+    if input.is_terminal() && *new != *read_password(&mut input, "Confirm password: ")? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "passwords do not match",
+        ));
+    }
+    let secret = if change_secret {
+        let secret = read_password(&mut input, "New Inferno/POP secret: ")?;
+        if input.is_terminal() && *secret != *read_password(&mut input, "Confirm Inferno/POP secret: ")? {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "secrets do not match"));
+        }
+        Some(secret)
     } else {
         None
-    }
-}
-
-fn verify_current_password(user: &str) -> bool {
-    // Simulated password verification
-    if user == "root" {
-        // In a real system, this would check against /adm/passwd
-        true
-    } else {
-        true
-    }
-}
-
-fn update_password(user: &str, new_password: &str) -> Result<(), &'static str> {
-    // Simulated password update
-    if new_password.len() < 6 {
-        return Err("Password too short (minimum 6 characters)");
-    }
-
-    // In real implementation, this would update the password database
-    println!("Password updated successfully for user: {}", user);
-    Ok(())
-}
-
-// ============================================================================
-// Implementation
-// ============================================================================
-
-pub fn run_passwd(args: &[String]) -> i32 {
-    let opts = PasswdOptions::parse(args);
-
-    // Get target user
-    let user = if let Some(ref u) = opts.user {
-        u.clone()
-    } else {
-        // Get current user from environment
-        std::env::var("USER").unwrap_or_else(|_| "unknown".to_string())
     };
-
-    if opts.debug {
-        println!("Changing password for user: {}", user);
-    }
-
-    // Handle special operations
-    if opts.delete {
-        println!("Deleting password for user: {} (simulated)", user);
-        return 0;
-    }
-
-    if opts.lock {
-        println!("Locking account: {} (simulated)", user);
-        return 0;
-    }
-
-    if opts.unlock {
-        println!("Unlocking account: {} (simulated)", user);
-        return 0;
-    }
-
-    // Verify current password
-    if !verify_current_password(&user) {
-        eprintln!("passwd: Authentication failure");
-        return 1;
-    }
-
-    // Get new password
-    let new_pass = match get_password("Enter new password: ") {
-        Some(p) => p,
-        None => {
-            eprintln!("passwd: Failed to read new password");
-            return 1;
-        }
-    };
-
-    // Confirm new password
-    let confirm_pass = match get_password("Retype new password: ") {
-        Some(p) => p,
-        None => {
-            eprintln!("passwd: Failed to confirm password");
-            return 1;
-        }
-    };
-
-    // Verify passwords match
-    if new_pass != confirm_pass {
-        eprintln!("passwd: Passwords do not match");
-        return 1;
-    }
-
-    // Check minimum length
-    if let Some(minlen) = opts.minlen {
-        if new_pass.len() < minlen {
-            eprintln!("passwd: Password too short (minimum {} characters)", minlen);
-            return 1;
-        }
-    }
-
-    // Update password
-    match update_password(&user, &new_pass) {
-        Ok(()) => {
-            if opts.verbose {
-                println!("Password changed successfully");
-            }
-            0
-        }
-        Err(e) => {
-            eprintln!("passwd: {}", e);
-            1
-        }
-    }
-}
-
-fn print_usage() {
-    println!("Usage: passwd [options] [user]");
-    println!("");
-    println!("Options:");
-    println!("  -d, --delete     Delete password for the account");
-    println!("  -l, --lock       Lock the account");
-    println!("  -u, --unlock     Unlock the account");
-    println!("  -m, --minlen N   Set minimum password length");
-    println!("  -w, --warndays N Set number of days to warn before expiry");
-    println!("  -i, --inactive N Set days after expiry before account is disabled");
-    println!("  -d, --debug      Enable debug mode");
-    println!("  -v, --verbose    Verbose output");
-    println!("  -h, --help       Show this help");
+    change_password(
+        address,
+        user,
+        options.first().map_or("", String::as_str),
+        &old,
+        &new,
+        secret.as_ref().map(|secret| secret.as_slice()),
+        legacy,
+    )
 }
 
 pub fn main() {
-    let args: Vec<String> = env::args().collect();
-    let status = run_passwd(&args);
-    std::process::exit(status);
+    if let Err(error) = run(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        eprintln!("passwd: {error}");
+        std::process::exit(1);
+    }
 }

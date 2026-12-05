@@ -8,7 +8,6 @@
 use std::string::{String, ToString};
 use std::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use super::{P9SK1Authenticator, password_to_key};
 
 /// Key types supported by factotum
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -411,29 +410,6 @@ impl P9SK1Handler {
         &self.authdoms
     }
     
-    /// Start authentication with a key
-    pub fn start(&self, key: &Key) -> Option<P9SK1Authenticator> {
-        // Extract password/secret from key
-        if let Some(password) = key.get_attr("password") {
-            // Convert password to key
-            let _secret_key = password_to_key(&String::from_utf8_lossy(password.as_bytes()));
-            
-            let auth = P9SK1Authenticator::new(
-                0,
-                &key.user,
-                &key.domain,
-            );
-            
-            Some(auth)
-        } else {
-            None
-        }
-    }
-    
-    /// Process challenge
-    pub fn challenge(&self, auth: &mut P9SK1Authenticator, chal: &[u8]) -> Option<Vec<u8>> {
-        auth.process_challenge(chal).ok()
-    }
 }
 
 // ============================================================================
@@ -636,7 +612,7 @@ impl Factotum {
         
         // Check for password attribute and convert to secret
         if let Some(password) = key.get_attr("password") {
-            let secret = password_to_key(&String::from_utf8_lossy(password.as_bytes())).to_vec();
+            let secret = super::crypto::passtokey(password.as_bytes()).to_vec();
             key.secret = secret;
         }
         
@@ -686,25 +662,8 @@ impl Factotum {
         Ok(info.into_bytes())
     }
     
-    fn rpc_do(&mut self, data: &[u8]) -> Result<Vec<u8>, FactotumError> {
-        // Execute authentication protocol
-        if let Some(ref mut key) = self.proto.key {
-            match key.keytype {
-                KeyType::P9sk1 => {
-                    // P9SK1 protocol
-                    let mut auth = self.p9sk1.start(key).ok_or_else(FactotumError::bad_args)?;
-
-                    // Process challenge (data contains challenge)
-                    let resp = auth.process_challenge(data)
-                        .map_err(|_| FactotumError::access())?;
-
-                    Ok(resp)
-                }
-                _ => Err(FactotumError::bad_args()),
-            }
-        } else {
-            Err(FactotumError::not_found())
-        }
+    fn rpc_do(&mut self, _data: &[u8]) -> Result<Vec<u8>, FactotumError> {
+        Err(FactotumError::bad_args())
     }
     
     fn rpc_flush(&mut self, data: &[u8]) -> Result<Vec<u8>, FactotumError> {

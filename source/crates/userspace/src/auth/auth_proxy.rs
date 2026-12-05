@@ -5,6 +5,16 @@
 //!
 //! Reference: sys/src/libauth/auth_proxy.c
 
+use std::fs::{File, OpenOptions};
+use std::os::fd::{AsRawFd, IntoRawFd};
+use std::sync::Arc;
+
+pub(crate) const FACTOTUM_RPC: &str = "/mnt/factotum/rpc";
+
+fn open_rpc(path: &str) -> Result<File, AuthError> {
+    OpenOptions::new().read(true).write(true).open(path).map_err(|_| AuthError::IoError)
+}
+
 // ============================================================================
 // Constants (from Plan 9 authsrv.h)
 // ============================================================================
@@ -13,7 +23,7 @@
 pub const AUTH_RPC_MAX: usize = 8192;
 
 /// Authentication authenticator length
-pub const AUTHENTLEN: usize = 64;
+pub use crate::auth::p9sk1::AUTHENTLEN;
 
 /// Challenge length
 pub const CHALLEN: usize = 8;
@@ -130,6 +140,7 @@ pub struct AuthRpc {
     pub arg: Vec<u8>,
     /// RPC argument length
     pub narg: usize,
+    _file: Option<Arc<File>>,
 }
 
 /// AuthGetkey callback type
@@ -146,44 +157,15 @@ pub type AuthGetkey = fn(key: &[u8]) -> i32;
 /// - CHALLEN bytes: chal (challenge)
 /// - 4 bytes: id (little-endian u32)
 pub fn conv_m2a(ap: &[u8], key: Option<&[u8]>) -> Result<Authenticator, AuthError> {
-    if ap.len() < AUTHENTLEN {
-        return Err(AuthError::BufferTooSmall);
+    let mut data: [u8; AUTHENTLEN] = ap.try_into().map_err(|_| AuthError::InvalidFormat)?;
+    if let Some(key) = key {
+        crate::auth::crypto::decrypt(key.try_into().map_err(|_| AuthError::InvalidFormat)?, &mut data);
     }
-
-    // If key is provided, decrypt first
-    let data = if let Some(k) = key {
-        match crate::auth::crypto::auth_decrypt(ap, k) {
-            Some(info) => info_to_bytes(&info),
-            None => return Err(AuthError::IoError),
-        }
-    } else {
-        ap.to_vec()
-    };
-
-    let mut p = 0;
-
-    // Parse num
-    if p >= data.len() {
-        return Err(AuthError::InvalidFormat);
-    }
-    let num = data[p];
-    p += 1;
-
-    // Parse chal
-    if p + CHALLEN > data.len() {
-        return Err(AuthError::InvalidFormat);
-    }
-    let mut chal = [0u8; CHALLEN];
-    chal.copy_from_slice(&data[p..p + CHALLEN]);
-    p += CHALLEN;
-
-    // Parse id (little-endian)
-    if p + 4 > data.len() {
-        return Err(AuthError::InvalidFormat);
-    }
-    let id = u32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]);
-
-    Ok(Authenticator { num, chal, id })
+    Ok(Authenticator {
+        num: data[0],
+        chal: data[1..9].try_into().unwrap(),
+        id: u32::from_le_bytes(data[9..].try_into().unwrap()),
+    })
 }
 
 /// Convert Authenticator to wire format
@@ -258,7 +240,7 @@ pub fn conv_m2ai(data: &[u8]) -> Result<AuthInfo, AuthError> {
     }
     let secret_len = u16::from_le_bytes([data[p], data[p + 1]]) as usize;
     p += 2;
-    if p + secret_len > data.len() {
+    if p + secret_len != data.len() {
         return Err(AuthError::InvalidFormat);
     }
     ai.secret = data[p..p + secret_len].to_vec();
@@ -283,6 +265,7 @@ pub enum AuthError {
     KeyNotFound,
     AuthFailed,
     Timeout,
+    Unsupported,
     UnknownError,
 }
 
@@ -298,19 +281,21 @@ impl core::fmt::Display for AuthError {
             AuthError::KeyNotFound => write!(f, "key not found"),
             AuthError::AuthFailed => write!(f, "authentication failed"),
             AuthError::Timeout => write!(f, "authentication timeout"),
+            AuthError::Unsupported => write!(f, "operation is unsupported on this host"),
             AuthError::UnknownError => write!(f, "unknown error"),
         }
     }
 }
 
+impl std::error::Error for AuthError {}
+
 /// AuthProxy structure for managing authentication
 pub struct AuthProxy {
     /// RPC connection to factotum
     rpc: Option<AuthRpc>,
+    file: Option<File>,
     /// Getkey callback
     getkey: Option<Box<dyn Fn(&[u8]) -> i32>>,
-    /// Authentication phase
-    phase: AuthPhase,
     /// Last RPC result
     last_ret: AuthRpcRet,
 }
@@ -320,17 +305,9 @@ impl core::fmt::Debug for AuthProxy {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("AuthProxy")
             .field("rpc", &self.rpc)
-            .field("phase", &self.phase)
             .field("last_ret", &self.last_ret)
             .finish()
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum AuthPhase {
-    Init,
-    WaitingForKey,
-    WaitingForPhase,
 }
 
 impl AuthProxy {
@@ -338,24 +315,18 @@ impl AuthProxy {
     pub fn new() -> Self {
         Self {
             rpc: None,
+            file: None,
             getkey: None,
-            phase: AuthPhase::Init,
             last_ret: AuthRpcRet::ARok,
         }
     }
 
     /// Connect to factotum
     pub fn connect(&mut self, path: &str) -> Result<(), AuthError> {
-        if path.is_empty() {
-            return Err(AuthError::IoError);
-        }
-
-        self.rpc = Some(AuthRpc {
-            fd: -1,
-            arg: std::vec![0u8; AUTH_RPC_MAX],
-            narg: 0,
-        });
-        self.phase = AuthPhase::Init;
+        self.close();
+        let file = open_rpc(path)?;
+        self.rpc = auth_allocrpc(file.as_raw_fd());
+        self.file = Some(file);
         Ok(())
     }
 
@@ -369,77 +340,43 @@ impl AuthProxy {
 
     /// Start authentication with given parameters
     pub fn start(&mut self, params: &str) -> Result<AuthRpcRet, AuthError> {
-        if self.rpc.is_none() {
-            return Err(AuthError::IoError);
-        }
-
-        let rpc = self.rpc.as_mut().ok_or(AuthError::IoError)?;
-        rpc.narg = 0;
-
-        let key = match auth_getkey(params.as_bytes()) {
-            0 => params.as_bytes(),
-            _ => return Err(AuthError::KeyNotFound),
-        };
-
-        let ticket = match auth_otp(key) {
-            Ok(t) => t,
-            Err(e) => return Err(e),
-        };
-        let ticket_len = ticket.len();
-        rpc.arg = ticket;
-        rpc.narg = ticket_len;
-        self.last_ret = AuthRpcRet::ARphase;
-        self.phase = AuthPhase::WaitingForPhase;
-        Ok(self.last_ret)
+        self.call("start", params.as_bytes())
     }
 
     /// Read challenge from server
     pub fn read(&mut self) -> Result<AuthRpcRet, AuthError> {
-        if self.rpc.is_none() {
-            return Err(AuthError::IoError);
-        }
-
-        let rpc = self.rpc.as_mut().ok_or(AuthError::IoError)?;
-        let data = match auth_getuserpasswd(rpc.arg.clone(), None) {
-            Ok(d) => d,
-            Err(e) => return Err(e),
-        };
-
-        rpc.arg = data.clone();
-        rpc.narg = data.len();
-        self.last_ret = AuthRpcRet::ARphase;
-        Ok(self.last_ret)
+        self.call("read", &[])
     }
 
     /// Write response to server
     pub fn write(&mut self, buf: &[u8]) -> Result<AuthRpcRet, AuthError> {
-        if self.rpc.is_none() {
-            return Err(AuthError::IoError);
-        }
+        self.call("write", buf)
+    }
 
-        if buf.len() > AUTH_RPC_MAX {
-            return Err(AuthError::BufferTooSmall);
-        }
+    pub fn reply(&self) -> &[u8] {
+        self.rpc.as_ref().map_or(&[], |rpc| rpc.arg.as_slice())
+    }
 
+    fn call(&mut self, verb: &str, data: &[u8]) -> Result<AuthRpcRet, AuthError> {
         let rpc = self.rpc.as_mut().ok_or(AuthError::IoError)?;
-        rpc.arg = buf.to_vec();
-        rpc.narg = buf.len();
-        self.last_ret = AuthRpcRet::ARdone;
+        self.last_ret = AuthRpcRet::ARerror;
+        self.last_ret = if self.getkey.is_some() {
+            dorpc(rpc, verb, data, self.getkey.as_ref())?
+        } else {
+            auth_rpc(rpc, verb, data)?
+        };
         Ok(self.last_ret)
     }
 
     /// Check if key is needed
     pub fn needkey(&self, _keyname: &str) -> Result<bool, AuthError> {
-        Ok(self.phase == AuthPhase::WaitingForKey)
+        Ok(matches!(self.last_ret, AuthRpcRet::ARneedkey | AuthRpcRet::ARbadkey))
     }
 
     /// Get authentication info
     pub fn get_info(&self) -> Result<AuthInfo, AuthError> {
-        let mut ai = AuthInfo::new();
-        ai.cuid = "glenda".to_string();
-        ai.suid = "glenda".to_string();
-        ai.authdom = "plan9".to_string();
-        Ok(ai)
+        let mut rpc = self.rpc.clone().ok_or(AuthError::IoError)?;
+        auth_getinfo(&mut rpc)
     }
 
     /// Get RPC result
@@ -455,7 +392,8 @@ impl AuthProxy {
     /// Close the connection
     pub fn close(&mut self) {
         self.rpc = None;
-        self.phase = AuthPhase::Init;
+        self.file = None;
+        self.last_ret = AuthRpcRet::ARerror;
     }
 }
 
@@ -475,46 +413,24 @@ pub fn auth_proxy_full<F>(fd: i32, getkey: Option<F>, params: &str) -> Result<Au
 where
     F: Fn(&[u8]) -> i32 + 'static,
 {
-    let mut proxy = AuthProxy::new();
-
-    let path = if fd >= 0 {
-        std::format!("/fd/{}", fd)
-    } else {
-        std::format!("/mnt/factotum/rpc")
-    };
-
-    proxy.connect(&path)?;
-
-    if let Some(gk) = getkey {
-        proxy.set_getkey(gk);
-    }
-
-    proxy.start(params)?;
-    auth_challenge(&mut proxy)?;
-    proxy.get_info()
+    auth_proxy(fd, getkey, params)
 }
 
 /// Authenticate to a remote server using password
 pub fn auth_userpasswd(user: &str, passwd: &str, dom: &str) -> Result<AuthInfo, AuthError> {
-    let key = passwd.as_bytes();
+    if user.is_empty() || user.contains('\0') || passwd.contains('\0') || dom.contains('\0') {
+        return Err(AuthError::InvalidFormat);
+    }
+    let domain = if dom.is_empty() { String::new() } else { format!(" dom='{}'", dom.replace('\'', "''")) };
     let mut auth = AuthProxy::new();
-    let params = std::format!("{user}@{dom}");
-    auth.connect("/mnt/factotum/rpc")?;
-
-    let ret = auth.start(&params)?;
-    if ret != AuthRpcRet::ARphase {
+    auth.connect(FACTOTUM_RPC)?;
+    if auth.start(&format!("proto=dp9ik role=login{domain}"))? != AuthRpcRet::ARok
+        && auth.start(&format!("proto=p9sk1 role=login{domain}"))? != AuthRpcRet::ARok
+    {
         return Err(AuthError::ProtocolError);
     }
-
-    let challenge = auth.read()?;
-    if challenge != AuthRpcRet::ARphase {
-        return Err(AuthError::ProtocolError);
-    }
-
-    let response = auth_otp(key)?;
-    let write = auth.write(&response)?;
-    if write != AuthRpcRet::ARdone {
-        return Err(AuthError::ProtocolError);
+    if auth.write(user.as_bytes())? != AuthRpcRet::ARok || auth.write(passwd.as_bytes())? != AuthRpcRet::ARok {
+        return Err(AuthError::AuthFailed);
     }
 
     auth.get_info()
@@ -523,38 +439,6 @@ pub fn auth_userpasswd(user: &str, passwd: &str, dom: &str) -> Result<AuthInfo, 
 /// Free authentication info
 pub fn auth_free_ai(ai: Option<AuthInfo>) {
     let _ = ai;
-}
-
-/// Derive an 8-byte OTP response from a secret and stored challenge.
-pub fn auth_otp(secret: &[u8]) -> Result<std::vec::Vec<u8>, AuthError> {
-    if secret.is_empty() {
-        return Err(AuthError::AuthFailed);
-    }
-
-    let challenge = secret.len().min(CHALLEN);
-    let mut otp = [0u8; CHALLEN];
-    otp[..challenge].copy_from_slice(&secret[..challenge]);
-    for byte in &mut otp[challenge..] {
-        *byte = 0;
-    }
-
-    Ok(std::vec::Vec::from(otp))
-}
-
-/// Verify a 64-byte authenticator using the provided secret.
-pub fn auth_getuserpasswd(challenge: std::vec::Vec<u8>, secret: Option<&[u8]>) -> Result<std::vec::Vec<u8>, AuthError> {
-    let key = match secret {
-        Some(k) if !k.is_empty() => k,
-        _ => &challenge,
-    };
-
-    let mut authenticator = Authenticator::new();
-    authenticator.id = 1;
-    authenticator.num = 1;
-    let response = auth_otp(key)?;
-    authenticator.chal.copy_from_slice(&response);
-
-    Ok(std::vec::Vec::from(conv_a2m(&authenticator)))
 }
 
 // ============================================================================
@@ -589,55 +473,78 @@ where
 /// 
 /// This corresponds to Plan 9's auth_rpc() function.
 pub fn auth_rpc(rpc: &mut AuthRpc, verb: &str, data: &[u8]) -> Result<AuthRpcRet, AuthError> {
-    // Format: "verb\0data"
+    rpc.arg.clear();
+    rpc.narg = 0;
+    if verb.is_empty() || !verb.bytes().all(|byte| byte.is_ascii_lowercase()) {
+        return Err(AuthError::InvalidFormat);
+    }
+    if verb.len().saturating_add(data.len()).saturating_add(1) > AUTH_RPC_MAX {
+        return Ok(AuthRpcRet::ARtoobig);
+    }
     let mut request = Vec::with_capacity(verb.len() + 1 + data.len());
     request.extend_from_slice(verb.as_bytes());
-    request.push(0); // null terminator
+    request.push(b' ');
     request.extend_from_slice(data);
-    
-    // In real implementation, would write to rpc.fd and read response
-    // For now, simulate based on verb
-    
-    match verb {
-        "start" => {
-            // Start authentication with params
-            rpc.narg = 0;
-            Ok(AuthRpcRet::ARok)
+
+    write_message(rpc.fd, &request)?;
+    let mut response = [0; AUTH_RPC_MAX];
+    let count = read_fd(rpc.fd, &mut response)?;
+    let mut fields = response[..count].splitn(2, |byte| *byte == b' ');
+    let status = match fields.next().unwrap_or_default() {
+        b"ok" => AuthRpcRet::ARok,
+        b"done" => AuthRpcRet::ARdone,
+        b"phase" => AuthRpcRet::ARphase,
+        b"needkey" => AuthRpcRet::ARneedkey,
+        b"badkey" => AuthRpcRet::ARbadkey,
+        b"error" => AuthRpcRet::ARerror,
+        b"toosmall" => AuthRpcRet::ARtoosmall,
+        _ => return Err(AuthError::ProtocolError),
+    };
+    rpc.arg.extend_from_slice(fields.next().unwrap_or_default());
+    rpc.narg = rpc.arg.len();
+    Ok(status)
+}
+
+fn write_message(fd: i32, data: &[u8]) -> Result<(), AuthError> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    loop {
+        let count = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+        if count == data.len() as isize {
+            return Ok(());
         }
-        "read" => {
-            // Read from auth server
-            // Returns ARphase if there's data to send, ARdone if complete
-            rpc.narg = 0;
-            Ok(AuthRpcRet::ARphase)
+        if count >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return Err(AuthError::IoError);
         }
-        "write" => {
-            // Write to auth server
-            rpc.arg = data.to_vec();
-            rpc.narg = data.len();
-            Ok(AuthRpcRet::ARok)
+    }
+}
+
+fn read_fd(fd: i32, data: &mut [u8]) -> Result<usize, AuthError> {
+    loop {
+        let count = unsafe { libc::read(fd, data.as_mut_ptr().cast(), data.len()) };
+        if count > 0 {
+            return Ok(count as usize);
         }
-        "authinfo" => {
-            // Request auth info
-            // Return serialized AuthInfo in rpc.arg
-            let _ai = AuthInfo::new();
-            rpc.arg = Vec::new(); // Would be serialized ai
-            rpc.narg = 0;
-            Ok(AuthRpcRet::ARdone)
-        }
-        _ => {
-            rpc.narg = 0;
-            Ok(AuthRpcRet::ARok)
+        if count == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return Err(AuthError::IoError);
         }
     }
 }
 
 /// Allocate an AuthRpc structure
 pub fn auth_allocrpc(fd: i32) -> Option<AuthRpc> {
-    Some(AuthRpc {
+    (fd >= 0).then(|| AuthRpc {
         fd,
-        arg: std::vec![0; AUTH_RPC_MAX],
+        arg: Vec::new(),
         narg: 0,
+        _file: None,
     })
+}
+
+pub(super) fn open_local_rpc() -> Result<AuthRpc, AuthError> {
+    let file = Arc::new(open_rpc(FACTOTUM_RPC)?);
+    Ok(AuthRpc { fd: file.as_raw_fd(), arg: Vec::new(), narg: 0, _file: Some(file) })
 }
 
 /// Free an AuthRpc structure
@@ -653,7 +560,10 @@ pub fn fauth_proxy<G>(fd: i32, rpc: &mut AuthRpc, getkey: Option<G>, params: &st
 where
     G: Fn(&[u8]) -> i32,
 {
-    let mut buffer = std::vec![0u8; AUTH_RPC_MAX];
+    if fd < 0 || fd == rpc.fd {
+        return Err(AuthError::IoError);
+    }
+    let mut buffer = [0; AUTH_RPC_MAX];
     
 // Start authentication
     let ret = dorpc(rpc, "start", params.as_bytes(), getkey.as_ref())?;
@@ -669,27 +579,21 @@ where
                 break;
             }
             AuthRpcRet::ARok => {
-                // Data to send to server
-                // In real impl: write(fd, rpc.arg, rpc.narg)
-                let _ = fd;
-                let _ = rpc.narg;
+                write_message(fd, &rpc.arg)?;
             }
             AuthRpcRet::ARphase => {
-                // Data from server, need to respond
-                // In real impl: read(fd, buffer, count)
-                // Then dorpc("write", buffer, getkey)
-                let n = 0;
-                buffer.fill(0);
-                
-                // Simulated read - in real impl this reads from fd
-                let _ = n;
-                
-                match dorpc(rpc, "write", &buffer[..n], getkey.as_ref())? {
-                    AuthRpcRet::ARok | AuthRpcRet::ARphase => {
-                        // Continue
-                    }
-                    _ => {
-                        return Err(AuthError::ProtocolError);
+                let mut received = 0;
+                loop {
+                    match dorpc(rpc, "write", &buffer[..received], getkey.as_ref())? {
+                        AuthRpcRet::ARok => break,
+                        AuthRpcRet::ARtoosmall => {
+                            let needed = std::str::from_utf8(&rpc.arg).ok()
+                                .and_then(|size| size.parse::<usize>().ok())
+                                .filter(|size| *size > received && *size <= AUTH_RPC_MAX - "write ".len())
+                                .ok_or(AuthError::ProtocolError)?;
+                            received += read_fd(fd, &mut buffer[received..needed])?;
+                        }
+                        _ => return Err(AuthError::ProtocolError),
                     }
                 }
             }
@@ -707,7 +611,7 @@ where
 /// 
 /// This corresponds to Plan 9's auth_getinfo() function.
 pub fn auth_getinfo(rpc: &mut AuthRpc) -> Result<AuthInfo, AuthError> {
-    if dorpc::<fn(&[u8]) -> i32>(rpc, "authinfo", &[], None)? != AuthRpcRet::ARdone {
+    if auth_rpc(rpc, "authinfo", &[])? != AuthRpcRet::ARok {
         return Err(AuthError::ProtocolError);
     }
     
@@ -722,96 +626,21 @@ pub fn auth_proxy<G>(fd: i32, getkey: Option<G>, fmt: &str) -> Result<AuthInfo, 
 where
     G: Fn(&[u8]) -> i32,
 {
-    // Connect to factotum using the proper connection mechanism
-    let fact_fd = factotum_connect()?;
-    
-    // Get the actual fd number if available
-    let factfd = factotum_fd_num(&fact_fd);
-    
-    // If we got a valid fd from factotum, use it; otherwise use provided fd
-    let rpc_fd = if factfd >= 0 { factfd } else { fd };
-    
-    let rpc = auth_allocrpc(rpc_fd)
-        .ok_or(AuthError::IoError)?;
-    
-    let result = auth_proxy_impl(fd, rpc, getkey, fmt);
-    
-    // Clean up fact_fd if needed
-    let _ = factotum_close(fact_fd);
-    
-    result
-}
-
-/// Internal implementation of auth_proxy
-fn auth_proxy_impl<G>(fd: i32, mut rpc: AuthRpc, getkey: Option<G>, fmt: &str) -> Result<AuthInfo, AuthError>
-where
-    G: Fn(&[u8]) -> i32,
-{
-    // Format params according to fmt
-    let params = fmt.to_string(); // Simplified - real impl would use va_list
-    
-    fauth_proxy(fd, &mut rpc, getkey, &params)
-}
-
-/// Derive an 8-byte DES key from a password.
-pub fn passtokey(password: &str) -> [u8; 8] {
-    let mut key = [0u8; 8];
-    let bytes = password.as_bytes();
-
-    for i in 0..key.len() {
-        key[i] = if i < bytes.len() { bytes[i] } else { 0 };
-        if i == 0 {
-            key[i] = key[i].wrapping_add(0x5A);
-        } else if i == 1 {
-            key[i] = key[i].wrapping_add(0x3C);
-        } else if i % 2 == 0 {
-            key[i] = key[i].wrapping_add(0x7F);
-        } else {
-            key[i] = key[i].wrapping_add(0x21);
-        }
-    }
-
-    key
-}
-
-/// Perform challenge-response handshake with auth server.
-pub fn auth_challenge(proxy: &mut AuthProxy) -> Result<(), AuthError> {
-    let ret = proxy.read()?;
-    if ret != AuthRpcRet::ARphase {
-        return Err(AuthError::ProtocolError);
-    }
-
-    let arg = proxy.rpc.as_ref().ok_or(AuthError::IoError)?.arg.clone();
-    let response = proxy.write(&arg)?;
-    if response != AuthRpcRet::ARdone {
-        return Err(AuthError::ProtocolError);
-    }
-
-    Ok(())
-}
-
-/// Perform full challenge-response authentication with password.
-pub fn auth_response(proxy: &mut AuthProxy, password: &str) -> Result<(), AuthError> {
-    let key = passtokey(password);
-    let challenge = key;
-    let response = auth_otp(&challenge)?;
-    proxy.write(&response)?;
-    Ok(())
+    let file = open_rpc(FACTOTUM_RPC)?;
+    let mut rpc = auth_allocrpc(file.as_raw_fd()).ok_or(AuthError::IoError)?;
+    fauth_proxy(fd, &mut rpc, getkey, fmt)
 }
 
 /// Get key from factotum by name
 pub fn auth_getkey(name: &[u8]) -> i32 {
-    // In real implementation, would:
-    // 1. Send "start" with key name
-    // 2. Wait for auth server to request the key
-    // 3. Look up key in factotum
-    // 4. Send the key back
-
-    if name.is_empty() {
+    let Ok(parameters) = std::str::from_utf8(name) else { return -1 };
+    if parameters.is_empty() || parameters.contains('\0') {
         return -1;
     }
-
-    0
+    match std::process::Command::new("/boot/factotum").args(["-g", parameters]).status() {
+        Ok(status) if status.success() => 0,
+        _ => -1,
+    }
 }
 
 // ============================================================================
@@ -851,6 +680,7 @@ pub struct RpcConnection {
     pub endpoint: String,
     /// Is connected
     pub connected: bool,
+    file: Option<std::sync::Arc<File>>,
 }
 
 impl RpcConnection {
@@ -859,16 +689,15 @@ impl RpcConnection {
         Self {
             endpoint: endpoint.to_string(),
             connected: false,
+            file: None,
         }
     }
 
     /// Connect to the endpoint
     pub fn connect(&mut self) -> Result<(), AuthError> {
-        // In a real implementation, this would establish an RPC connection
-        // For now, simulate connection
-        if self.endpoint.is_empty() {
-            return Err(AuthError::IoError);
-        }
+        self.file = None;
+        self.connected = false;
+        self.file = Some(std::sync::Arc::new(open_rpc(&self.endpoint)?));
         self.connected = true;
         Ok(())
     }
@@ -886,34 +715,12 @@ impl RpcConnection {
 /// 2. Try opening /srv/factotum (alternative service mount)
 /// 3. Try creating a new RPC connection if above methods fail
 pub fn factotum_connect() -> Result<FactotumFd, AuthError> {
-    // Method 1: Try standard factotum RPC path
-    // In a real implementation:
-    // let fd = open("/mnt/factotum/rpc", ORDWR);
-    // if fd >= 0, return Ok(FactotumFd::StdFd(fd));
-    
-    // Method 2: Try srv mount
-    // let fd = open("/srv/factotum", ORDWR);
-    // if fd >= 0, return Ok(FactotumFd::StdFd(fd));
-    
-    // Method 3: Create RPC connection directly
-    // This is used when factotum is not mounted
-    let mut rpc = RpcConnection::new("/mnt/factotum/rpc");
-    rpc.connect()?;
-    
-    Ok(FactotumFd::RpcConnection(rpc))
+    factotum_connect_path(FACTOTUM_RPC)
 }
 
 /// Connect to factotum with specific path
 pub fn factotum_connect_path(path: &str) -> Result<FactotumFd, AuthError> {
-    if path.is_empty() {
-        return Err(AuthError::IoError);
-    }
-    
-    // In a real implementation, would try to open the path directly
-    let mut rpc = RpcConnection::new(path);
-    rpc.connect()?;
-    
-    Ok(FactotumFd::RpcConnection(rpc))
+    Ok(FactotumFd::StdFd(open_rpc(path)?.into_raw_fd()))
 }
 
 /// Open factotum RPC connection and return file descriptor
@@ -921,14 +728,7 @@ pub fn factotum_connect_path(path: &str) -> Result<FactotumFd, AuthError> {
 /// This is a convenience wrapper that returns a raw fd for compatibility
 /// with the existing auth_proxy implementation.
 pub fn open_factotum_rpc() -> Result<i32, AuthError> {
-    let fd = factotum_connect()?;
-    
-    // Return the fd number if it's a StdFd, otherwise return -1
-    // In practice, the FactotumFd variant is more useful
-    match fd {
-        FactotumFd::StdFd(n) => Ok(n),
-        _ => Ok(-1), // For non-standard fds, indicate via -1
-    }
+    Ok(open_rpc(FACTOTUM_RPC)?.into_raw_fd())
 }
 
 /// Get fd from FactotumFd
@@ -936,27 +736,20 @@ pub fn factotum_fd_num(fd: &FactotumFd) -> i32 {
     match fd {
         FactotumFd::StdFd(n) => *n,
         FactotumFd::VfsChannel { .. } => -1,
-        FactotumFd::RpcConnection(_) => -1,
+        FactotumFd::RpcConnection(rpc) => rpc.file.as_ref().map_or(-1, |file| file.as_raw_fd()),
     }
 }
 
 /// Check if factotum is available
 pub fn factotum_available() -> bool {
-    // In a real implementation, would check:
-    // 1. If /mnt/factotum exists
-    // 2. If factotum process is running
-    // 3. If /srv/factotum is mounted
-    
-    // For now, return true to indicate factotum integration is ready
-    true
+    open_rpc(FACTOTUM_RPC).is_ok()
 }
 
 /// Close a factotum fd
 pub fn factotum_close(fd: FactotumFd) -> Result<(), AuthError> {
     match fd {
         FactotumFd::StdFd(n) => {
-            // In real impl: close(n);
-            if n < 0 {
+            if n < 0 || unsafe { libc::close(n) } != 0 {
                 return Err(AuthError::IoError);
             }
             Ok(())
@@ -980,24 +773,11 @@ pub fn factotum_close(fd: FactotumFd) -> Result<(), AuthError> {
 /// It connects to factotum, performs the authentication protocol,
 /// and returns authentication information.
 pub fn auth_via_factotum(params: &str) -> Result<AuthInfo, AuthError> {
-    // Connect to factotum
-    let fact_fd = factotum_connect()?;
-    
-    // Get the fd number for the existing auth_proxy implementation
-    let fd_num = factotum_fd_num(&fact_fd);
-    
-    // Use the existing auth_proxy implementation
-    let result = auth_proxy(fd_num, None::<fn(&[u8]) -> i32>, params);
-    
-    // Clean up
-    let _ = factotum_close(fact_fd);
-    
-    result
+    let mut proxy = AuthProxy::new();
+    proxy.connect(FACTOTUM_RPC)?;
+    if proxy.start(params)? != AuthRpcRet::ARok || proxy.read()? != AuthRpcRet::ARdone {
+        return Err(AuthError::ProtocolError);
+    }
+    proxy.get_info()
 }
 
-/// Helper: serialize an `AuthInfo` back into the byte buffer that
-/// `conv_m2a` parses. This is a stub: we just return the original
-/// ciphertext when no canonical encoding is available.
-fn info_to_bytes(_info: &crate::auth::AuthInfo) -> std::vec::Vec<u8> {
-    std::vec::Vec::new()
-}
