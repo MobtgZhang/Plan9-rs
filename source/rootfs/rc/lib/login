@@ -1,2 +1,5 @@
-. /rc/bin/termrc
+if(~ $service cpu)
+    . /rc/bin/cpurc
+if not
+    . /rc/bin/termrc
 cd

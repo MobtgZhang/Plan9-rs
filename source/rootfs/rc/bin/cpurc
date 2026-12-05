@@ -1,0 +1,5 @@
+sysname=plan9
+if(test -f /rc/bin/cpurc.local)
+    . /rc/bin/cpurc.local
+if(test -f /cfg/$sysname/cpurc)
+    . /cfg/$sysname/cpurc

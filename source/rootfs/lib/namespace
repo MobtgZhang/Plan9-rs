@@ -1,0 +1,22 @@
+bind #ccons /dev/console
+bind #ccons /dev/cons
+bind #ctime /dev/time
+bind #cbintime /dev/bintime
+bind #crandom /dev/random
+bind #n /dev/null
+bind #z /dev/zero
+bind #d /fd
+bind -c #e /env
+bind #p /proc
+bind -c #s /srv
+bind #I /net
+bind #| /dev/pipe
+bind #U /dev/uart
+bind #u /dev/usb
+bind #S /dev/sd
+bind #a /dev/audio
+bind #f/sd1 /mnt
+cd $home
+. /lib/namespace.local
+. /lib/namespace.$sysname
+. /cfg/$sysname/namespace

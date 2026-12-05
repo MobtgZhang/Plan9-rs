@@ -33,23 +33,21 @@ pub fn main(argc: usize, argv: *const *const u8) -> i32 {
     // Root switching to another account needs no password.
     let needs_password = current != 0 && (current as u32) != user.uid;
 
-    let mut pass = [0u8; 128];
+    let mut pass = zeroize::Zeroizing::new([0u8; 128]);
     let pass_ptr = if needs_password {
-        crate::out_str("password: ");
-        let n = read_secret(&mut pass);
-        crate::out(b"\n");
-        if n == 0 {
+        if crate::passwd_cmd::read_secret("password: ", &mut pass).is_none() {
             crate::outln("su: cancelled");
             return 1;
         }
-        pass[n] = 0;
         pass.as_ptr()
     } else {
         core::ptr::null()
     };
 
     let name_c = crate::syscall::make_cstr(target);
-    if crate::syscall::login(name_c.as_ptr(), pass_ptr) < 0 {
+    let result = crate::syscall::login(name_c.as_ptr(), pass_ptr);
+    drop(pass);
+    if result < 0 {
         crate::outln("su: authentication failed");
         return 1;
     }
@@ -68,28 +66,3 @@ pub fn main(argc: usize, argv: *const *const u8) -> i32 {
     1
 }
 
-/// Read a line without echoing it.
-fn read_secret(buf: &mut [u8]) -> usize {
-    let mut n = 0usize;
-    loop {
-        let mut b = 0u8;
-        let rc = crate::syscall::read(0, &mut b, 1);
-        if rc <= 0 {
-            crate::syscall::yield_cpu();
-            continue;
-        }
-        if b == b'\n' || b == b'\r' {
-            return n;
-        }
-        if b == 0x7F || b == 0x08 {
-            if n > 0 {
-                n -= 1;
-            }
-            continue;
-        }
-        if n + 1 < buf.len() {
-            buf[n] = b;
-            n += 1;
-        }
-    }
-}

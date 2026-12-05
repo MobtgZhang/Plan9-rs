@@ -1,178 +1,156 @@
-//! `passwd` — set a user's password.
-//!
-//! ```text
-//! passwd [user]
-//! ```
-//!
-//! Without an argument the password of the calling user is changed; root may
-//! name any account.  The password is stored as a salted digest in
-//! `/etc/shadow` by the kernel's `AUTH`/`LOGIN` support.
+//! Change an account password using the kernel identity database.
 
-use crate::passwd;
+use crate::syscall;
+use zeroize::Zeroizing;
 
 pub fn main(argc: usize, argv: *const *const u8) -> i32 {
-    let uid = crate::syscall::getuid();
+    if argc > 2 {
+        crate::outln("usage: passwd [user]");
+        return 1;
+    }
+    let uid = syscall::getuid();
     let mut own = [0u8; 64];
-    let n = crate::syscall::getuser(&mut own);
-    let own_name = core::str::from_utf8(&own[..n.max(0) as usize]).unwrap_or("");
-
-    let target = match crate::arg(argc, argv, 1) {
-        Some(t) => t,
-        None => own_name,
-    };
-    if target.is_empty() {
-        crate::outln("passwd: cannot determine the current user");
+    let len = syscall::getuser(&mut own).max(0) as usize;
+    let own_name = core::str::from_utf8(&own[..len]).unwrap_or_default();
+    let target = crate::arg(argc, argv, 1).unwrap_or(own_name);
+    if target.is_empty() || target.len() >= 256 {
+        crate::outln("passwd: invalid account name");
         return 1;
     }
-
     if uid != 0 && target != own_name {
-        crate::outln("passwd: permission denied (must be root to change another password)");
-        return 1;
-    }
-    if passwd::lookup_name(target).is_none() {
-        crate::out_str("passwd: no such user: ");
-        crate::outln(target);
+        crate::outln("passwd: permission denied");
         return 1;
     }
 
-    let mut first = [0u8; 128];
-    let mut second = [0u8; 128];
-
-    crate::out_str("New password: ");
-    let n1 = read_secret(&mut first);
-    crate::out(b"\n");
-    if n1 == 0 {
-        crate::outln("passwd: empty password rejected");
+    let mut previous = Zeroizing::new([0u8; 128]);
+    let mut secret = Zeroizing::new([0u8; 128]);
+    let mut confirmation = Zeroizing::new([0u8; 128]);
+    if (uid != 0 && read_secret("Old password: ", &mut previous).is_none())
+        || read_secret("New password: ", &mut secret).is_none()
+        || read_secret("Retype new password: ", &mut confirmation).is_none()
+    {
+        crate::outln("passwd: invalid or incomplete password input");
         return 1;
     }
-
-    crate::out_str("Retype new password: ");
-    let n2 = read_secret(&mut second);
-    crate::out(b"\n");
-    if n1 != n2 || first[..n1] != second[..n2] {
+    if *secret != *confirmation {
         crate::outln("passwd: passwords do not match");
         return 1;
     }
 
-    // Only root may write /etc/shadow; for a self-change the kernel already
-    // knows the old credentials, so reuse LOGIN to prove them implicitly.
-    if crate::syscall::setuid(uid as u32, crate::syscall::getgid() as u32, core::ptr::null()) < 0 {
-        crate::outln("passwd: cannot update credentials");
+    let target = syscall::make_cstr(target);
+    let old = if uid == 0 { core::ptr::null() } else { previous.as_ptr() };
+    if syscall::change_password(target.as_ptr(), old, secret.as_ptr()) < 0 {
+        let mut error = [0; 128];
+        let len = syscall::errstr(&mut error);
+        crate::out_str("passwd: ");
+        if len >= 0 {
+            let end = error.iter().position(|byte| *byte == 0).unwrap_or(error.len());
+            crate::out(&error[..end]);
+            crate::out(b"\n");
+        } else {
+            crate::outln("cannot change password");
+        }
         return 1;
     }
-
-    // Store the new digest by recording it in /etc/shadow ourselves.
-    if !write_shadow(target, &first[..n1]) {
-        crate::outln("passwd: cannot write /etc/shadow");
-        return 1;
-    }
-
     crate::outln("passwd: password updated");
     0
 }
 
-/// Read a line without echoing it.
-fn read_secret(buf: &mut [u8]) -> usize {
-    let mut n = 0usize;
+pub fn login(argc: usize, argv: *const *const u8) -> i32 {
+    let Some(user) = crate::arg(argc, argv, 1).filter(|user| {
+        argc == 2 && !user.is_empty() && user.len() < 256 && !user.starts_with('-')
+    }) else {
+        syscall::write_all(2, b"usage: auth/login user\n");
+        return 1;
+    };
+    let user = syscall::make_cstr(user);
+    let mut password = Zeroizing::new([0; 128]);
+    let authenticated = read_secret("Password: ", &mut password).is_some()
+        && syscall::auth(user.as_ptr(), password.as_ptr()) == 0
+        && syscall::login(user.as_ptr(), password.as_ptr()) == 0;
+    drop(password);
+    if !authenticated {
+        syscall::write_all(2, b"login: incorrect login\n");
+        return 1;
+    }
+
+    let groups = syscall::RFCENVG | syscall::RFCNAMEG | syscall::RFFDG | syscall::RFNOTEG;
+    if syscall::rfork(groups) < 0 || syscall::chdir(c"/".as_ptr().cast()) < 0 {
+        return crate::passwd::report_error("login");
+    }
+    let mut descriptors = [0; 512];
+    let count = crate::list_dir("#d", &mut descriptors);
+    let Ok(count) = usize::try_from(count) else {
+        return crate::passwd::report_error("login");
+    };
+    if count >= descriptors.len() {
+        syscall::write_all(2, b"login: incomplete descriptor list\n");
+        return 1;
+    }
+    let Ok(names) = core::str::from_utf8(&descriptors[..count]) else {
+        syscall::write_all(2, b"login: invalid descriptor list\n");
+        return 1;
+    };
+    for fd in names.lines().filter_map(|name| name.parse::<i64>().ok()) {
+        if fd > 2 {
+            syscall::close(fd);
+        }
+    }
+    let service = syscall::create3(c"#e/service".as_ptr().cast(), syscall::OWRITE, 0o664);
+    if service < 0 {
+        return crate::passwd::report_error("login");
+    }
+    let written = syscall::write(service, b"con\0".as_ptr(), 4);
+    syscall::close(service);
+    if written != 4 {
+        return crate::passwd::report_error("login");
+    }
+
+    let args = [b"/bin/auth/newns\0".as_ptr(), b"/bin/rc\0".as_ptr(), b"-l\0".as_ptr(), core::ptr::null()];
+    syscall::exec(args[0], args.as_ptr());
+    crate::passwd::report_error("login")
+}
+
+pub(crate) fn read_secret(prompt: &str, buf: &mut [u8; 128]) -> Option<()> {
+    let mut stat = [0; 256];
+    let stat_size = syscall::fstat(0, &mut stat);
+    let console = stat_size >= 43 && stat[2..4] == u16::from(b'c').to_le_bytes()
+        && stat[13..21] == 1u64.to_le_bytes();
+    crate::out_str(prompt);
+    let result = read_secret_line(buf, console);
+    crate::out(b"\n");
+    result
+}
+
+fn read_secret_line(buf: &mut [u8; 128], console: bool) -> Option<()> {
+    let mut len = 0usize;
+    let mut byte = Zeroizing::new(0u8);
     loop {
-        let mut b = 0u8;
-        let rc = crate::syscall::read(0, &mut b, 1);
-        if rc <= 0 {
-            crate::syscall::yield_cpu();
-            continue;
-        }
-        if b == b'\n' || b == b'\r' {
-            return n;
-        }
-        if b == 0x7F || b == 0x08 {
-            if n > 0 {
-                n -= 1;
+        match syscall::read(0, &mut *byte, 1) {
+            1 => {}
+            0 if console => {
+                syscall::yield_cpu();
+                continue;
             }
-            continue;
+            syscall::EINTR | syscall::EAGAIN => continue,
+            _ => return None,
         }
-        if n + 1 < buf.len() {
-            buf[n] = b;
-            n += 1;
-        }
-    }
-}
-
-/// Rewrite the user's line in `/etc/shadow` with a new digest.
-fn write_shadow(user: &str, password: &[u8]) -> bool {
-    let mut text = [0u8; 4096];
-    let n = passwd::read_all("/etc/shadow", &mut text);
-
-    // Salt and digest must match the kernel's algorithm exactly.
-    let salt = salt_for(user);
-    let digest = hash_password(salt, password);
-
-    let cs = crate::syscall::make_cstr("/etc/shadow");
-    let fd = crate::syscall::create3(cs.as_ptr(), crate::syscall::OWRITE, 0o600);
-    if fd < 0 {
-        return false;
-    }
-
-    let mut wrote = false;
-    for line in text[..n].split(|&b| b == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        let this_user = match line.iter().position(|&b| b == b':') {
-            Some(p) => &line[..p],
-            None => line,
-        };
-        if this_user == user.as_bytes() {
-            write_record(fd, user, salt, digest);
-            wrote = true;
-        } else {
-            crate::syscall::write_all(fd, line);
-            crate::syscall::write_all(fd, b"\n");
+        match *byte {
+            b'\n' | b'\r' => return (1..buf.len()).contains(&len).then_some(()),
+            0 | 3 | 4 => return None,
+            0x7f | 0x08 if len != 0 => {
+                len -= 1;
+                if len < buf.len() {
+                    buf[len] = 0;
+                }
+            }
+            0x7f | 0x08 => {}
+            value => {
+                if len < buf.len() - 1 {
+                    buf[len] = value;
+                }
+                len = len.saturating_add(1);
+            }
         }
     }
-    if !wrote {
-        write_record(fd, user, salt, digest);
-    }
-    crate::syscall::close(fd);
-    true
-}
-
-fn write_record(fd: i64, user: &str, salt: u32, digest: u64) {
-    crate::syscall::write_all(fd, user.as_bytes());
-    crate::syscall::write_all(fd, b":$p9$");
-    let mut b = [0u8; 16];
-    crate::syscall::write_all(fd, hex(salt as u64, &mut b).as_bytes());
-    crate::syscall::write_all(fd, b"$");
-    let mut b2 = [0u8; 16];
-    crate::syscall::write_all(fd, hex(digest, &mut b2).as_bytes());
-    crate::syscall::write_all(fd, b"\n");
-}
-
-fn salt_for(name: &str) -> u32 {
-    let mut h: u32 = 0x811c_9dc5;
-    for b in name.as_bytes() {
-        h ^= *b as u32;
-        h = h.wrapping_mul(0x0100_0193);
-    }
-    h
-}
-
-fn hash_password(salt: u32, password: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in salt.to_le_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    for b in password {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
-fn hex(v: u64, buf: &mut [u8; 16]) -> &str {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for i in 0..16 {
-        buf[i] = HEX[((v >> ((15 - i) * 4)) & 0xF) as usize];
-    }
-    core::str::from_utf8(buf).unwrap_or("")
 }

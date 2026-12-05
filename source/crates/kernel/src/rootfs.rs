@@ -55,6 +55,19 @@ pub struct RamNode {
     pub data: Vec<u8>,
 }
 
+pub(crate) struct RootFileUpdate<'a> {
+    pub name: &'a str,
+    pub expected: Option<&'a [u8]>,
+    pub replacement: Option<(Vec<u8>, u32)>,
+}
+
+pub(crate) struct AccountHome<'a> {
+    pub path: &'a str,
+    pub uid: u32,
+    pub gid: u32,
+    pub initialize: bool,
+}
+
 /// What a caller wants to do with a file, expressed as Plan 9 permission
 /// bits (4 = read, 2 = write, 1 = execute/search).
 pub mod want {
@@ -198,6 +211,120 @@ impl RootFsDev {
     fn node(&self, id: u64) -> Option<RamNode> {
         let nodes = self.nodes.lock();
         nodes.iter().find(|n| n.id == id).cloned()
+    }
+
+    pub(crate) fn read_file_data(&self, path: &str) -> Option<Vec<u8>> {
+        let node = self.node(self.lookup_path(path)?)?;
+        (!node.is_dir).then_some(node.data)
+    }
+
+    pub(crate) fn replace_root_file(
+        &self,
+        path: &str,
+        expected: Option<&[u8]>,
+        data: Vec<u8>,
+        perm: u32,
+    ) -> Result<(), DevError> {
+        let (directory, name) = path.rsplit_once('/').ok_or(DevError::Einval)?;
+        self.update_root_files(directory, [RootFileUpdate { name, expected, replacement: Some((data, perm)) }])
+    }
+
+    pub(crate) fn update_root_files<const COUNT: usize>(
+        &self,
+        directory: &str,
+        changes: [RootFileUpdate<'_>; COUNT],
+    ) -> Result<(), DevError> {
+        self.update_root_files_and_home(directory, changes, None)
+    }
+
+    pub(crate) fn update_root_files_and_home<const COUNT: usize>(
+        &self,
+        directory: &str,
+        changes: [RootFileUpdate<'_>; COUNT],
+        home: Option<AccountHome<'_>>,
+    ) -> Result<(), DevError> {
+        let mut nodes = self.nodes.lock();
+        let mut parent = 0;
+        for component in directory.split('/').filter(|part| !part.is_empty()) {
+            parent = nodes.iter()
+                .find(|node| node.parent == Some(parent) && node.name == component && node.is_dir)
+                .ok_or(DevError::Enoent)?.id;
+        }
+        if !nodes.iter().any(|node| node.id == parent && node.is_dir && node.uid == 0) {
+            return Err(DevError::Eperm);
+        }
+        let mut positions = [None; COUNT];
+        for (index, change) in changes.iter().enumerate() {
+            let position = nodes.iter().position(|node| node.parent == Some(parent) && node.name == change.name);
+            let current = position.map(|position| &nodes[position]);
+            if current.is_some_and(|node| node.is_dir || node.uid != 0) {
+                return Err(DevError::Eperm);
+            }
+            if current.map(|node| node.data.as_slice()) != change.expected {
+                return Err(DevError::Eagain);
+            }
+            positions[index] = position;
+        }
+        let root = Caller { uid: 0, gid: 0, groups: Vec::new() };
+        let new_home = match home {
+            Some(home) => self.prepare_account_home(&nodes, home, &root)?,
+            None => Vec::new(),
+        };
+        if new_home.iter().any(|node| node.parent == Some(parent) && changes.iter().any(|change| change.name == node.name)) {
+            return Err(DevError::Eexists);
+        }
+        for (change, position) in changes.into_iter().zip(positions) {
+            let Some((data, perm)) = change.replacement else { continue };
+            if let Some(position) = position {
+                let node = &mut nodes[position];
+                node.data = data;
+                node.perm = 0o100000 | perm;
+                node.gid = 0;
+                node.acl.clear();
+            } else {
+                nodes.push(self.new_node(parent, change.name, false, 0o100000 | perm, data, &root));
+            }
+        }
+        nodes.extend(new_home);
+        Ok(())
+    }
+
+    fn prepare_account_home(&self, nodes: &[RamNode], home: AccountHome<'_>, root: &Caller) -> Result<Vec<RamNode>, DevError> {
+        let mut components = home.path.split('/').filter(|part| !part.is_empty()).peekable();
+        if !home.path.starts_with('/') || components.peek().is_none() {
+            return Err(DevError::Einval);
+        }
+        let owner = Caller { uid: home.uid, gid: home.gid, groups: Vec::new() };
+        let mut additions = Vec::new();
+        let mut parent = 0;
+        while let Some(name) = components.next() {
+            if matches!(name, "." | "..") {
+                return Err(DevError::Einval);
+            }
+            let last = components.peek().is_none();
+            if let Some(node) = nodes.iter().find(|node| node.parent == Some(parent) && node.name == name) {
+                if !node.is_dir {
+                    return Err(DevError::Enotdir);
+                }
+                if last {
+                    if home.initialize {
+                        return Err(DevError::Eexists);
+                    }
+                    return Ok(additions);
+                }
+                parent = node.id;
+                continue;
+            }
+            let node = self.new_node(parent, name, true, 0o40755, Vec::new(), if last { &owner } else { root });
+            parent = node.id;
+            additions.push(node);
+        }
+        if home.initialize {
+            let lib = self.new_node(parent, "lib", true, 0o40755, Vec::new(), &owner);
+            let profile = self.new_node(lib.id, "profile", false, 0o100644, b"path=(. /bin)\n".to_vec(), &owner);
+            additions.extend([lib, profile]);
+        }
+        Ok(additions)
     }
 
     fn insert(&self, parent: u64, name: &str, is_dir: bool, perm: u32, data: Vec<u8>) -> u64 {
@@ -552,9 +679,7 @@ impl Dev for RootFsDev {
                 .map(|n| n.name.clone())
                 .collect();
             drop(nodes);
-            if let Some(path) = &ch.namespace_path {
-                names.extend(crate::vfs::mount_children(path));
-            }
+            names.extend(crate::vfs::mount_children(ch));
             names.sort();
             names.dedup();
             let mut text = String::new();

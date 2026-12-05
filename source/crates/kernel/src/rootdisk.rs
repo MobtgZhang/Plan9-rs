@@ -11,6 +11,8 @@ const SLOT_MAGIC: &[u8; 8] = b"P9SLOT1\0";
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_NODES: u64 = 16_384;
 const HASH_SEED: u64 = 0xcbf29ce484222325;
+const NODE_HEADER_BYTES: u64 = 11 * 8;
+const ACL_ENTRY_BYTES: u64 = 2 * 8;
 
 pub(crate) const MACHINE: u16 = if cfg!(target_arch = "x86_64") { 62 }
     else if cfg!(target_arch = "x86") { 3 }
@@ -189,7 +191,16 @@ fn hash_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
 }
 
 fn encode(stream: &mut Stream<'_>, nodes: &[RamNode]) -> Result<()> {
-    if nodes.len() as u64 > MAX_NODES {
+    if !(1..=MAX_NODES).contains(&(nodes.len() as u64)) {
+        return Err(Error::Enospace);
+    }
+    let length = nodes.iter().try_fold(8u64, |length, node| {
+        length.checked_add(NODE_HEADER_BYTES)?
+            .checked_add(node.name.len() as u64)?
+            .checked_add((node.acl.len() as u64).checked_mul(ACL_ENTRY_BYTES)?)?
+            .checked_add(node.data.len() as u64)
+    });
+    if !length.is_some_and(|length| length <= stream.limit) {
         return Err(Error::Enospace);
     }
     stream.put_word(nodes.len() as u64)?;
@@ -211,7 +222,7 @@ fn encode(stream: &mut Stream<'_>, nodes: &[RamNode]) -> Result<()> {
 
 fn decode(stream: &mut Stream<'_>) -> Result<Vec<RamNode>> {
     let count = stream.get_word()?;
-    if !(1..=MAX_NODES).contains(&count) || count > (stream.limit - 8) / 88 {
+    if !(1..=MAX_NODES).contains(&count) || count > (stream.limit - 8) / NODE_HEADER_BYTES {
         return Err(Error::Einval);
     }
     let mut nodes = Vec::<RamNode>::new();
@@ -227,15 +238,20 @@ fn decode(stream: &mut Stream<'_>) -> Result<Vec<RamNode>> {
             1 => true,
             _ => return Err(Error::Einval),
         };
-        let perm = stream.get_word()? as u32;
-        let uid = stream.get_word()? as u32;
-        let gid = stream.get_word()? as u32;
-        let atime = stream.get_word()? as u32;
-        let mtime = stream.get_word()? as u32;
+        let mut get_u32 = || u32::try_from(stream.get_word()?).map_err(|_| Error::Einval);
+        let perm = get_u32()?;
+        let uid = get_u32()?;
+        let gid = get_u32()?;
+        let atime = get_u32()?;
+        let mtime = get_u32()?;
         let name_size = stream.get_word()?;
         let acl_count = stream.get_word()?;
         let size = stream.get_word()?;
-        if id >= u64::MAX - 1 || !(1..=4096).contains(&name_size) || acl_count > (stream.limit - stream.offset) / 16
+        let record_size = acl_count.checked_mul(ACL_ENTRY_BYTES)
+            .and_then(|bytes| bytes.checked_add(name_size))
+            .and_then(|bytes| bytes.checked_add(size));
+        if id >= u64::MAX - 1 || !(1..=4096).contains(&name_size)
+            || !record_size.is_some_and(|bytes| bytes <= stream.limit - stream.offset)
             || (is_dir && size != 0) || (index != 0 && (id == 0 || parent.is_none()))
         {
             return Err(Error::Einval);
@@ -251,8 +267,8 @@ fn decode(stream: &mut Stream<'_>) -> Result<Vec<RamNode>> {
         let mut acl = Vec::new();
         acl.try_reserve_exact(acl_count as usize).map_err(|_| Error::Enomem)?;
         for _ in 0..acl_count {
-            let entry_uid = stream.get_word()? as u32;
-            let bits = stream.get_word()? as u32;
+            let entry_uid = u32::try_from(stream.get_word()?).map_err(|_| Error::Einval)?;
+            let bits = u32::try_from(stream.get_word()?).map_err(|_| Error::Einval)?;
             acl.push(AclEntry { uid: entry_uid, bits });
         }
         let data = stream.get_bytes(size)?;

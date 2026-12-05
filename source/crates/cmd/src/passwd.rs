@@ -63,7 +63,11 @@ pub struct GroupInfo {
 
 impl GroupInfo {
     const fn empty() -> Self {
-        Self { name: [0u8; 32], name_len: 0, gid: 0 }
+        Self {
+            name: [0u8; 32],
+            name_len: 0,
+            gid: 0,
+        }
     }
 
     pub fn name_str(&self) -> &str {
@@ -71,7 +75,39 @@ impl GroupInfo {
     }
 }
 
-const MAX_RECORDS: usize = 64;
+pub(crate) fn account_record(
+    name: &str,
+    uid: u32,
+    gid: u32,
+    comment: &str,
+    home: &str,
+    shell: &str,
+) -> Option<[u8; 384]> {
+    let mut uid_buffer = [0; 10];
+    let mut gid_buffer = [0; 10];
+    let fields = [
+        name,
+        "x",
+        crate::utoa(uid as u64, &mut uid_buffer),
+        crate::utoa(gid as u64, &mut gid_buffer),
+        comment,
+        home,
+        shell,
+    ];
+    let mut record = [0; 384];
+    let mut offset = 0;
+    for (index, field) in fields.into_iter().enumerate() {
+        if field.contains(['\0', ':', '\n', '\r']) || offset + field.len() >= record.len() {
+            return None;
+        }
+        if index != 0 {
+            record[offset - 1] = b':';
+        }
+        record[offset..offset + field.len()].copy_from_slice(field.as_bytes());
+        offset += field.len() + 1;
+    }
+    Some(record)
+}
 
 fn copy_into(dst: &mut [u8], src: &[u8]) -> usize {
     let n = src.len().min(dst.len());
@@ -79,162 +115,148 @@ fn copy_into(dst: &mut [u8], src: &[u8]) -> usize {
     n
 }
 
-/// Read the whole of `path` into `buf`, returning the number of bytes.
-pub fn read_all(path: &str, buf: &mut [u8]) -> usize {
+pub(crate) fn parse_id(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+pub(crate) fn resolve_gid(text: &str) -> Option<u32> {
+    parse_id(text).or_else(|| lookup_group(text).map(|group| group.gid))
+}
+
+fn parse_user(line: &[u8]) -> Option<UserInfo> {
+    let text = core::str::from_utf8(line).ok()?.trim_end_matches('\r');
+    let mut fields = text.split(':');
+    let name = fields.next()?;
+    fields.next()?;
+    let uid = parse_id(fields.next()?)?;
+    let gid = parse_id(fields.next()?)?;
+    let gecos = fields.next()?;
+    let home = fields.next()?;
+    let shell = fields.next()?;
+    let mut user = UserInfo::empty();
+    if name.is_empty()
+        || text.trim_start().starts_with('#')
+        || fields.next().is_some()
+        || name.len() > user.name.len()
+        || gecos.len() > user.gecos.len()
+        || home.len() > user.home.len()
+        || shell.len() > user.shell.len()
+    {
+        return None;
+    }
+    user.name_len = copy_into(&mut user.name, name.as_bytes());
+    user.uid = uid;
+    user.gid = gid;
+    user.gecos_len = copy_into(&mut user.gecos, gecos.as_bytes());
+    user.home_len = copy_into(&mut user.home, home.as_bytes());
+    user.shell_len = copy_into(&mut user.shell, shell.as_bytes());
+    Some(user)
+}
+
+fn parse_group(line: &[u8], complete: bool) -> Option<GroupInfo> {
+    let mut fields = line.splitn(4, |&byte| byte == b':');
+    let name = core::str::from_utf8(fields.next()?).ok()?.trim_start();
+    fields.next()?;
+    let gid = core::str::from_utf8(fields.next()?)
+        .ok()?
+        .trim_end_matches('\r');
+    let mut group = GroupInfo::empty();
+    if name.is_empty()
+        || name.starts_with('#')
+        || name.len() > group.name.len()
+        || (!complete && fields.next().is_none())
+    {
+        return None;
+    }
+    group.gid = parse_id(gid)?;
+    group.name_len = copy_into(&mut group.name, name.as_bytes());
+    Some(group)
+}
+
+fn find_record<T>(path: &str, mut match_line: impl FnMut(&[u8], bool) -> Option<T>) -> Option<T> {
     let cs = crate::syscall::make_cstr(path);
     let fd = crate::syscall::open(cs.as_ptr(), crate::syscall::OREAD);
     if fd < 0 {
-        return 0;
-    }
-    let mut total = 0usize;
-    while total < buf.len() {
-        let n = crate::syscall::read(fd, unsafe { buf.as_mut_ptr().add(total) }, buf.len() - total);
-        if n <= 0 {
-            break;
-        }
-        total += n as usize;
-    }
-    crate::syscall::close(fd);
-    total
-}
-
-fn split(line: &[u8]) -> [&[u8]; 7] {
-    let mut out: [&[u8]; 7] = [b""; 7];
-    let mut idx = 0usize;
-    let mut start = 0usize;
-    for i in 0..=line.len() {
-        if i == line.len() || line[i] == b':' {
-            if idx < 7 {
-                out[idx] = &line[start..i];
-                idx += 1;
-            }
-            start = i + 1;
-        }
-    }
-    out
-}
-
-fn parse_u32(b: &[u8]) -> Option<u32> {
-    if b.is_empty() {
         return None;
     }
-    let mut v = 0u32;
-    for &c in b {
-        if !c.is_ascii_digit() {
-            return None;
+    let mut chunk = [0; 512];
+    let mut line = [0; 384];
+    let mut length = 0;
+    let mut complete = true;
+    let result = 'read: loop {
+        let count = crate::syscall::read(fd, chunk.as_mut_ptr(), chunk.len());
+        if count <= 0 {
+            break (count == 0 && length != 0)
+                .then(|| match_line(&line[..length], complete))
+                .flatten();
         }
-        v = v.checked_mul(10)?.checked_add((c - b'0') as u32)?;
-    }
-    Some(v)
-}
-
-/// Parse `/etc/passwd` into `out`, returning the number of records.
-pub fn parse_users(text: &[u8], out: &mut [UserInfo; MAX_RECORDS]) -> usize {
-    let mut n = 0usize;
-    for line in text.split(|&b| b == b'\n') {
-        let line = trim(line);
-        if line.is_empty() || line[0] == b'#' {
-            continue;
+        for &byte in &chunk[..count as usize] {
+            if byte == b'\n' {
+                if let Some(record) = match_line(&line[..length], complete) {
+                    break 'read Some(record);
+                }
+                length = 0;
+                complete = true;
+            } else if length < line.len() {
+                line[length] = byte;
+                length += 1;
+            } else {
+                complete = false;
+            }
         }
-        let f = split(line);
-        let uid = match parse_u32(f[2]) {
-            Some(v) => v,
-            None => continue,
-        };
-        let gid = parse_u32(f[3]).unwrap_or(0);
-        if n >= MAX_RECORDS {
-            break;
-        }
-        let mut u = UserInfo::empty();
-        u.name_len = copy_into(&mut u.name, f[0]);
-        u.uid = uid;
-        u.gid = gid;
-        u.gecos_len = copy_into(&mut u.gecos, f[4]);
-        u.home_len = copy_into(&mut u.home, f[5]);
-        u.shell_len = copy_into(&mut u.shell, f[6]);
-        out[n] = u;
-        n += 1;
-    }
-    n
-}
-
-/// Parse `/etc/group` into `out`, returning the number of records.
-pub fn parse_groups(text: &[u8], out: &mut [GroupInfo; MAX_RECORDS]) -> usize {
-    let mut n = 0usize;
-    for line in text.split(|&b| b == b'\n') {
-        let line = trim(line);
-        if line.is_empty() || line[0] == b'#' {
-            continue;
-        }
-        let f = split(line);
-        let gid = match parse_u32(f[2]) {
-            Some(v) => v,
-            None => continue,
-        };
-        if n >= MAX_RECORDS {
-            break;
-        }
-        let mut g = GroupInfo::empty();
-        g.name_len = copy_into(&mut g.name, f[0]);
-        g.gid = gid;
-        out[n] = g;
-        n += 1;
-    }
-    n
-}
-
-fn trim(mut b: &[u8]) -> &[u8] {
-    while let Some((&c, rest)) = b.split_first() {
-        if c == b' ' || c == b'\t' || c == b'\r' {
-            b = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&c, rest)) = b.split_last() {
-        if c == b' ' || c == b'\t' || c == b'\r' {
-            b = rest;
-        } else {
-            break;
-        }
-    }
-    b
+    };
+    crate::syscall::close(fd);
+    result
 }
 
 /// Look a user up by login name.
 pub fn lookup_name(name: &str) -> Option<UserInfo> {
-    let mut text = [0u8; 4096];
-    let n = read_all("/etc/passwd", &mut text);
-    let mut users = [UserInfo::empty(); MAX_RECORDS];
-    let count = parse_users(&text[..n], &mut users);
-    users[..count].iter().copied().find(|u| u.name_str() == name)
+    find_record("/etc/passwd", |line, complete| {
+        if !complete {
+            return None;
+        }
+        parse_user(line).filter(|user| user.name_str() == name)
+    })
 }
 
 /// Look a user up by uid.
 pub fn lookup_uid(uid: u32) -> Option<UserInfo> {
-    let mut text = [0u8; 4096];
-    let n = read_all("/etc/passwd", &mut text);
-    let mut users = [UserInfo::empty(); MAX_RECORDS];
-    let count = parse_users(&text[..n], &mut users);
-    users[..count].iter().copied().find(|u| u.uid == uid)
+    find_record("/etc/passwd", |line, complete| {
+        if !complete {
+            return None;
+        }
+        parse_user(line).filter(|user| user.uid == uid)
+    })
 }
 
 /// Look a group up by name.
 pub fn lookup_group(name: &str) -> Option<GroupInfo> {
-    let mut text = [0u8; 4096];
-    let n = read_all("/etc/group", &mut text);
-    let mut groups = [GroupInfo::empty(); MAX_RECORDS];
-    let count = parse_groups(&text[..n], &mut groups);
-    groups[..count].iter().copied().find(|g| g.name_str() == name)
+    find_record("/etc/group", |line, complete| {
+        parse_group(line, complete).filter(|group| group.name_str() == name)
+    })
 }
 
 /// Look a group up by gid.
 pub fn lookup_gid(gid: u32) -> Option<GroupInfo> {
-    let mut text = [0u8; 4096];
-    let n = read_all("/etc/group", &mut text);
-    let mut groups = [GroupInfo::empty(); MAX_RECORDS];
-    let count = parse_groups(&text[..n], &mut groups);
-    groups[..count].iter().copied().find(|g| g.gid == gid)
+    find_record("/etc/group", |line, complete| {
+        parse_group(line, complete).filter(|group| group.gid == gid)
+    })
+}
+
+pub(crate) fn report_error(command: &str) -> i32 {
+    let mut message = [0; 128];
+    crate::syscall::errstr(&mut message);
+    let end = message
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(message.len());
+    crate::out_str(command);
+    crate::out_str(": ");
+    crate::outln(core::str::from_utf8(&message[..end]).unwrap_or("database update failed"));
+    1
 }
 
 /// Render an integer as decimal into `buf`, returning the slice.

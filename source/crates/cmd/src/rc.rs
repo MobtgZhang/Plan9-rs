@@ -45,7 +45,7 @@ const COMMANDS: &[&str] = &[
     "basename", "bind", "cat", "chmod", "chown", "clear", "cmp", "cp", "cut", "date",
     "dc", "diff", "dirname", "du", "echo", "ed", "env", "expr", "false", "fortune",
     "grep", "group", "head", "hostname", "id", "ipconfig", "kill", "ln", "ls",
-    "mkdir", "more", "mount", "mv", "netcat", "nl", "passwd", "ping", "printf", "ps", "pwd",
+    "mkdir", "more", "mount", "mv", "netcat", "newns", "nl", "passwd", "ping", "plumb", "printf", "ps", "pwd",
     "rc", "rm", "rmdir", "seq", "sleep", "snap", "snoopy", "sort", "stat", "su", "tail", "tee",
     "test", "time", "touch", "tr", "traceroute", "true", "tty", "uname", "uniq", "units",
     "unmount", "uptime", "useradd", "usermod", "wc", "who", "whoami", "yes",
@@ -537,16 +537,38 @@ impl Shell {
         }
         match program.as_str() {
             "." => {
-                let script = args.first().ok_or("usage: . file [args]")?;
+                let interactive = args.first().is_some_and(|arg| arg == "-i");
+                let args = &args[usize::from(interactive)..];
+                let script = args.first().ok_or("usage: . [-i] file [args]")?;
+                let fd = command_paths(script).into_iter().find_map(|candidate| {
+                    let path = c_string(candidate).ok()?;
+                    let fd = syscall::open(path.as_ptr(), syscall::OREAD | syscall::OCEXEC);
+                    (fd >= 0).then_some(fd)
+                }).ok_or("cannot read script")?;
+                let old_zero = core::mem::replace(&mut self.zero, script.clone());
                 let old = core::mem::replace(&mut self.args, args[1..].to_vec());
-                let result = self.source(script, false);
+                let result = self.run_command_fd(fd, interactive);
+                syscall::close(fd);
                 self.args = old;
+                self.zero = old_zero;
                 result
             }
             "cd" => {
-                let destination = args.first().cloned().or_else(|| self.variable("home").into_iter().next()).ok_or("no home directory")?;
-                let path = c_string(destination)?;
-                if syscall::chdir(path.as_ptr()) < 0 { Err("can't cd") } else { Ok(String::new()) }
+                let candidates = match args {
+                    [] => vec![(self.variable("home").into_iter().next().ok_or("no home directory")?, false)],
+                    [directory] => search_paths(directory, self.variable("cdpath")),
+                    _ => return Err("usage: cd [directory]"),
+                };
+                for (candidate, report_path) in candidates {
+                    let path = c_string(candidate.clone())?;
+                    if syscall::chdir(path.as_ptr()) >= 0 {
+                        if report_path {
+                            syscall::write_all(2, format!("{candidate}\n").as_bytes());
+                        }
+                        return Ok(String::new());
+                    }
+                }
+                Err("can't cd")
             }
             "exit" => syscall::exits(&self.exit_status(args.first().unwrap_or(&self.status).clone())),
             "shift" => {
@@ -835,7 +857,7 @@ impl Shell {
 
     fn evaluate(&mut self, source: &str) -> Result<String> {
         let mut input = source.as_bytes();
-        self.run_input(|output| {
+        self.run_input(false, |output| {
             let count = input.len().min(output.len());
             output[..count].copy_from_slice(&input[..count]);
             input = &input[count..];
@@ -843,13 +865,18 @@ impl Shell {
         })
     }
 
-    fn run_input(&mut self, mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<String> {
+    fn run_input(&mut self, interactive: bool, mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<String> {
         let previous_condition = self.condition.take();
         let result = (|| {
             let mut source = Vec::new();
             let mut buffer = [0; 512];
             let mut status = self.status.clone();
+            let mut prompt = interactive;
             loop {
+                if prompt {
+                    input_prompt(!source.is_empty());
+                    prompt = false;
+                }
                 let count = read(&mut buffer)?;
                 if count == 0 {
                     if source.is_empty() {
@@ -861,12 +888,17 @@ impl Shell {
                     return self.execute_input(&source)?.ok_or("incomplete command");
                 }
                 for line in buffer[..count].split_inclusive(|byte| *byte == b'\n') {
+                    if prompt {
+                        input_prompt(!source.is_empty());
+                        prompt = false;
+                    }
                     self.append_input(&mut source, line)?;
                     if line.ends_with(b"\n") {
                         if let Some(result) = self.execute_input(&source)? {
                             status = result;
                             source.clear();
                         }
+                        prompt = interactive;
                     }
                 }
             }
@@ -901,7 +933,11 @@ impl Shell {
     }
 
     fn run_fd(&mut self, fd: i64) -> Result<String> {
-        self.run_input(|output| {
+        self.run_command_fd(fd, false)
+    }
+
+    fn run_command_fd(&mut self, fd: i64, interactive: bool) -> Result<String> {
+        self.run_input(interactive, |output| {
             usize::try_from(syscall::read(fd, output.as_mut_ptr(), output.len())).map_err(|_| "read failed")
         })
     }
@@ -953,6 +989,11 @@ use alloc::string::ToString;
 
 fn report(error: &str) {
     syscall::write_all(2, format!("rc: {error}\n").as_bytes());
+}
+
+fn input_prompt(continued: bool) {
+    let prompt = read_env("prompt").and_then(|values| values.get(usize::from(continued)).cloned());
+    syscall::write_all(2, prompt.as_deref().unwrap_or(if continued { "\t" } else { "% " }).as_bytes());
 }
 
 fn quote(word: &str) -> String {
@@ -1061,11 +1102,19 @@ fn exec(words: &[String]) -> Result<String> {
 }
 
 fn command_paths(program: &str) -> Vec<String> {
-    if ["/", "./", "../", "#"].iter().any(|prefix| program.starts_with(prefix)) {
-        return vec![String::from(program)];
+    let path = read_env("path").unwrap_or_else(|| vec![String::from("."), String::from("/bin")]);
+    search_paths(program, path).into_iter().map(|(candidate, _)| candidate).collect()
+}
+
+fn search_paths(name: &str, paths: Vec<String>) -> Vec<(String, bool)> {
+    if paths.is_empty() || matches!(name, "" | "." | "..")
+        || ["/", "./", "../", "#"].iter().any(|prefix| name.starts_with(prefix))
+    {
+        return vec![(String::from(name), false)];
     }
-    read_env("path").unwrap_or_else(|| vec![String::from("."), String::from("/bin")])
-        .into_iter().map(|dir| if dir.is_empty() { String::from(program) } else { format!("{dir}/{program}") }).collect()
+    paths.into_iter().map(|dir| {
+        if dir.is_empty() { (String::from(name), false) } else { (format!("{dir}/{name}"), dir != ".") }
+    }).collect()
 }
 
 fn matches(pattern: &Value, text: &str) -> bool {
