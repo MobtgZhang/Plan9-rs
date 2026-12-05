@@ -29,12 +29,12 @@
 //! let iv = [0u8; 16];  // Initialization vector
 //! let plaintext = b"Hello, World!";
 //!
-//! let cipher = AesCbc::new::<Aes256>(&key, &iv);
+//! let cipher = AesCbc::<Aes256>::new(&key, &iv).unwrap();
 //! let ciphertext = cipher.encrypt(plaintext);
 //! let decrypted = cipher.decrypt(&ciphertext).unwrap();
+//! assert_eq!(decrypted, plaintext);
 //! ```
 
-use alloc::vec;
 use alloc::vec::Vec;
 use crate::SecurityError;
 
@@ -192,12 +192,11 @@ impl<A> AesCbc<A> {
         );
         
         let mut prev_block = self.iv;
-        let mut remaining = plaintext;
-        
-        while !remaining.is_empty() {
+        let mut chunks = plaintext.chunks_exact(AES_BLOCK_SIZE);
+
+        for chunk in &mut chunks {
             let mut block = [0u8; AES_BLOCK_SIZE];
-            let to_copy = remaining.len().min(AES_BLOCK_SIZE);
-            block[..to_copy].copy_from_slice(&remaining[..to_copy]);
+            block.copy_from_slice(chunk);
             
             // XOR with previous ciphertext (or IV)
             for (i, byte) in block.iter_mut().enumerate() {
@@ -209,17 +208,15 @@ impl<A> AesCbc<A> {
             prev_block.copy_from_slice(&encrypted);
             result.extend_from_slice(&encrypted);
             
-            remaining = &remaining[to_copy..];
         }
-        
-        // Add PKCS7 padding
-        let pad_len = AES_BLOCK_SIZE - (plaintext.len() % AES_BLOCK_SIZE);
-        let pad = vec![pad_len as u8; pad_len];
-        for (i, byte) in pad.iter().enumerate() {
-            prev_block[i] ^= *byte;
+
+        let tail = chunks.remainder();
+        let mut block = [(AES_BLOCK_SIZE - tail.len()) as u8; AES_BLOCK_SIZE];
+        block[..tail.len()].copy_from_slice(tail);
+        for (byte, previous) in block.iter_mut().zip(prev_block) {
+            *byte ^= previous;
         }
-        let encrypted_pad = self.encrypt_block(&prev_block);
-        result.extend_from_slice(&encrypted_pad);
+        result.extend_from_slice(&self.encrypt_block(&block));
         
         result
     }
@@ -248,22 +245,10 @@ impl<A> AesCbc<A> {
             }
             
             prev_block.copy_from_slice(chunk);
-            
-            // Don't add padding to last block yet
-            if chunk.len() == AES_BLOCK_SIZE && chunk == &ciphertext[ciphertext.len() - AES_BLOCK_SIZE..] {
-                // This is the last block - remove padding
-                if let Some(&pad_len) = decrypted.last() {
-                    if pad_len as usize <= AES_BLOCK_SIZE {
-                        let actual_len = decrypted.len() - pad_len as usize;
-                        result.extend_from_slice(&decrypted[..actual_len]);
-                        return Ok(result);
-                    }
-                }
-            }
-            
             result.extend_from_slice(&decrypted);
         }
-        
+
+        crate::strip_pkcs7(&mut result, AES_BLOCK_SIZE)?;
         Ok(result)
     }
 

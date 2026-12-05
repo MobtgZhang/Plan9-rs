@@ -48,6 +48,7 @@ impl MD4 {
 
     /// Update the hasher with data
     pub fn update(&mut self, data: &[u8]) {
+        self.count = self.count.wrapping_add(data.len() as u64);
         for &byte in data {
             self.buffer[self.buffer_len] = byte;
             self.buffer_len += 1;
@@ -101,210 +102,48 @@ impl MD4 {
         self.buffer_len = len;
     }
 
-    /// Internal finalize
     fn finalize_internal(&mut self) {
-        // Padding: always start with 0x80
-        let pad_byte: u8 = 0x80;
-        self.buffer[self.buffer_len] = pad_byte;
+        let bits = self.count.wrapping_mul(8);
+        self.buffer[self.buffer_len] = 0x80;
         self.buffer_len += 1;
-
-        // Pad with zeros until we have 8 bytes left for length
-        while self.buffer_len < 64 {
-            if self.buffer_len == 64 - 8 {
-                break;
-            }
-            self.buffer[self.buffer_len] = 0;
-            self.buffer_len += 1;
+        self.buffer[self.buffer_len..].fill(0);
+        if self.buffer_len > 56 {
+            self.process_block();
+            self.buffer.fill(0);
         }
-
-        // Append length in bits as 64-bit little-endian
-        let total_bits = self.count.wrapping_mul(8);
-        for i in 0..8 {
-            self.buffer[56 + i] = (total_bits >> (i * 8)) as u8;
-        }
-
-        // Process the padded block
+        self.buffer[56..].copy_from_slice(&bits.to_le_bytes());
         self.process_block();
     }
 
-    /// Process a 64-byte block
     fn process_block(&mut self) {
-        #[inline]
-        fn f(x: u32, y: u32, z: u32) -> u32 {
-            (x & y) | (!x & z)
+        const WORD_ORDER: [[usize; 16]; 3] = [
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15],
+            [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15],
+        ];
+        const ROTATIONS: [[u32; 4]; 3] = [[3, 7, 11, 19], [3, 5, 9, 13], [3, 9, 11, 15]];
+        const CONSTANTS: [u32; 3] = [0, 0x5a827999, 0x6ed9eba1];
+        let mut words = [0u32; 16];
+        for (word, bytes) in words.iter_mut().zip(self.buffer.chunks_exact(4)) {
+            *word = u32::from_le_bytes(bytes.try_into().unwrap());
         }
 
-        #[inline]
-        fn g(x: u32, y: u32, z: u32) -> u32 {
-            (x & y) | (x & z) | (y & z)
-        }
-
-        #[inline]
-        fn h(x: u32, y: u32, z: u32) -> u32 {
-            x ^ y ^ z
-        }
-
-        #[inline]
-        fn rotate_left(x: u32, n: u32) -> u32 {
-            (x << n) | (x >> (32 - n))
-        }
-
-        // Parse message block into 16 32-bit words (little-endian)
-        let mut x = [0u32; 16];
-        for (i, chunk) in self.buffer.chunks(4).enumerate() {
-            x[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        }
-
-        let mut a = self.state[0];
-        let mut b = self.state[1];
-        let mut c = self.state[2];
-        let mut d = self.state[3];
-
-        // Round 1 - uses F function
-        // [ABCD  0-3]  [DABC  4-7]  [CDAB  8-11] [BCDA 12-15]
-        let r1: [u32; 16] = [3, 7, 11, 19, 3, 7, 11, 19, 3, 7, 11, 19, 3, 7, 11, 19];
-
-        for i in 0..16 {
-            let (ndx_a, _ndx_b, _ndx_c, _ndx_d) = match i & 3 {
-                0 => (0, 1, 2, 3),
-                1 => (3, 0, 1, 2),
-                2 => (2, 3, 0, 1),
-                3 => (1, 2, 3, 0),
-                _ => unreachable!(),
-            };
-
-            let (na, nb, nc, nd) = match ndx_a {
-                0 => (a, b, c, d),
-                1 => (d, a, b, c),
-                2 => (c, d, a, b),
-                3 => (b, c, d, a),
-                _ => unreachable!(),
-            };
-
-            let idx_x = i;
-            let temp = na.wrapping_add(f(nb, nc, nd)).wrapping_add(x[idx_x]);
-            let temp = rotate_left(temp, r1[i]);
-
-            match ndx_a {
-                0 => {
-                    a = nb.wrapping_add(temp);
-                }
-                1 => {
-                    b = nc.wrapping_add(temp);
-                }
-                2 => {
-                    c = nd.wrapping_add(temp);
-                }
-                3 => {
-                    d = na.wrapping_add(temp);
-                }
-                _ => unreachable!(),
+        let [mut first, mut second, mut third, mut fourth] = self.state;
+        for round in 0..3 {
+            for (step, word) in WORD_ORDER[round].iter().enumerate() {
+                let mix = match round {
+                    0 => (second & third) | (!second & fourth),
+                    1 => (second & third) | (second & fourth) | (third & fourth),
+                    _ => second ^ third ^ fourth,
+                };
+                let next = first.wrapping_add(mix).wrapping_add(words[*word])
+                    .wrapping_add(CONSTANTS[round]).rotate_left(ROTATIONS[round][step % 4]);
+                (first, second, third, fourth) = (fourth, next, second, third);
             }
         }
-
-        // Round 2 - uses G function
-        // [ABCD  0-3]  [DABC  4-7]  [CDAB  8-11] [BCDA 12-15]
-        let r2: [u32; 16] = [3, 5, 9, 13, 3, 5, 9, 13, 3, 5, 9, 13, 3, 5, 9, 13];
-        // Round 2 indices: [0, 4, 8, 12], [1, 5, 9, 13], [2, 6, 10, 14], [3, 7, 11, 15]
-        let g_idx: [usize; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
-
-        for i in 0..16 {
-            let (ndx_a, _ndx_b, _ndx_c, _ndx_d) = match i & 3 {
-                0 => (0, 1, 2, 3),
-                1 => (3, 0, 1, 2),
-                2 => (2, 3, 0, 1),
-                3 => (1, 2, 3, 0),
-                _ => unreachable!(),
-            };
-
-            let (na, nb, nc, nd) = match ndx_a {
-                0 => (a, b, c, d),
-                1 => (d, a, b, c),
-                2 => (c, d, a, b),
-                3 => (b, c, d, a),
-                _ => unreachable!(),
-            };
-
-            let idx_x = g_idx[i];
-            let k_val: u32 = 0x5A827999; // sqrt(2) * 2^30
-            let temp = na
-                .wrapping_add(g(nb, nc, nd))
-                .wrapping_add(x[idx_x])
-                .wrapping_add(k_val);
-            let temp = rotate_left(temp, r2[i]);
-
-            match ndx_a {
-                0 => {
-                    a = nb.wrapping_add(temp);
-                }
-                1 => {
-                    b = nc.wrapping_add(temp);
-                }
-                2 => {
-                    c = nd.wrapping_add(temp);
-                }
-                3 => {
-                    d = na.wrapping_add(temp);
-                }
-                _ => unreachable!(),
-            }
+        for (word, update) in self.state.iter_mut().zip([first, second, third, fourth]) {
+            *word = word.wrapping_add(update);
         }
-
-        // Round 3 - uses H function
-        // [ABCD  0-3]  [DABC  4-7]  [CDAB  8-11] [BCDA 12-15]
-        let r3: [u32; 16] = [3, 9, 11, 15, 3, 9, 11, 15, 3, 9, 11, 15, 3, 9, 11, 15];
-        // Round 3 indices: [0, 8, 4, 12], [2, 10, 6, 14], [1, 9, 5, 13], [3, 11, 7, 15]
-        let h_idx: [usize; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
-
-        for i in 0..16 {
-            let (ndx_a, _ndx_b, _ndx_c, _ndx_d) = match i & 3 {
-                0 => (0, 1, 2, 3),
-                1 => (3, 0, 1, 2),
-                2 => (2, 3, 0, 1),
-                3 => (1, 2, 3, 0),
-                _ => unreachable!(),
-            };
-
-            let (na, nb, nc, nd) = match ndx_a {
-                0 => (a, b, c, d),
-                1 => (d, a, b, c),
-                2 => (c, d, a, b),
-                3 => (b, c, d, a),
-                _ => unreachable!(),
-            };
-
-            let idx_x = h_idx[i];
-            let k_val: u32 = 0x6ED9EBA1; // sqrt(3) * 2^30
-            let temp = na
-                .wrapping_add(h(nb, nc, nd))
-                .wrapping_add(x[idx_x])
-                .wrapping_add(k_val);
-            let temp = rotate_left(temp, r3[i]);
-
-            match ndx_a {
-                0 => {
-                    a = nb.wrapping_add(temp);
-                }
-                1 => {
-                    b = nc.wrapping_add(temp);
-                }
-                2 => {
-                    c = nd.wrapping_add(temp);
-                }
-                3 => {
-                    d = na.wrapping_add(temp);
-                }
-                _ => unreachable!(),
-            }
-        }
-
-        // Add to current state
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-
-        self.count += 64;
     }
 }
 

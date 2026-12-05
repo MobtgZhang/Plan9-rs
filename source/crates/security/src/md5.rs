@@ -97,27 +97,16 @@ impl MD5 {
 
     /// Internal finalize
     fn finalize_internal(&mut self) {
-        // Padding
-        let pad_byte: u8 = 0x80;
-        self.buffer[self.buffer_len] = pad_byte;
+        let total_bits = self.count.wrapping_add(self.buffer_len as u64).wrapping_mul(8);
+        self.buffer[self.buffer_len] = 0x80;
         self.buffer_len += 1;
-
-        // Pad with zeros until we have 8 bytes left for length
-        while self.buffer_len < 64 {
-            if self.buffer_len == 64 - 8 {
-                break;
-            }
-            self.buffer[self.buffer_len] = 0;
-            self.buffer_len += 1;
+        if self.buffer_len > 56 {
+            self.buffer[self.buffer_len..].fill(0);
+            self.process_block();
+            self.buffer_len = 0;
         }
-
-        // Append length in bits as 64-bit little-endian
-        let total_bits = self.count.wrapping_mul(8);
-        for i in 0..8 {
-            self.buffer[56 + i] = (total_bits >> (i * 8)) as u8;
-        }
-
-        // Process the padded block
+        self.buffer[self.buffer_len..56].fill(0);
+        self.buffer[56..].copy_from_slice(&total_bits.to_le_bytes());
         self.process_block();
     }
 
@@ -250,7 +239,29 @@ impl MD5 {
         self.state[2] = self.state[2].wrapping_add(c);
         self.state[3] = self.state[3].wrapping_add(d);
 
-        self.count += 64;
+        self.count = self.count.wrapping_add(64);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MD5;
+
+    #[test]
+    fn md5_length_and_padding_across_block_boundaries() {
+        for (size, expected) in [
+            (55, 0xc9ea3314b91c9fd4e38f9432064fd1f2u128),
+            (56, 0xe3c4dd21a9171fd39d208efa09bf7883),
+            (63, 0x65cecfb980d72fde57d175d6ec1c3f64),
+            (64, 0x3b5d3c7d207e37dceeedd301e35e2e58),
+            (65, 0x1ef5e829303a139ce967440e0cdca10c),
+        ] {
+            let mut hash = MD5::new();
+            for chunk in [0; 65][..size].chunks(7) {
+                hash.update(chunk);
+            }
+            assert_eq!(hash.finalize(), expected.to_be_bytes());
+        }
     }
 }
 

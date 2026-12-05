@@ -10,14 +10,14 @@ use plan9_security::bigint::BigInt;
 #[allow(deprecated)]
 use plan9_security::sha1;
 #[allow(deprecated)]
-use plan9_security::hmac::{hmac_sha1, hmac_sha256};
-use plan9_security::aes::{AesCbc, AES_BLOCK_SIZE};
+use plan9_security::hmac::hmac_sha256;
+use plan9_security::aes::{Aes256, AesCbc};
 use plan9_security::des::{TripleDes, DesCipher};
 #[allow(deprecated)]
 use plan9_security::rc4::Rc4;
 use plan9_security::chacha20::{chacha20_encrypt, poly1305_mac};
 use plan9_security::cmac::{cmac_aes, cmac_aes_256};
-use plan9_security::rsa::{RSAPublicKey, RSAKeyPair};
+use plan9_security::rsa::RSAKeyPair;
 use plan9_security::pem::{encode_pem, decode_pem, is_pem};
 use plan9_security::random;
 
@@ -29,19 +29,19 @@ fn test_bigint_arithmetic() {
     
     // Test addition
     let sum = a.add(&b);
-    assert_eq!(sum.to_u64().unwrap(), 19134);
+    assert_eq!(sum.to_u64(), 19134);
     
     // Test subtraction
     let diff = sum.sub(&b);
-    assert_eq!(diff.to_u64().unwrap(), 12345);
+    assert_eq!(diff.to_u64(), 12345);
     
     // Test multiplication
     let product = a.mul(&b);
-    assert_eq!(product.to_u64().unwrap(), 12345 * 6789);
+    assert_eq!(product.to_u64(), 12345 * 6789);
     
     // Test division
-    let quotient = product.div(&b).0;
-    assert_eq!(quotient.to_u64().unwrap(), 12345);
+    let quotient = product.div(&b);
+    assert_eq!(quotient.to_u64(), 12345);
 }
 
 /// Test SHA-1 hash
@@ -56,26 +56,6 @@ fn test_sha1() {
         0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e,
         0x25, 0x71, 0x78, 0x50, 0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d
     ]);
-}
-
-/// Test HMAC-SHA1
-#[test]
-fn test_hmac_sha1() {
-    let key = b"key";
-    let message = b"The quick brown fox jumps over the lazy dog";
-    
-    let mac = hmac_sha1(key, message);
-    
-    // HMAC-SHA1 should produce 20 bytes
-    assert_eq!(mac.len(), 20);
-    
-    // Verify with same input produces same output
-    let mac2 = hmac_sha1(key, message);
-    assert_eq!(mac, mac2);
-    
-    // Different input should produce different output
-    let mac3 = hmac_sha1(key, b"different message");
-    assert_ne!(mac, mac3);
 }
 
 /// Test HMAC-SHA256
@@ -101,10 +81,11 @@ fn test_aes_cbc() {
     let iv = [0u8; 16];
     
     let plaintext = b"Hello, AES World!";
-    let mut ciphertext = AesCbc::new(&key, &iv).unwrap().encrypt(plaintext).unwrap();
+    let cipher = AesCbc::<Aes256>::new(&key, &iv).unwrap();
+    let ciphertext = cipher.encrypt(plaintext);
     
     // Decrypt
-    let decrypted = AesCbc::new(&key, &iv).unwrap().decrypt(&ciphertext).unwrap();
+    let decrypted = cipher.decrypt(&ciphertext).unwrap();
     
     assert_eq!(&decrypted[..plaintext.len()], plaintext);
 }
@@ -138,7 +119,7 @@ fn test_3des_cbc() {
     let iv = [0u8; 8];
     
     let plaintext = b"Hello, 3DES World!";
-    let ciphertext = des3.encrypt_cbc(plaintext, &iv).unwrap();
+    let ciphertext = des3.encrypt_cbc(plaintext, &iv);
     
     // Decrypt
     let decrypted = des3.decrypt_cbc(&ciphertext, &iv).unwrap();
@@ -170,10 +151,10 @@ fn test_chacha20() {
     let nonce = [0u8; 12];
     
     let plaintext = b"Hello, ChaCha20!";
-    let ciphertext = chacha20_encrypt(&key, nonce, 1, plaintext);
+    let ciphertext = chacha20_encrypt(&key, &nonce, 1, plaintext);
     
     // Decrypt by XORing again with same keystream
-    let decrypted = chacha20_encrypt(&key, nonce, 1, &ciphertext);
+    let decrypted = chacha20_encrypt(&key, &nonce, 1, &ciphertext);
     
     assert_eq!(&decrypted[..], plaintext);
 }
@@ -226,7 +207,7 @@ fn test_cmac_aes_256() {
 #[test]
 fn test_rsa() {
     // Generate RSA key pair (use small size for faster tests)
-    let keypair = RSAKeyPair::generate(512, 65537);
+    let (keypair, public) = RSAKeyPair::generate(512, 65537);
     
     let message = b"Hello, RSA World!";
     
@@ -242,23 +223,23 @@ fn test_rsa() {
     let signature = keypair.sign(message);
     
     // Verify signature with public key
-    let valid = keypair.public.verify(message, &signature);
+    let valid = public.verify(message, &signature);
     assert!(valid);
 }
 
 /// Test RSA signing and verification
 #[test]
 fn test_rsa_sign_verify() {
-    let keypair = RSAKeyPair::generate(512, 65537);
+    let (keypair, public) = RSAKeyPair::generate(512, 65537);
     
     let message = b"Test message for signing";
     let signature = keypair.sign(message);
     
     // Valid signature should verify
-    assert!(keypair.public.verify(message, &signature));
+    assert!(public.verify(message, &signature));
     
     // Invalid message should not verify
-    assert!(!keypair.public.verify(b"tampered message", &signature));
+    assert!(!public.verify(b"tampered message", &signature));
 }
 
 /// Test PEM encoding/decoding
@@ -305,14 +286,14 @@ fn test_bigint_modular() {
     let modulus = BigInt::from_u64(1000);
     
     let result = base.mod_exp(&exp, &modulus);
-    assert_eq!(result.to_u64().unwrap(), 24);
+    assert_eq!(result.to_u64(), 24);
     
     // Test modular inverse: 3 * 5 = 15, 15 mod 7 = 1, so 3^-1 mod 7 = 5
     let a = BigInt::from_u64(3);
     let m = BigInt::from_u64(7);
     let inv = a.mod_inverse(&m).unwrap();
     let product = a.mul(&inv).modulo(&m);
-    assert_eq!(product.to_u64().unwrap(), 1);
+    assert_eq!(product.to_u64(), 1);
 }
 
 /// Test BigInt byte conversion

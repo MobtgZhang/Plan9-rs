@@ -192,6 +192,7 @@ fn program_mmu_config() {
 
 /// Write the TTBR roots and enable the MMU.
 fn enable_mmu() {
+    const SCTLR_SPAN: u64 = 1 << 23;
     unsafe {
         core::arch::asm!(
             // TTBR0 = boot root (identity), TTBR1 = direct map root.
@@ -202,12 +203,20 @@ fn enable_mmu() {
             "orr x9, x9, #(1 << 0)",   // M  — MMU enable
             "orr x9, x9, #(1 << 2)",   // C  — D-cache
             "orr x9, x9, #(1 << 12)",  // I  — I-cache
+            "bic x9, x9, {span}",
             "msr sctlr_el1, x9",
             "isb",
             t0 = in(reg) (&raw mut BOOT_ROOT as *mut RootTable as u64),
             t1 = in(reg) (&raw mut TTBR1_ROOT as *mut RootTable as u64),
+            span = const SCTLR_SPAN,
+            out("x9") _,
             options(nostack)
         );
+        let features: u64;
+        core::arch::asm!("mrs {features}, ID_AA64MMFR1_EL1", features = out(reg) features, options(nomem, nostack, preserves_flags));
+        if (features >> 20) & 0xf != 0 {
+            core::arch::asm!(".arch_extension pan", "msr pan, #1", options(nostack, preserves_flags));
+        }
     }
 }
 

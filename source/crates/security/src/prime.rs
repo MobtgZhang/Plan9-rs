@@ -12,11 +12,12 @@
 //! ## Usage
 //!
 //! ```rust
-//! use plan9_security::bigint::BigInt;
 //! use plan9_security::prime::{generate_prime, generate_safe_prime};
 //!
-//! let prime = generate_prime(1024);
-//! let safe_prime = generate_safe_prime(1024);
+//! let prime = generate_prime(16, 20);
+//! let safe_prime = generate_safe_prime(16, 20);
+//! assert!(prime.is_probably_prime(20));
+//! assert!(safe_prime.shift_right(1).is_probably_prime(20));
 //! ```
 
 use crate::bigint::BigInt;
@@ -33,32 +34,16 @@ use crate::bigint::BigInt;
 ///
 /// A probable prime number
 pub fn generate_prime(bits: usize, accuracy: usize) -> BigInt {
+    assert!(bits >= 2, "a prime needs at least two bits");
     let accuracy = if accuracy == 0 { 20 } else { accuracy };
-    
-    // Generate random number with high and low bits set
-    let mut p = BigInt::from_random_bits(bits);
-    
-    // Ensure the number is odd (low bit set)
-    p = set_low_bit(&p);
-    
-    // Ensure the high bit is set
-    p = set_high_bit(&p, bits);
-    
-    // Keep incrementing until we find a prime
-    let mut counter = 0;
-    let two = BigInt::two();
-    
-    while !p.is_probably_prime(accuracy) {
-        p = p.add(&two); // p += 2
-        counter += 1;
-        
-        // Safety limit to prevent infinite loops (shouldn't happen in practice)
-        if counter > 10000 {
-            panic!("Prime generation timeout - too many iterations");
+    let high_bit = BigInt::one().shift_left(bits - 1);
+
+    loop {
+        let candidate = set_low_bit(&high_bit.add(&BigInt::from_random_bits(bits - 1)));
+        if candidate.is_probably_prime(accuracy) {
+            return candidate;
         }
     }
-    
-    p
 }
 
 /// Generate a random safe prime.
@@ -74,6 +59,7 @@ pub fn generate_prime(bits: usize, accuracy: usize) -> BigInt {
 ///
 /// A safe prime p = 2*q + 1 where q is also prime
 pub fn generate_safe_prime(bits: usize, accuracy: usize) -> BigInt {
+    assert!(bits >= 3, "a safe prime needs at least three bits");
     let accuracy = if accuracy == 0 { 20 } else { accuracy };
     
     let two = BigInt::two();
@@ -98,53 +84,51 @@ pub fn generate_safe_prime(bits: usize, accuracy: usize) -> BigInt {
     p
 }
 
-/// Generate a strong prime.
-/// A strong prime p has the property that:
-/// - (p-1)/2 is prime
-/// - (p+1)/2 is prime
+/// Generate a strong prime using Gordon's algorithm, as in Plan 9.
+/// Both p−1 and p+1 have large prime factors and the large prime factor
+/// of p−1 also has a large prime factor in its predecessor.
 ///
 /// Strong primes were historically recommended for RSA key generation,
 /// though modern guidance suggests this is not strictly necessary.
 ///
 /// # Arguments
 ///
-/// * `bits` - Number of bits in the prime
+/// * `bits` - Requested size, with a minimum of 64 bits
 /// * `accuracy` - Number of Miller-Rabin iterations
 ///
 /// # Returns
 ///
 /// A strong prime
 pub fn generate_strong_prime(bits: usize, accuracy: usize) -> BigInt {
+    let bits = bits.max(64);
     let accuracy = if accuracy == 0 { 20 } else { accuracy };
-    
-    let two = BigInt::two();
-    let mut p;
-    
+    let one = BigInt::one();
+    let minimum = one.shift_left(bits - 1);
     loop {
-        // Generate p where p-1 has a large prime factor
-        p = generate_prime(bits, accuracy);
-        
-        // Check if (p-1)/2 is prime
-        let p_minus_1_over_2 = p.sub(&BigInt::one()).div(&two);
-        if !p_minus_1_over_2.is_probably_prime(accuracy) {
-            continue;
+        let twice_factor = generate_prime(bits - bits / 2 - 16, accuracy).shift_left(1);
+        let mut predecessor_factor = twice_factor.shift_left(15).add(&one);
+        while !predecessor_factor.is_probably_prime(accuracy) {
+            predecessor_factor = predecessor_factor.add(&twice_factor);
         }
-        
-        // Check if (p+1)/2 is prime
-        let p_plus_1_over_2 = p.add(&BigInt::one()).div(&two);
-        if !p_plus_1_over_2.is_probably_prime(accuracy) {
-            continue;
+
+        let successor_factor = generate_prime(bits / 2 - 16, accuracy);
+        let inverse = successor_factor.mod_exp(&predecessor_factor.sub(&BigInt::two()), &predecessor_factor);
+        let step = predecessor_factor.mul(&successor_factor).shift_left(1);
+        let mut candidate = successor_factor.mul(&inverse).shift_left(1).sub(&one);
+        if candidate.cmp(&minimum) < 0 {
+            let steps = minimum.sub(&candidate).add(&step).sub(&one).div(&step);
+            candidate = candidate.add(&step.mul(&steps));
         }
-        
-        break;
+        while candidate.bit_length() == bits {
+            if candidate.is_probably_prime(accuracy) {
+                return candidate;
+            }
+            candidate = candidate.add(&step);
+        }
     }
-    
-    p
 }
 
-/// Generate a random number suitable for cryptographic use.
-/// This is a simple implementation that should be replaced
-/// with a proper CSPRNG in production.
+/// Generate a random number using the system-seeded CSPRNG.
 ///
 /// # Arguments
 ///
@@ -159,17 +143,17 @@ pub fn random_bigint(bits: usize) -> BigInt {
 
 /// Generate a random BigInt in the range [0, max)
 pub fn random_in_range(max: &BigInt) -> BigInt {
-    if max.is_zero() {
+    if max.is_zero() || max.is_negative() {
         return BigInt::zero();
     }
     
-    let bits = max.bit_length();
-    let mut result = BigInt::from_random_bits(bits + 64); // Extra bits for better distribution
-    
-    // Take modulo max to get in range [0, max)
-    result = result.modulo(max);
-    
-    result
+    let bits = max.sub(&BigInt::one()).bit_length();
+    loop {
+        let candidate = BigInt::from_random_bits(bits);
+        if candidate.cmp(max) < 0 {
+            return candidate;
+        }
+    }
 }
 
 /// Small prime sieve for pre-screening
@@ -204,14 +188,3 @@ fn set_low_bit(n: &BigInt) -> BigInt {
     }
 }
 
-/// Set the most significant bit to ensure correct bit length
-fn set_high_bit(n: &BigInt, bits: usize) -> BigInt {
-    let bit_len = n.bit_length();
-    if bit_len < bits {
-        let shift = bits - bit_len - 1;
-        let mask = BigInt::one().shift_left(shift);
-        n.add(&mask)
-    } else {
-        n.clone()
-    }
-}

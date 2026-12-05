@@ -84,8 +84,8 @@ impl Curve {
         .unwrap();
 
         let b = BigInt::from_str(
-            "4105836372655213686249031901974726816995138914051597691635229904779361912441",
-            10,
+            "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
+            16,
         )
         .unwrap();
 
@@ -97,8 +97,8 @@ impl Curve {
         .unwrap();
 
         let gy = BigInt::from_str(
-            "36134250986727981161569856365915032957016727630578148928128830587222760591853",
-            10,
+            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+            16,
         )
         .unwrap();
 
@@ -129,33 +129,29 @@ impl Curve {
         )
         .unwrap();
 
-        let a = BigInt::from_str(
-            "39402006196394479212279040100143613805079739270465446667948293404245721771496870329047266088258938001861606973112219",
-            10,
-        )
-        .unwrap();
+        let a = p.sub(&BigInt::from_u32(3));
 
         let b = BigInt::from_str(
-            "27517181012515115514211530210236527793208399249466835236910099050802727587013796806729037695201703978356978794457",
-            10,
+            "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef",
+            16,
         )
         .unwrap();
 
         let gx = BigInt::from_str(
-            "262470350957996892686231375559202905198020281023989025598311988931482421029547011751123553991069447218269322226905",
-            10,
+            "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+            16,
         )
         .unwrap();
 
         let gy = BigInt::from_str(
-            "448771651966731567333390025767559887438220676634940933338047541058844105044935637871655522598299884718790015818606",
-            10,
+            "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
+            16,
         )
         .unwrap();
 
         let n = BigInt::from_str(
-            "394020061963944792122790401001436138050797392704654466679469052796276593991132635693989563081070949718564076106394",
-            10,
+            "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
+            16,
         )
         .unwrap();
 
@@ -180,26 +176,26 @@ impl Curve {
         let a = p.sub(&BigInt::from_u32(3));
 
         let b = BigInt::from_str(
-            "10938490380737342945100986031478358927286928096842904011461461386783891373145297323554512334925019898919778151854509",
-            10,
+            "51953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00",
+            16,
         )
         .unwrap();
 
         let gx = BigInt::from_str(
-            "26617408020502170632287687167233609607298591687539732193330328565218688602644308918941101604780387386365918744249770",
-            10,
+            "c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66",
+            16,
         )
         .unwrap();
 
         let gy = BigInt::from_str(
-            "37571800257700296735442376667328048494312582927571364392353189197229609530256488449459694470564789318337234569772697",
-            10,
+            "11839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650",
+            16,
         )
         .unwrap();
 
         let n = BigInt::from_str(
-            "686479766013060970899249184611271541543348746529621356948403657473388749992121173852393828950261741953056644394927",
-            10,
+            "1fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409",
+            16,
         )
         .unwrap();
 
@@ -240,8 +236,8 @@ impl Curve {
         .unwrap();
 
         let n = BigInt::from_str(
-            "115792089237316195423570985008687907852837564279074904382605163141518161549337",
-            10,
+            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+            16,
         )
         .unwrap();
 
@@ -466,16 +462,19 @@ pub struct EcdsaPrivateKey {
 impl EcdsaPrivateKey {
     /// Generate a new random private key
     pub fn generate(curve: &Curve) -> Self {
-        // Use simple random generation (in production, use a proper CSPRNG)
-        let mut scalar = BigInt::from_random_bits(curve.bits);
-        // Make sure scalar is in range [1, n-1]
-        scalar = scalar.modulo(&curve.n);
-        if scalar.is_zero() {
-            scalar = BigInt::one();
-        }
-        Self {
-            scalar,
-            curve: curve.clone(),
+        Self::try_generate(curve).expect("secure entropy is required for ECDSA key generation")
+    }
+
+    /// Generate a key or report that secure entropy is unavailable.
+    pub fn try_generate(curve: &Curve) -> Result<Self, crate::SecurityError> {
+        let order_bits = curve.n.bit_length();
+        let mut bytes = alloc::vec![0; order_bits.div_ceil(8)];
+        loop {
+            crate::random::fill_secure(&mut bytes)?;
+            let scalar = bits_to_int(&bytes, order_bits);
+            if valid_scalar(&scalar, &curve.n) {
+                return Ok(Self::from_scalar(scalar, curve.clone()));
+            }
         }
     }
 
@@ -497,22 +496,15 @@ impl EcdsaPrivateKey {
     /// Sign a message (returns signature)
     pub fn sign(&self, message: &[u8]) -> EcdsaSignature {
         use crate::hash::sha256;
-
-        // Hash the message
+        let order = &self.curve.n;
+        assert!(valid_scalar(&self.scalar, order), "invalid ECDSA private scalar");
         let hash = sha256::hash(message);
-
-        // Convert hash to big integer
-        let e = BigInt::from_bytes_be(&hash);
+        let e = bits_to_int(&hash, order.bit_length());
+        let mut nonces = deterministic::Nonces::new(&hash, &self.scalar, order, None);
+        let generator = self.curve.point(&self.curve.gx, &self.curve.gy);
 
         loop {
-            // Generate random k
-            let k = BigInt::from_random_bits(self.curve.bits).modulo(&self.curve.n);
-            if k.is_zero() {
-                continue;
-            }
-
-            // Calculate R = k * G
-            let generator = self.curve.point(&self.curve.gx, &self.curve.gy);
+            let k = nonces.next();
             let r_point = generator.mul(&k);
 
             // If R is infinity, try again
@@ -555,6 +547,15 @@ pub struct EcdsaPublicKey {
     pub point: Point,
 }
 
+fn valid_scalar(value: &BigInt, order: &BigInt) -> bool {
+    !value.is_negative() && !value.is_zero() && value.cmp(order) < 0
+}
+
+fn bits_to_int(bytes: &[u8], bits: usize) -> BigInt {
+    let prefix = &bytes[..bytes.len().min(bits.div_ceil(8))];
+    BigInt::from_bytes_be(prefix).shift_right((prefix.len() * 8).saturating_sub(bits))
+}
+
 impl EcdsaPublicKey {
     /// Verify a signature
     pub fn verify(&self, message: &[u8], signature: &EcdsaSignature) -> bool {
@@ -562,20 +563,17 @@ impl EcdsaPublicKey {
 
         let n = &self.point.curve.n;
 
-        // Check that r and s are in valid range
-        if signature.r.is_zero() || signature.s.is_zero() {
-            return false;
-        }
-
-        if signature.r.cmp_mag(n) != core::cmp::Ordering::Less
-            || signature.s.cmp_mag(n) != core::cmp::Ordering::Less
+        if !valid_scalar(&signature.r, n) || !valid_scalar(&signature.s, n)
+            || self.point.infinity || !self.point.is_on_curve()
+            || self.point.x.is_negative() || self.point.y.is_negative()
+            || self.point.x.cmp(&self.point.curve.p) >= 0 || self.point.y.cmp(&self.point.curve.p) >= 0
         {
             return false;
         }
 
         // Hash the message
         let hash = sha256::hash(message);
-        let e = BigInt::from_bytes_be(&hash);
+        let e = bits_to_int(&hash, n.bit_length());
 
         // w = s^(-1) mod n
         let w = match signature.s.mod_inverse(n) {
@@ -635,68 +633,66 @@ pub mod deterministic {
     use super::*;
     use crate::hmac::hmac_sha256;
 
-    /// Generate deterministic k according to RFC 6979
+    /// Generate deterministic k using RFC 6979 with HMAC-SHA256.
     pub fn generate_k(
         message_hash: &[u8],
         private_key_scalar: &BigInt,
+        order: &BigInt,
         nonce: Option<&[u8]>,
     ) -> BigInt {
-        let n = &private_key_scalar; // We use the private key as the secret
-        let q = n; // Order of the curve (simplified - should be curve.n)
-        let x = private_key_scalar; // Private key as seed
+        Nonces::new(message_hash, private_key_scalar, order, nonce).next()
+    }
 
-        // Set qlen to bit length of q
-        let _qlen = q.bit_length();
+    pub(super) struct Nonces<'a> {
+        key: [u8; 32],
+        value: [u8; 32],
+        order: &'a BigInt,
+    }
 
-        // Set rlen to bit length of hash output (256 for SHA-256)
-        let _rlen = 32 * 8;
-
-        // Process nonce if provided
-        let message_hash = if let Some(nonce) = nonce {
-            let mut data = message_hash.to_vec();
-            data.extend_from_slice(nonce);
-            data
-        } else {
-            message_hash.to_vec()
-        };
-
-        // Step 3: Set V = HMAC_K(V)
-        // In practice, we iterate until we find a valid k
-        let mut counter: u32 = 0;
-
-        loop {
-            // Construct K = HMAC_SHA256(secret, V || 0x00 || int2octets(x) || bits2octets(h1) || k)
-            let mut k_data = Vec::new();
-            k_data.extend_from_slice(&[0u8; 32]); // V
-            k_data.push(0x00); // 0x00 byte
-            k_data.extend_from_slice(&x.to_bytes_be()); // int2octets(x)
-            k_data.extend_from_slice(message_hash.as_slice()); // bits2octets(h1)
-
-            // For counter > 0, also include counter
-            if counter > 0 {
-                k_data.extend_from_slice(&counter.to_be_bytes());
+    impl<'a> Nonces<'a> {
+        pub(super) fn new(hash: &[u8], scalar: &BigInt, order: &'a BigInt, nonce: Option<&[u8]>) -> Self {
+            assert!(valid_scalar(scalar, order), "invalid ECDSA private scalar");
+            let bits = order.bit_length();
+            let width = bits.div_ceil(8);
+            let mut state = Self { key: [0; 32], value: [1; 32], order };
+            let mut input = Vec::from(state.value);
+            input.push(0);
+            for number in [scalar.clone(), bits_to_int(hash, bits).modulo(order)] {
+                let bytes = number.to_bytes_be();
+                input.resize(input.len() + width - bytes.len(), 0);
+                input.extend_from_slice(&bytes);
             }
-
-            // K = HMAC_SHA256(secret, k_data)
-            // Using x as the HMAC key
-            let hmac_result = hmac_sha256(&x.to_bytes_be(), &k_data);
-            let k = BigInt::from_bytes_be(&hmac_result);
-
-            // Check if k is in range [1, q-1]
-            if !k.is_zero() && k.cmp_mag(q) == core::cmp::Ordering::Less {
-                return k;
-            }
-
-            // Increment counter and retry
-            counter += 1;
-            if counter > 1000 {
-                // Safety limit
-                break;
-            }
+            input.extend_from_slice(nonce.unwrap_or_default());
+            state.key = hmac_sha256(&state.key, &input);
+            state.value = hmac_sha256(&state.key, &state.value);
+            input[..32].copy_from_slice(&state.value);
+            input[32] = 1;
+            state.key = hmac_sha256(&state.key, &input);
+            state.value = hmac_sha256(&state.key, &state.value);
+            state
         }
 
-        // Fallback to random if deterministic fails
-        BigInt::from_random_bits(256).modulo(q)
+        pub(super) fn next(&mut self) -> BigInt {
+            let bits = self.order.bit_length();
+            let width = bits.div_ceil(8);
+            let mut candidate = Vec::with_capacity(width);
+            loop {
+                candidate.clear();
+                while candidate.len() < width {
+                    self.value = hmac_sha256(&self.key, &self.value);
+                    let count = (width - candidate.len()).min(self.value.len());
+                    candidate.extend_from_slice(&self.value[..count]);
+                }
+                let scalar = bits_to_int(&candidate, bits);
+                let mut input = [0; 33];
+                input[..32].copy_from_slice(&self.value);
+                self.key = hmac_sha256(&self.key, &input);
+                self.value = hmac_sha256(&self.key, &self.value);
+                if valid_scalar(&scalar, self.order) {
+                    return scalar;
+                }
+            }
+        }
     }
 }
 
@@ -753,6 +749,30 @@ mod tests {
 
         let signature = private_key.sign(message);
         assert!(public_key.verify(message, &signature));
+    }
+
+    #[test]
+    fn standard_generators_have_the_correct_order() {
+        for curve in [Curve::p256(), Curve::p384(), Curve::p521(), Curve::secp256k1()] {
+            let generator = curve.point(&curve.gx, &curve.gy);
+            assert!(generator.is_on_curve(), "{:?}", curve.curve_type);
+            assert!(generator.mul(&curve.n).is_infinity(), "{:?}", curve.curve_type);
+        }
+    }
+
+    #[test]
+    fn rfc6979_p256_sha256_sample() {
+        let parse = |hex| BigInt::from_str(hex, 16).unwrap();
+        let curve = Curve::p256();
+        let scalar = parse("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
+        let hash = crate::hash::sha256::hash(b"sample");
+        let nonce = deterministic::generate_k(&hash, &scalar, &curve.n, None);
+        assert_eq!(nonce.cmp(&parse("a6e3c57dd01abe90086538398355dd4c3b17aa873382b0f24d6129493d8aad60")), 0);
+        let key = EcdsaPrivateKey::from_scalar(scalar, curve);
+        let signature = key.sign(b"sample");
+        assert_eq!(signature.r.cmp(&parse("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716")), 0);
+        assert_eq!(signature.s.cmp(&parse("f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")), 0);
+        assert!(key.to_public_key().verify(b"sample", &signature));
     }
 
     #[test]

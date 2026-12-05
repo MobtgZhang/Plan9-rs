@@ -12,7 +12,7 @@
 //!
 //! ## Usage
 //!
-//! ```rust
+//! ```no_run
 //! use plan9_security::safeprime::{generate_safe_prime, generate_dh_params};
 //!
 //! // Generate a 2048-bit safe prime
@@ -30,7 +30,7 @@
 
 use crate::bigint::BigInt;
 use crate::random::fill;
-use alloc::vec::Vec;
+use alloc::vec;
 
 /// Number of Miller-Rabin iterations for primality testing
 const DEFAULT_MR_ITERATIONS: usize = 20;
@@ -41,8 +41,8 @@ pub const SMALL_PRIMES: [u32; 16] = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41
 /// Generate a random odd number with the specified number of bits
 fn random_odd(bits: usize) -> BigInt {
     let bytes_needed = (bits + 7) / 8;
-    let mut bytes = Vec::with_capacity(bytes_needed);
-    fill(&mut bytes[..bytes_needed]);
+    let mut bytes = vec![0; bytes_needed];
+    fill(&mut bytes);
 
     // Ensure the number has exactly 'bits' bits
     let excess_bits = bytes_needed * 8 - bits;
@@ -54,7 +54,7 @@ fn random_odd(bits: usize) -> BigInt {
     bytes[bytes_needed - 1] |= 1;
 
     // Ensure the MSB is set (for correct bit length)
-    bytes[0] |= 1 << 7;
+    bytes[0] |= 1 << (7 - excess_bits);
 
     BigInt::from_bytes_be(&bytes)
 }
@@ -72,12 +72,14 @@ pub fn divisible_by_small_prime(n: &BigInt) -> Option<u32> {
 /// Miller-Rabin primality test
 /// Returns true if probably prime, false if definitely composite
 fn miller_rabin(n: &BigInt, rounds: usize) -> bool {
-    // Handle small cases
-    if n.is_divisible_by_u32(2) {
-        return n.is_divisible_by_u32(2) && n.as_digit() == Some(2);
+    if n.is_negative() || n.is_zero() || n.is_one() {
+        return false;
     }
-    if n.is_divisible_by_u32(3) {
-        return n.as_digit() == Some(3);
+    if n.is_even() {
+        return n.as_digit() == Some(2);
+    }
+    if let Some(prime) = divisible_by_small_prime(n) {
+        return n.as_digit() == Some(prime);
     }
 
     // n-1 = 2^k * m where m is odd
@@ -92,7 +94,7 @@ fn miller_rabin(n: &BigInt, rounds: usize) -> bool {
 
     // Perform Miller-Rabin iterations
     for _ in 0..rounds {
-        if !miller_rabin_base(n, &m, k) {
+        if !miller_rabin_base(n, &n_minus_1, &m, k) {
             return false;
         }
     }
@@ -101,28 +103,31 @@ fn miller_rabin(n: &BigInt, rounds: usize) -> bool {
 }
 
 /// Single base Miller-Rabin test
-fn miller_rabin_base(n: &BigInt, m: &BigInt, k: usize) -> bool {
-    // Choose random base a in range [2, n-2]
-    let n_minus_2 = n.sub(&BigInt::two());
-    let bits = n_minus_2.bit_length();
-
-    let mut a = BigInt::from_random_bits(bits);
-    a = a.modulo(&n_minus_2);
-    if a.is_zero() || a.is_one() {
-        a = BigInt::two();
-    }
+fn miller_rabin_base(n: &BigInt, n_minus_1: &BigInt, m: &BigInt, k: usize) -> bool {
+    let limit = n_minus_1.sub(&BigInt::two());
+    let bits = limit.bit_length();
+    let mut bytes = vec![0; bits.div_ceil(8)];
+    let excess = bytes.len() * 8 - bits;
+    let a = loop {
+        fill(&mut bytes);
+        bytes[0] &= 0xff >> excess;
+        let value = BigInt::from_bytes_be(&bytes);
+        if value.cmp_mag(&limit).is_lt() {
+            break value.add(&BigInt::two());
+        }
+    };
 
     // Compute a^m mod n
     let mut x = a.mod_exp(m, n);
 
-    if x.is_one() || x.cmp_mag(&n_minus_2) == core::cmp::Ordering::Equal {
+    if x.is_one() || x.cmp_mag(n_minus_1).is_eq() {
         return true;
     }
 
     // Square up to k-1 times
     for _ in 1..k {
         x = x.mod_mul(&x, n);
-        if x.cmp_mag(&n_minus_2) == core::cmp::Ordering::Equal {
+        if x.cmp_mag(n_minus_1).is_eq() {
             return true;
         }
     }
@@ -153,6 +158,13 @@ pub fn is_probably_prime(n: &BigInt, accuracy: usize) -> bool {
 ///
 /// A safe prime p
 pub fn generate_safe_prime(bits: usize, accuracy: usize) -> BigInt {
+    assert!(bits >= 3, "safe prime requires at least three bits");
+    if bits == 3 {
+        return BigInt::from_u32(7);
+    }
+    if bits == 4 {
+        return BigInt::from_u32(11);
+    }
     let accuracy = if accuracy == 0 {
         DEFAULT_MR_ITERATIONS
     } else {
@@ -191,35 +203,13 @@ pub fn generate_safe_prime(bits: usize, accuracy: usize) -> BigInt {
 ///
 /// A probable prime
 pub fn generate_prime(bits: usize, accuracy: usize) -> BigInt {
-    let accuracy = if accuracy == 0 {
-        DEFAULT_MR_ITERATIONS
-    } else {
-        accuracy
-    };
-
-    // Generate random odd number with high bit set, skipping any
-    // candidate that is divisible by a small prime — those candidates
-    // can never be prime and would just waste Miller-Rabin iterations.
-    let mut p = random_odd(bits);
-    while divisible_by_small_prime(&p).is_some() {
-        p = p.add(&BigInt::two());
-    }
-
-    // Increment by 2 until we find a prime
-    let two = BigInt::two();
-    let mut attempts = 0;
-
-    while !is_probably_prime(&p, accuracy) {
-        p = p.add(&two); // p += 2
-        attempts += 1;
-
-        // Safety limit (primes are dense enough that this shouldn't hit)
-        if attempts > 10000 {
-            panic!("Prime generation failed: too many attempts");
+    assert!(bits >= 2, "prime requires at least two bits");
+    loop {
+        let candidate = random_odd(bits);
+        if is_probably_prime(&candidate, accuracy) {
+            return candidate;
         }
     }
-
-    p
 }
 
 /// Generate Sophie Germain prime q where p = 2*q + 1 is also prime.
@@ -234,8 +224,8 @@ pub fn generate_prime(bits: usize, accuracy: usize) -> BigInt {
 ///
 /// (q, p) where p = 2*q + 1 is a safe prime
 pub fn generate_sophie_germain(bits: usize, accuracy: usize) -> (BigInt, BigInt) {
-    let q = generate_prime(bits, accuracy);
-    let p = q.mul(&BigInt::two()).add(&BigInt::one());
+    let p = generate_safe_prime(bits.checked_add(1).expect("prime bit length overflow"), accuracy);
+    let q = p.sub(&BigInt::one()).shift_right(1);
     (q, p)
 }
 

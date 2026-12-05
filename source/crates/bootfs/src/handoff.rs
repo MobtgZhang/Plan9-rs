@@ -7,6 +7,8 @@ pub const MEMINFO: u32 = 4;
 pub const MEMMAP: u32 = 6;
 pub const RTC_UNIX_NS: u32 = 0x504c_0001;
 pub const SABRE_INTX: u32 = 0x504c_0002;
+pub const RNG_SEED: u32 = 0x504c_0003;
+pub const RNG_SEED_SIZE: usize = 32;
 pub const USABLE_MEMORY: u32 = 7;
 pub const MAX_REGIONS: usize = 192;
 pub const MAX_SABRE_ROUTES: usize = 64;
@@ -60,7 +62,8 @@ pub struct MemoryEntry {
     pub reserved: u32,
 }
 
-const BLOCK_SIZE: usize = 8 + 8 + MAX_REGIONS * size_of::<MemoryEntry>() + 256 + MAX_SABRE_ROUTES * SabreRoute::SIZE;
+const BLOCK_SIZE: usize = 8 + 8 + MAX_REGIONS * size_of::<MemoryEntry>() + 256
+    + MAX_SABRE_ROUTES * SabreRoute::SIZE + 8 + RNG_SEED_SIZE;
 
 #[repr(align(8))]
 pub struct Block {
@@ -75,6 +78,7 @@ impl Block {
     pub fn generate(&mut self, name: &CStr, populate: impl FnOnce(&mut MemoryMap<'_>) -> Option<()>,
         modules: [(Range<u64>, &CStr); 2],
         sabre_routes: &[u8],
+        seed: Option<&[u8; RNG_SEED_SIZE]>,
     ) -> Option<&[u8]> {
         const MAP_OFFSET: usize = 8;
         const ENTRIES_OFFSET: usize = MAP_OFFSET + 8;
@@ -102,6 +106,9 @@ impl Block {
         end = tag(&mut self.bytes, end, LOADER_NAME, &[name.to_bytes_with_nul()])?;
         if !sabre_routes.is_empty() {
             end = tag(&mut self.bytes, end, SABRE_INTX, &[sabre_routes])?;
+        }
+        if let Some(seed) = seed {
+            end = tag(&mut self.bytes, end, RNG_SEED, &[seed])?;
         }
         end = tag(&mut self.bytes, end, 0, &[])?;
         set_u32(&mut self.bytes, 0, end as u32)?;

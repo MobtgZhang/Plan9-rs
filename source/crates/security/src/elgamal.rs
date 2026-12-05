@@ -4,12 +4,13 @@
 //!
 //! ## Usage
 //!
-//! ```rust
-//! use plan9_security::elgamal::{ElGamalKeyPair, ElGamalPublicKey};
+//! ```no_run
+//! use plan9_security::{BigInt, elgamal::ElGamalKeyPair};
 //!
 //! let (private, public) = ElGamalKeyPair::generate(1024);
-//! let ciphertext = public.encrypt(&message);
-//! let plaintext = private.decrypt(&ciphertext).unwrap();
+//! let message = BigInt::from_u32(42);
+//! let (c1, c2) = public.encrypt(&message);
+//! let plaintext = private.decrypt(&c1, &c2).unwrap();
 //! ```
 
 use alloc::vec::Vec;

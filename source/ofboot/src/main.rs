@@ -96,6 +96,16 @@ impl Firmware {
         (self.property(node, name, &mut bytes)? == bytes.len()).then(|| u32::from_be_bytes(bytes))
     }
 
+    fn take_seed(&self, chosen: Cell, seed: &mut [u8; handoff::RNG_SEED_SIZE]) -> bool {
+        if self.property(chosen, c"rng-seed", seed) != Some(seed.len()) {
+            return false;
+        }
+        let empty = [0u8; handoff::RNG_SEED_SIZE];
+        self.value(c"setprop", &[
+            chosen, c"rng-seed".as_ptr() as Cell, empty.as_ptr() as Cell, empty.len() as Cell,
+        ]) == Some(empty.len() as Cell) && seed.iter().any(|&byte| byte != 0)
+    }
+
     fn console(&self, chosen: Cell) -> Option<Console<'_>> {
         let mut bytes = [0; 8];
         let handle = match self.property(chosen, c"stdout", &mut bytes)? {
@@ -208,13 +218,19 @@ fn prepare_handoff(firmware: &Firmware, console: &mut Console<'_>, chosen: Cell,
     let routes = &routes[..route_len];
     #[cfg(not(target_arch = "sparc64"))]
     let routes = &[];
-    let bytes = block.generate(c"Plan 9 Rust Open Firmware", |map| {
+    let mut seed = [0; handoff::RNG_SEED_SIZE];
+    let have_seed = firmware.take_seed(chosen, &mut seed);
+    let generated = block.generate(c"Plan 9 Rust Open Firmware", |map| {
         available_memory(firmware, &archive, |range| {
             total = total.checked_add(range.end - range.start)?;
             writeln!(console, "  {:#018x}..{:#018x}", range.start, range.end).ok()?;
             map.push(range)
         })
-    }, modules, routes)?;
+    }, modules, routes, have_seed.then_some(&seed));
+    for byte in &mut seed {
+        unsafe { core::ptr::write_volatile(byte, 0) };
+    }
+    let bytes = generated?;
     writeln!(console, "open-firmware {PLATFORM}: {total} bytes available").ok()?;
     writeln!(console, "open-firmware {PLATFORM}: rootfs.cpio {:#x}..{:#x}, {} entries",
         root_range.start, root_range.end, rootfs.entries).ok()?;

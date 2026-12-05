@@ -4,13 +4,14 @@
 //!
 //! ## Usage
 //!
-//! ```rust
+//! ```no_run
 //! use plan9_security::dsa::{DSAParams, DSAKeyPair};
 //!
 //! let params = DSAParams::default_1024();
 //! let (private, public) = DSAKeyPair::generate(&params);
-//! let signature = private.sign(hash);
-//! let valid = public.verify(hash, &signature);
+//! let hash = plan9_security::hash::sha256::hash(b"message");
+//! let (r, s) = private.sign(&hash);
+//! let valid = public.verify(&hash, &r, &s);
 //! ```
 
 use crate::bigint::BigInt;

@@ -264,48 +264,23 @@ impl Csprng {
     }
 }
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", not(target_os = "none")))]
 impl Default for Csprng {
     fn default() -> Self {
-        // Try to get entropy from system, fall back to time-based seed
-        let seed = Self::get_system_entropy().unwrap_or_else(|_| Self::get_fallback_seed());
-        Self::new(&seed)
+        Self::new(&system_seed().expect("system RNG unavailable"))
     }
 }
 
-#[cfg(feature = "std")]
-impl Csprng {
-    /// Get entropy from system RNG
-    fn get_system_entropy() -> Result<[u8; SEED_SIZE], SecurityError> {
-        let mut seed = [0u8; SEED_SIZE];
-        getrandom::getrandom(&mut seed).map_err(|_| SecurityError::RandomGenerationFailed)?;
-        Ok(seed)
-    }
-    
-    /// Fallback seed when system RNG is unavailable
-    fn get_fallback_seed() -> [u8; SEED_SIZE] {
-        use core::sync::atomic::{AtomicU64, Ordering};
-        
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-        
-        // Combine multiple sources of "randomness"
-        let timestamp = core::time::Instant::now()
-            .elapsed()
-            .as_nanos() as u64;
-        
-        let mut seed = [0u8; SEED_SIZE];
-        
-        // Fill with hash of counter + timestamp + stack address (best effort)
-        for (i, byte) in seed.iter_mut().enumerate() {
-            let mix = counter
-                .wrapping_add(timestamp)
-                .wrapping_add(i as u64 * 0x9E3779B97F4A7C15);
-            *byte = (mix ^ (mix >> 17) ^ (mix >> 25)) as u8;
-        }
-        
-        seed
-    }
+#[cfg(not(target_os = "none"))]
+fn system_seed() -> Result<[u8; SEED_SIZE], SecurityError> {
+    let mut seed = [0; SEED_SIZE];
+    getrandom::getrandom(&mut seed).map_err(|_| SecurityError::RandomGenerationFailed)?;
+    Ok(seed)
+}
+
+#[cfg(target_os = "none")]
+fn system_seed() -> Result<[u8; SEED_SIZE], SecurityError> {
+    Err(SecurityError::RandomGenerationFailed)
 }
 
 // Global CSPRNG instance
@@ -337,32 +312,25 @@ pub fn init(seed: &[u8; SEED_SIZE]) {
 /// random::fill(&mut buf);
 /// ```
 pub fn fill(buf: &mut [u8]) {
-    let mut guard = CSPRNG.lock();
-    if let Some(ref mut csprng) = *guard {
-        csprng.fill(buf);
-    } else {
-        // Fallback to simple initialization if not initialized
-        // This should not happen in production code
-        let mut fallback = [0u8; SEED_SIZE];
-        let mut state = 0x12345678u64;
-        for byte in fallback.iter_mut() {
-            state = state.wrapping_mul(0xDEADBEEF).wrapping_add(0x12345678);
-            *byte = (state >> 32) as u8;
-        }
-        let mut temp_csprng = Csprng::new(&fallback);
-        temp_csprng.fill(buf);
-    }
+    fill_inner(buf).expect("secure random generator unavailable");
 }
 
 /// Fill buffer with random bytes, returning error on failure
-///
-/// In the ChaCha20 DRBG implementation, this always succeeds unless
-/// the buffer is too large (> 1MB).
 pub fn fill_secure(buf: &mut [u8]) -> Result<(), SecurityError> {
     if buf.len() > 1024 * 1024 {
         return Err(SecurityError::InvalidInputLength);
     }
-    fill(buf);
+    fill_inner(buf)
+}
+
+fn fill_inner(buf: &mut [u8]) -> Result<(), SecurityError> {
+    let mut guard = CSPRNG.lock();
+    if guard.is_none() {
+        *guard = Some(Csprng::new(&system_seed()?));
+    }
+    if let Some(generator) = guard.as_mut() {
+        generator.fill(buf);
+    }
     Ok(())
 }
 

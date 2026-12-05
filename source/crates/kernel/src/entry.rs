@@ -381,6 +381,12 @@ pub fn parse_boot_info(info_addr: u64) -> Option<BootInfo> {
 
         serial::put_bytes(b"[kernel] parse_boot_info: about to match tag_type\n");
         match tag_type {
+            plan9_bootfs::handoff::RNG_SEED if tag_size == 8 + plan9_bootfs::handoff::RNG_SEED_SIZE => {
+                let seed = unsafe { &mut *(tag_ptr.byte_add(8) as *mut [u8; plan9_bootfs::handoff::RNG_SEED_SIZE]) };
+                if crate::krandom::init(seed) {
+                    serial::put_bytes(b"[kernel] firmware RNG initialized\n");
+                }
+            }
             #[cfg(target_arch = "sparc64")]
             plan9_bootfs::handoff::SABRE_INTX if tag_size >= 8 => {
                 use plan9_bootfs::handoff::{SabreRoute, MAX_SABRE_ROUTES};
@@ -708,10 +714,9 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
         }
     };
     serial::put_bytes(b"[kernel] parse_boot_info done\n");
-    REBOOT_ON_PANIC.store(
-        boot_info.cmdline.as_str().split_ascii_whitespace().any(|word| word == "service=cpu"),
-        Ordering::Relaxed,
-    );
+    let cpu_service = boot_info.cmdline.as_str().split_ascii_whitespace()
+        .any(|word| word == "service=cpu");
+    REBOOT_ON_PANIC.store(cpu_service, Ordering::Relaxed);
     let fb_cfg: Option<crate::entry::FramebufferConfig> = boot_info.framebuffer.clone();
 
     // GOP framebuffer is at physical 0x80000000. `early_paging_init`
@@ -948,6 +953,7 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
         if let Some(group) = &proc.egrp {
             group.values.set_boot_value("cputype", crate::devenv::CPU_TYPE);
             group.values.set_boot_value("objtype", crate::devenv::CPU_TYPE);
+            group.values.set_boot_value("service", if cpu_service { b"cpu" } else { b"terminal" });
         }
         // Publish the segment layout so /proc/1/mem and status report the
         // real text/data/stack ranges.
@@ -1051,6 +1057,7 @@ fn mount_standard_devices() {
         (b"#ccons", b"/dev/cons", b"cons"),
         (b"#ctime", b"/dev/time", b"cons"),
         (b"#cbintime", b"/dev/bintime", b"cons"),
+        (b"#crandom", b"/dev/random", b"cons"),
         (b"#n", b"/dev/null", b"null"),
         (b"#z", b"/dev/zero", b"zero"),
         (b"#e", b"/env", b"env"),
@@ -1067,7 +1074,6 @@ fn mount_standard_devices() {
         (b"#U", b"/dev/uart", b"uart"),
         (b"#u", b"/dev/usb", b"usb"),
         (b"#I", b"/net", b"net"),
-        (b"#T", b"/dev/tls", b"tls"),
     ];
 
     for (source, target, fs_type) in mounts {

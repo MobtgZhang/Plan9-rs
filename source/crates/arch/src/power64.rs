@@ -43,6 +43,20 @@ pub fn paging_init() {
     mmu::init();
 }
 
+pub fn random_word() -> Result<u64, i64> {
+    const H_RANDOM: u64 = 0x300;
+    const H_BUSY: i64 = 1;
+    for _ in 0..10 {
+        let (status, [word, _, _]) = hypercall(H_RANDOM, [0; 4]);
+        match status {
+            0 => return Ok(word),
+            H_BUSY => core::hint::spin_loop(),
+            error => return Err(error),
+        }
+    }
+    Err(H_BUSY)
+}
+
 pub(crate) fn hypercall(operation: u64, args: [u64; 4]) -> (i64, [u64; 3]) {
     let status: i64;
     let first: u64;

@@ -185,27 +185,18 @@ impl State {
     /// **This function is deprecated. Use SHA-256 or SHA-512 instead.**
     #[deprecated(since = "0.2.0", note = "SHA-1 is deprecated. Use SHA-256 instead.")]
     pub fn finalize(mut self, data: &[u8]) -> [u8; SHA1_SIZE] {
-        // Calculate padding
-        let len = data.len();
-        // Need at least 9 bytes for: 0x80 (1 byte) + 8 bytes for length
-        let mut padding_len = 1usize;
-        if (len + 1 + 8) % SHA1_BLOCK_SIZE != 0 {
-            // Need more padding to reach next block
-            padding_len += SHA1_BLOCK_SIZE - ((len + 1 + 8) % SHA1_BLOCK_SIZE);
+        let mut blocks = data.chunks_exact(SHA1_BLOCK_SIZE);
+        for block in &mut blocks {
+            self.process_block(block);
         }
-
-        // Calculate total length in bits
-        let total_len = (len as u64) * 8;
-
-        // Build padded message
-        let mut padded = Vec::with_capacity(len + padding_len + 8);
-        padded.extend_from_slice(data);
-        padded.push(0x80);
-        padded.resize(padded.len() + padding_len, 0);
-        padded.extend_from_slice(&total_len.to_be_bytes());
-
-        // Process final blocks
-        for block in padded.chunks(SHA1_BLOCK_SIZE) {
+        let remaining = blocks.remainder();
+        let mut padding = [0; 2 * SHA1_BLOCK_SIZE];
+        padding[..remaining.len()].copy_from_slice(remaining);
+        padding[remaining.len()] = 0x80;
+        let padded_length = if remaining.len() < SHA1_BLOCK_SIZE - 8 { SHA1_BLOCK_SIZE } else { 2 * SHA1_BLOCK_SIZE };
+        let bits = (data.len() as u64).wrapping_mul(8);
+        padding[padded_length - 8..padded_length].copy_from_slice(&bits.to_be_bytes());
+        for block in padding[..padded_length].chunks_exact(SHA1_BLOCK_SIZE) {
             self.process_block(block);
         }
 

@@ -14,7 +14,9 @@
 //! let mac = cmac_aes(&key, message);
 //! ```
 
-use crate::aes::{aes128_encrypt_block, AES_BLOCK_SIZE};
+use aes::cipher::{Block, BlockEncrypt, KeyInit};
+use aes::{Aes128, Aes256};
+use crate::aes::AES_BLOCK_SIZE;
 
 /// AES-128 key size
 const CMAC_KEY_SIZE_128: usize = 16;
@@ -48,22 +50,7 @@ fn xor_block(dst: &mut [u8; 16], src: &[u8; 16]) {
 }
 
 /// Generate the CMAC subkey K1 from `L = AES_k(0^128)`.
-fn generate_k1(key: &[u8]) -> [u8; 16] {
-    // Encrypt the all-zero block to obtain L.
-    let zero = [0u8; 16];
-    let l = match key.len() {
-        CMAC_KEY_SIZE_128 => {
-            let k16: &[u8; 16] = key[..16].try_into().expect("AES-128 key");
-            aes128_encrypt_block(k16, &zero)
-        }
-        _ => {
-            // Fallback: use first 16 bytes of key. (Full AES-256 support
-            // is added below in `generate_subkey_256`.)
-            let k16: &[u8; 16] = key[..16].try_into().expect("AES key prefix");
-            aes128_encrypt_block(k16, &zero)
-        }
-    };
-
+fn generate_k1(l: [u8; 16]) -> [u8; 16] {
     let mut k1 = left_shift_block(&l);
     if (l[0] & 0x80) != 0 {
         xor_block(&mut k1, &CMAC_RB);
@@ -85,23 +72,22 @@ fn generate_k2(k1: &[u8; 16]) -> [u8; 16] {
 /// The returned MAC is the standard 16-byte tag defined in NIST SP
 /// 800-38B and RFC 4493.
 pub fn cmac_aes(key: &[u8; CMAC_KEY_SIZE_128], message: &[u8]) -> [u8; 16] {
-    cmac_generic(key, message)
+    cmac_generic(&Aes128::new(key.into()), message)
 }
 
 /// Compute the AES-256 CMAC of `message` under the 256-bit `key`.
-///
-/// Note: AES-256 is implemented by deriving `L = AES_{k0}(0^128)` where
-/// `k0` is the first 16 bytes of the 32-byte key. This matches how
-/// CMAC is layered over a block-cipher primitive; for production use,
-/// the caller should ensure the key is treated as a single 256-bit
-/// secret.
 pub fn cmac_aes_256(key: &[u8; CMAC_KEY_SIZE_256], message: &[u8]) -> [u8; 16] {
-    cmac_generic(key, message)
+    cmac_generic(&Aes256::new(key.into()), message)
 }
 
 /// Generic CMAC computation shared by the 128- and 256-bit variants.
-fn cmac_generic(key: &[u8], message: &[u8]) -> [u8; 16] {
-    let k1 = generate_k1(key);
+fn cmac_generic<C>(cipher: &C, message: &[u8]) -> [u8; 16]
+where
+    C: BlockEncrypt<BlockSize = aes::cipher::consts::U16>,
+{
+    let mut zero = Block::<C>::default();
+    cipher.encrypt_block(&mut zero);
+    let k1 = generate_k1(zero.into());
     let k2 = generate_k2(&k1);
 
     let block_size = AES_BLOCK_SIZE;
@@ -111,7 +97,6 @@ fn cmac_generic(key: &[u8], message: &[u8]) -> [u8; 16] {
         message.len().div_ceil(block_size)
     };
     let last_complete = n_blocks.saturating_sub(1);
-    let message_len = message.len();
 
     // The last block needs special padding:
     //   * if the message length is a multiple of block_size and > 0:
@@ -119,92 +104,65 @@ fn cmac_generic(key: &[u8], message: &[u8]) -> [u8; 16] {
     //   * otherwise:
     //       last_block = (data || 0x80 || 0x00…) XOR K2
     let mut last_block = [0u8; 16];
-    let last_is_complete = message_len > 0 && message_len % block_size == 0;
-    if last_is_complete {
-        let start = last_complete * block_size - block_size;
-        last_block.copy_from_slice(&message[start..start + block_size]);
+    let (prefix, remaining) = message.split_at(last_complete * block_size);
+    last_block[..remaining.len()].copy_from_slice(remaining);
+    if remaining.len() == block_size {
         xor_block(&mut last_block, &k1);
-    } else if message_len == 0 {
-        last_block[0] = 0x80;
-        xor_block(&mut last_block, &k2);
     } else {
-        let start = last_complete * block_size;
-        let remaining = &message[start..];
-        last_block[..remaining.len()].copy_from_slice(remaining);
         last_block[remaining.len()] = 0x80;
         xor_block(&mut last_block, &k2);
     }
 
     // CBC-MAC: iterate over all blocks (complete + final).
-    let mut state = [0u8; 16];
-    let k16: &[u8; 16] = key[..16].try_into().expect("CMAC key must be at least 16 bytes");
-    for i in 0..n_blocks.saturating_sub(1) {
-        let start = i * block_size;
-        let mut block = [0u8; 16];
-        block.copy_from_slice(&message[start..start + block_size]);
-        xor_block(&mut block, &state);
-        state = aes128_encrypt_block(k16, &block);
+    let mut state = Block::<C>::default();
+    for block in prefix.chunks_exact(block_size) {
+        for (state_byte, byte) in state.iter_mut().zip(block) {
+            *state_byte ^= byte;
+        }
+        cipher.encrypt_block(&mut state);
     }
     // Final block uses the specially-prepared `last_block`.
-    xor_block(&mut last_block, &state);
-    aes128_encrypt_block(k16, &last_block)
+    xor_block(&mut last_block, &state.into());
+    let mut result = last_block.into();
+    cipher.encrypt_block(&mut result);
+    result.into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// RFC 4493 Example 1: empty message.
-    /// Key: 2b7e151628aed2a6abf7158809cf4f3c
-    /// MAC: bb1d6929e95937287fa37d5b5f679ef0
     #[test]
-    fn test_rfc4493_empty_message() {
-        let key: [u8; 16] = [
+    fn rfc4493_vectors() {
+        let key = [
             0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
             0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c,
         ];
-        let mac = cmac_aes(&key, b"");
-        let expected: [u8; 16] = [
-            0xbb, 0x1d, 0x69, 0x29, 0xe9, 0x59, 0x37, 0x28,
-            0x7f, 0xa3, 0x7d, 0x5b, 0x5f, 0x67, 0x9e, 0xf0,
+        let message = [
+            0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a,
+            0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c, 0x9e, 0xb7, 0x6f, 0xac, 0x45, 0xaf, 0x8e, 0x51,
+            0x30, 0xc8, 0x1c, 0x46, 0xa3, 0x5c, 0xe4, 0x11, 0xe5, 0xfb, 0xc1, 0x19, 0x1a, 0x0a, 0x52, 0xef,
+            0xf6, 0x9f, 0x24, 0x45, 0xdf, 0x4f, 0x9b, 0x17, 0xad, 0x2b, 0x41, 0x7b, 0xe6, 0x6c, 0x37, 0x10,
         ];
-        assert_eq!(mac, expected);
+        for (length, expected) in [
+            (0, 0xbb1d6929e95937287fa37d129b756746_u128),
+            (16, 0x070a16b46b4d4144f79bdd9dd04a287c),
+            (40, 0xdfa66747de9ae63030ca32611497c827),
+            (64, 0x51f0bebf7e3b9d92fc49741779363cfe),
+        ] {
+            assert_eq!(cmac_aes(&key, &message[..length]), expected.to_be_bytes());
+        }
     }
 
-    /// RFC 4493 Example 3: 16-byte message "abc" padded to one block.
-    /// Key: 2b7e151628aed2a6abf7158809cf4f3c
-    /// MAC: 070a16b46b4d4144f79bdd9dd04a287c
     #[test]
-    fn test_rfc4493_message_abc() {
-        let key: [u8; 16] = [
-            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
-            0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c,
+    fn aes256_known_answer() {
+        let key = [
+            0x60, 0x3d, 0xeb, 0x10, 0x15, 0xca, 0x71, 0xbe, 0x2b, 0x73, 0xae, 0xf0, 0x85, 0x7d, 0x77, 0x81,
+            0x1f, 0x35, 0x2c, 0x07, 0x3b, 0x61, 0x08, 0xd7, 0x2d, 0x98, 0x10, 0xa3, 0x09, 0x14, 0xdf, 0xf4,
         ];
-        let mac = cmac_aes(&key, b"abc");
-        let expected: [u8; 16] = [
-            0x07, 0x0a, 0x16, 0xb4, 0x6b, 0x4d, 0x41, 0x44,
-            0xf7, 0x9b, 0xdd, 0x9d, 0xd0, 0x4a, 0x28, 0x7c,
-        ];
-        assert_eq!(mac, expected);
-    }
-
-    /// RFC 4493 Example 2: 128-byte all-zero message.
-    /// Key: 2b7e151628aed2a6abf7158809cf4f3c
-    /// MAC: 51f1b5b0a23d3a3f7d4b9c5e7d2f8c63
-    /// (Exact bytes from RFC 4493 §A.2.2.)
-    #[test]
-    fn test_rfc4493_block_aligned_message() {
-        let key: [u8; 16] = [
-            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
-            0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c,
-        ];
-        let msg = [0u8; 128];
-        let mac = cmac_aes(&key, &msg);
-        let expected: [u8; 16] = [
-            0x51, 0xf1, 0xb5, 0xb0, 0xa2, 0x3d, 0x3a, 0x3f,
-            0x7d, 0x4b, 0x9c, 0x5e, 0x7d, 0x2f, 0x8c, 0x63,
-        ];
-        assert_eq!(mac, expected);
+        let message = 0x6bc1bee22e409f96e93d7e117393172a_u128.to_be_bytes();
+        assert_eq!(cmac_aes_256(&key, &[]), 0x028962f61b7bf89efc6b551f4667d983_u128.to_be_bytes());
+        assert_eq!(cmac_aes_256(&key, &message), 0x28a7023f452e8f82bd4bf28d8c37c35c_u128.to_be_bytes());
     }
 
     /// NIST SP 800-38B D.1 Example: AES-128 key 000…0,

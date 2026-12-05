@@ -24,7 +24,6 @@
 //! cipher.encrypt_block(&plaintext, &mut ciphertext);
 //! ```
 
-use alloc::vec;
 use alloc::vec::Vec;
 use crate::SecurityError;
 
@@ -85,15 +84,15 @@ const S_BOXES: [[u8; 64]; 8] = [
     [
         4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1,
         13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5, 12, 2, 15, 8, 6,
-        1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 9, 2, 8, 5, 6, 0,
-        8, 13, 15, 12, 9, 7, 0, 3, 14, 4, 6, 10, 2, 5, 11, 1,
+        1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2,
+        6, 11, 13, 8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12,
     ],
     // S8
     [
-        10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13, 14, 0, 11, 3, 8,
-        9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6,
-        4, 3, 2, 12, 9, 5, 15, 10, 11, 14, 1, 7, 6, 0, 8, 13,
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0,
+        13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7,
+        1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6, 11, 0, 14, 9, 2,
+        7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8,
+        2, 1, 14, 7, 4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11,
     ],
 ];
 
@@ -146,12 +145,7 @@ impl DesCipher {
 
     /// Set up the key schedule
     fn key_setup(&mut self, key: &[u8; DES_KEY_SIZE]) {
-        // Apply PC-1 permutation
-        let mut cd = 0u64;
-        for i in 0..56 {
-            let bit = (key[PC1[i] / 8 - 1] >> (8 - PC1[i] % 8)) & 1;
-            cd |= (bit as u64) << (55 - i);
-        }
+        let cd = select_bits(u64::from_be_bytes(*key), 64, &PC1);
 
         // Generate 16 round keys
         let mut c = cd >> 28;
@@ -165,12 +159,7 @@ impl DesCipher {
 
             // Combine and apply PC-2
             let cd = (c << 28) | d;
-            let mut round_key = 0u64;
-            for j in 0..48 {
-                let bit = (cd >> (63 - PC2[j])) & 1;
-                round_key |= bit << (47 - j);
-            }
-            self.round_keys[i] = round_key;
+            self.round_keys[i] = select_bits(cd, 56, &PC2);
         }
     }
 
@@ -186,43 +175,29 @@ impl DesCipher {
 
     /// Core DES operation
     fn crypt(&self, block: &[u8; DES_BLOCK_SIZE], out: &mut [u8; DES_BLOCK_SIZE], decrypt: bool) {
-        // Apply initial permutation
-        let mut bits = 0u64;
-        for i in 0..64 {
-            let bit = (block[IP[i] / 8 - 1] >> (8 - IP[i] % 8)) & 1;
-            bits |= (bit as u64) << (63 - i);
-        }
-
-        // Split into L and R (lower 32 bits = L, upper 32 bits = R)
-        let mut l = bits & 0xFFFFFFFF;
-        let mut r = (bits >> 32) & 0xFFFFFFFF;
+        let bits = select_bits(u64::from_be_bytes(*block), 64, &IP);
+        let mut left = (bits >> 32) as u32;
+        let mut right = bits as u32;
 
         // 16 rounds
         for i in 0..16 {
             let key_idx = if decrypt { 15 - i } else { i };
-            let old_r = r;
-            let f_out = self.f_function(r as u32, self.round_keys[key_idx] as u32);
-            r = l ^ (f_out as u64);
-            l = old_r;
+            let next = left ^ self.f_function(right, self.round_keys[key_idx]);
+            left = right;
+            right = next;
         }
 
         // Combine (R first, then L)
-        let combined = (r << 32) | l;
-
-        // Apply final permutation
-        for i in 0..64 {
-            let bit = (combined >> (63 - FP[i])) & 1;
-            out[FP[i] / 8 - 1] |= (bit as u8) << (8 - FP[i] % 8);
-        }
+        let combined = (u64::from(right) << 32) | u64::from(left);
+        *out = select_bits(combined, 64, &FP).to_be_bytes();
     }
 
     /// The F function of DES
-    fn f_function(&self, r: u32, key: u32) -> u32 {
+    fn f_function(&self, r: u32, key: u64) -> u32 {
         // Expansion (E-box) - takes 32 bits, produces 48 bits (stored in u64)
         let expanded = expand_bits(r);
 
-        // XOR with round key (lower 32 bits of 48-bit key)
-        let xored = expanded ^ ((key as u64) & 0xFFFFFFFFFFFF);
+        let xored = expanded ^ key;
 
         // S-box substitution
         let mut output = 0u32;
@@ -236,6 +211,12 @@ impl DesCipher {
         // Permutation (P-box)
         permute(output)
     }
+}
+
+fn select_bits(input: u64, width: usize, positions: &[usize]) -> u64 {
+    positions.iter().fold(0, |output, position| {
+        (output << 1) | ((input >> (width - position)) & 1)
+    })
 }
 
 /// Expand 32 bits to 48 using E-box
@@ -317,8 +298,8 @@ impl TripleDes {
         let mut result = Vec::new();
         let mut iv_reg = *iv;
 
-        // Process complete blocks
-        for chunk in data.chunks(DES_BLOCK_SIZE) {
+        let mut chunks = data.chunks_exact(DES_BLOCK_SIZE);
+        for chunk in &mut chunks {
             let mut block = [0u8; DES_BLOCK_SIZE];
             
             // XOR with IV (or previous ciphertext)
@@ -332,23 +313,14 @@ impl TripleDes {
             iv_reg = ciphertext;
         }
 
-        // Add PKCS#7 padding
-        let pad_len = DES_BLOCK_SIZE - (data.len() % DES_BLOCK_SIZE);
-        let _padding = vec![pad_len as u8; pad_len];
-        let last_block = data.chunks(DES_BLOCK_SIZE).last().unwrap_or(&[]);
-        let mut block = [0u8; DES_BLOCK_SIZE];
-        block[..last_block.len()].copy_from_slice(last_block);
-        
-        for i in 0..pad_len {
-            block[DES_BLOCK_SIZE - 1 - i] = pad_len as u8;
-        }
-        
-        let mut ciphertext = [0u8; DES_BLOCK_SIZE];
-        for i in 0..DES_BLOCK_SIZE {
-            ciphertext[i] = block[i] ^ iv_reg[i];
+        let tail = chunks.remainder();
+        let mut block = [(DES_BLOCK_SIZE - tail.len()) as u8; DES_BLOCK_SIZE];
+        block[..tail.len()].copy_from_slice(tail);
+        for (byte, previous) in block.iter_mut().zip(iv_reg) {
+            *byte ^= previous;
         }
         let mut encrypted_last = [0u8; DES_BLOCK_SIZE];
-        self.encrypt_block(&ciphertext, &mut encrypted_last);
+        self.encrypt_block(&block, &mut encrypted_last);
         result.extend_from_slice(&encrypted_last);
 
         result
@@ -377,16 +349,39 @@ impl TripleDes {
             iv_reg = chunk.try_into().unwrap();
         }
 
-        // Remove PKCS#7 padding
-        if let Some(&pad_len) = result.last() {
-            if pad_len as usize <= DES_BLOCK_SIZE && pad_len as usize <= result.len() {
-                let valid = result[result.len() - pad_len as usize..].iter().all(|&x| x == pad_len);
-                if valid {
-                    result.truncate(result.len() - pad_len as usize);
-                }
-            }
-        }
-
+        crate::strip_pkcs7(&mut result, DES_BLOCK_SIZE)?;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn des_known_answer_overwrites_output() {
+        let cipher = DesCipher::new(&0x1334_5779_9bbc_dff1u64.to_be_bytes());
+        let plaintext = 0x0123_4567_89ab_cdefu64.to_be_bytes();
+        let expected = 0x85e8_1354_0f0a_b405u64.to_be_bytes();
+        let mut output = [0xff; DES_BLOCK_SIZE];
+        cipher.encrypt_block(&plaintext, &mut output);
+        assert_eq!(output, expected);
+        cipher.decrypt_block(&expected, &mut output);
+        assert_eq!(output, plaintext);
+    }
+
+    #[test]
+    fn triple_des_cbc_partial_and_aligned_blocks() {
+        let key = 0x0123_4567_89ab_cdef_2345_6789_abcd_ef01u128.to_be_bytes();
+        let mut triple_key = [0; TRIPLE_DES_KEY_SIZE];
+        triple_key[..16].copy_from_slice(&key);
+        triple_key[16..].copy_from_slice(&0x4567_89ab_cdef_0123u64.to_be_bytes());
+        let cipher = TripleDes::new(&triple_key);
+        let iv = 0xfedc_ba98_7654_3210u64.to_be_bytes();
+        assert_eq!(cipher.encrypt_cbc(b"Plan 9!", &iv), 0x60de_6317_46af_51bbu64.to_be_bytes());
+        for plain in [b"".as_slice(), b"Plan 9!", b"Plan 9!!", b"Plan 9!! Plan 9!!"] {
+            let encrypted = cipher.encrypt_cbc(plain, &iv);
+            assert_eq!(cipher.decrypt_cbc(&encrypted, &iv).unwrap(), plain);
+        }
     }
 }

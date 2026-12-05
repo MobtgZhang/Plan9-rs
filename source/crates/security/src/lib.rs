@@ -88,6 +88,22 @@ pub use crate::random::{Csprng, fill, fill_secure, u32, u64, usize, init, add_en
 /// Result type for security operations
 pub type Result<T> = core::result::Result<T, SecurityError>;
 
+fn strip_pkcs7(data: &mut alloc::vec::Vec<u8>, block_size: usize) -> Result<()> {
+    let padding = *data.last().ok_or(SecurityError::InvalidInputLength)?;
+    let length = usize::from(padding);
+    let start = data.len().checked_sub(block_size).ok_or(SecurityError::InvalidInputLength)?;
+    let mut mismatch = 0;
+    for (index, byte) in data[start..].iter().rev().enumerate() {
+        let mask = 0u8.wrapping_sub(u8::from(index < length));
+        mismatch |= (byte ^ padding) & mask;
+    }
+    if length == 0 || length > block_size || mismatch != 0 {
+        return Err(SecurityError::AuthenticationFailed);
+    }
+    data.truncate(data.len() - length);
+    Ok(())
+}
+
 /// Security-related errors
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecurityError {

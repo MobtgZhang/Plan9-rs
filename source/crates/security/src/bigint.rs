@@ -103,24 +103,12 @@ impl BigInt {
 
     /// Create a BigInt with a specific number of bits (random-like, for testing)
     pub fn from_random_bits(bits: usize) -> Self {
-        let digits_needed = (bits + DIGIT_BITS - 1) / DIGIT_BITS;
-        let mut digits = Vec::with_capacity(digits_needed);
-
-        for i in 0..digits_needed {
-            // Simple pseudo-random for now - in production use a real PRNG
-            let seed: u32 = ((i as u32).wrapping_mul(1103515245).wrapping_add(12345)) % (1 << 31);
-            digits.push(seed);
+        let mut bytes = alloc::vec![0; bits.div_ceil(8)];
+        if !bytes.is_empty() {
+            crate::random::fill(&mut bytes);
+            bytes[0] &= u8::MAX >> ((8 - bits % 8) % 8);
         }
-
-        // Mask the top digit if needed
-        if bits % DIGIT_BITS != 0 {
-            let mask = (1u32 << (bits % DIGIT_BITS)) - 1;
-            if let Some(last) = digits.last_mut() {
-                *last &= mask;
-            }
-        }
-
-        Self::normalize(Self { sign: 1, digits })
+        Self::from_bytes_be(&bytes)
     }
 
     // =========================================================================
@@ -376,14 +364,8 @@ impl BigInt {
             return self.divmod_digit(&other.digits[0], other.sign);
         }
 
-        // Estimate quotient using long division
         let n_len = self.digits.len();
         let d_len = other.digits.len();
-
-        // Single digit divisor optimization
-        if d_len == 1 {
-            return self.divmod_digit(&other.digits[0], other.sign);
-        }
 
         // Multi-digit division using schoolbook algorithm
         let mut quotient = vec![0u32; n_len - d_len + 1];
@@ -391,13 +373,18 @@ impl BigInt {
 
         for i in (0..quotient.len()).rev() {
             // Binary search for quotient digit
-            let mut lo = 0;
+            let mut lo = 0u32;
             let mut hi = DIGIT_MASK;
 
             while lo < hi {
-                let mid = (lo + hi + 1) / 2;
-                let t = self.mul_digit(&other.digits, mid);
-                if self.cmp_mag(&Self { sign: 1, digits: t }) <= Ordering::Greater {
+                let mid = lo + (hi - lo).div_ceil(2);
+                let product = Self::mul_digit(&other.digits, mid);
+                let available = &remainder[i..];
+                let length = available.iter().rposition(|&word| word != 0).map_or(0, |last| last + 1);
+                let comparison = product.len().cmp(&length).then_with(|| {
+                    product.iter().rev().cmp(available[..length].iter().rev())
+                });
+                if comparison != Ordering::Greater {
                     lo = mid;
                 } else {
                     hi = mid - 1;
@@ -408,41 +395,32 @@ impl BigInt {
 
             if lo > 0 {
                 // Subtract lo * other from remainder
-                let product = self.mul_digit(&other.digits, lo);
+                let product = Self::mul_digit(&other.digits, lo);
                 self.sub_digit_from(&mut remainder, &product, i);
             }
         }
 
         let sign = self.sign * other.sign;
         let q = Self::normalize(Self { sign, digits: quotient });
-        let r = Self::normalize(Self { sign: 1, digits: remainder });
+        let r = Self::normalize(Self { sign: self.sign, digits: remainder });
         (q, r)
     }
 
     /// Multiply by a single digit
-    fn mul_digit(&self, other: &[u32], digit: u32) -> Vec<u32> {
+    fn mul_digit(other: &[u32], digit: u32) -> Vec<u32> {
         if digit == 0 {
             return Vec::new();
         }
 
-        let mut result = vec![0u32; self.digits.len() + other.len()];
+        let mut result = Vec::with_capacity(other.len() + 1);
         let mut carry = 0u64;
-
-        for i in 0..self.digits.len() {
-            for j in 0..other.len() {
-                let prod = (self.digits[i] as u64) * (other[j] as u64) + (result[i + j] as u64) + carry;
-                result[i + j] = (prod & DIGIT_MASK as u64) as u32;
-                carry = prod >> DIGIT_BITS;
-            }
-            result[i + other.len()] += carry as u32;
-            carry = 0;
+        for &word in other {
+            let product = u64::from(word) * u64::from(digit) + carry;
+            result.push(product as u32);
+            carry = product >> DIGIT_BITS;
         }
-
-        while let Some(&last) = result.last() {
-            if last != 0 {
-                break;
-            }
-            result.pop();
+        if carry != 0 {
+            result.push(carry as u32);
         }
 
         result
@@ -487,7 +465,7 @@ impl BigInt {
             panic!("division by zero");
         }
         if *divisor == 1 {
-            return (self.clone(), Self::zero());
+            return (Self { sign: self.sign * sign, digits: self.digits.clone() }, Self::zero());
         }
 
         let mut quotient = Vec::with_capacity(self.digits.len());
@@ -500,8 +478,9 @@ impl BigInt {
         }
 
         quotient.reverse();
-        let q = Self::normalize(Self { sign, digits: quotient });
-        let r = Self::from_u64(remainder);
+        let q = Self::normalize(Self { sign: self.sign * sign, digits: quotient });
+        let mut r = Self::from_u64(remainder);
+        r.sign *= self.sign;
         (q, r)
     }
 
@@ -698,17 +677,17 @@ impl BigInt {
 
     /// Compute GCD of self and other
     pub fn gcd(&self, other: &BigInt) -> Self {
-        let (_, g, _) = self.extended_gcd(other);
+        let (g, _, _) = self.extended_gcd(other);
         g
     }
 
     /// Extended Euclidean algorithm: returns (gcd, x, y) such that ax + by = gcd
     pub fn extended_gcd(&self, other: &BigInt) -> (Self, Self, Self) {
         if other.is_zero() {
-            return (self.abs(), Self::one(), Self::zero());
+            return (self.abs(), Self::from_i64(self.sign as i64), Self::zero());
         }
         if self.is_zero() {
-            return (other.abs(), Self::zero(), Self::one());
+            return (other.abs(), Self::zero(), Self::from_i64(other.sign as i64));
         }
 
         let mut old_r = self.clone();
@@ -732,7 +711,11 @@ impl BigInt {
             t = new_t;
         }
 
-        (old_r, old_s, old_t)
+        if old_r.sign < 0 {
+            (old_r.neg(), old_s.neg(), old_t.neg())
+        } else {
+            (old_r, old_s, old_t)
+        }
     }
 
     // =========================================================================
@@ -916,15 +899,10 @@ impl BigInt {
 
         // Perform rounds of Miller-Rabin test
         let rounds = if rounds == 0 { 18 } else { rounds };
+        let witness_count = self.sub(&Self::from_u32(3));
 
         for _ in 0..rounds {
-            // Generate random base a in range [2, n-2]
-            let bit_len = self.bit_length();
-            let mut a = Self::from_random_bits(bit_len);
-            a = a.modulo(&n_minus_1); // Now in range [0, n-2]
-            if a.is_zero() || a.is_one() {
-                a = Self::two();
-            }
+            let a = crate::prime::random_in_range(&witness_count).add(&Self::two());
 
             // Compute a^m mod n
             let mut x = a.mod_exp(&m, self);
@@ -1068,13 +1046,11 @@ impl BigInt {
         }
 
         // Strip prefix if present
-        let digits_start = if remaining.starts_with("0x") || remaining.starts_with("0X") {
-            2
-        } else if remaining.starts_with("0b") || remaining.starts_with("0B") ||
-                  remaining.starts_with("0o") || remaining.starts_with("0O") {
-            2
-        } else {
-            0
+        let digits_start = match remaining.as_bytes() {
+            [b'0', b'x' | b'X', ..] if radix == 16 => 2,
+            [b'0', b'b' | b'B', ..] if radix == 2 => 2,
+            [b'0', b'o' | b'O', ..] if radix == 8 => 2,
+            _ => 0,
         };
 
         let digits = &remaining[digits_start..];
@@ -1094,7 +1070,7 @@ impl BigInt {
             result = result.add(&Self::from_u32(digit));
         }
 
-        if sign < 0 {
+        if sign < 0 && !result.is_zero() {
             result.sign = -1;
         }
 
@@ -1198,6 +1174,9 @@ impl BigInt {
     /// use plan9_security::bigint::BigInt;
     /// let n = BigInt::from_u64(255);
     /// assert_eq!(n.to_str(16), "ff");
+    /// assert_eq!(n.to_str(10), "255");
+    /// assert_eq!(BigInt::from_str("-Zz", 36).unwrap().to_str(36), "-zz");
+    /// assert_eq!(BigInt::from_str("0b", 16).unwrap().to_str(16), "b");
     /// ```
     pub fn to_str(&self, radix: u32) -> String {
         if radix < 2 || radix > 36 {
@@ -1212,9 +1191,9 @@ impl BigInt {
         let mut n = self.abs();
 
         while !n.is_zero() {
-            let (q, r) = n.divmod_digit(&32, 1); // Use 32-bit digits
-            let digit = r.digits.get(0).copied().unwrap_or(0) as u32;
-            result.push(digit_to_char((digit % radix) as u32));
+            let (q, r) = n.divmod_digit(&radix, 1);
+            let digit = r.digits.first().copied().unwrap_or(0);
+            result.push(digit_to_char(digit));
             n = q;
         }
 
@@ -1237,23 +1216,9 @@ impl BigInt {
 
 /// Convert a character to its digit value
 fn char_to_digit(c: char, radix: u32) -> Result<u32, ParseBigIntError> {
-    let digit = if c.is_ascii_digit() {
-        c.to_digit(10).unwrap()
-    } else if c.is_ascii_hexdigit() {
-        c.to_digit(16).unwrap()
-    } else {
-        return Err(ParseBigIntError {
-            message: format!("invalid character: {}", c),
-        });
-    };
-
-    if digit >= radix {
-        return Err(ParseBigIntError {
-            message: format!("digit {} out of range for radix {}", digit, radix),
-        });
-    }
-
-    Ok(digit)
+    c.to_digit(radix).ok_or_else(|| ParseBigIntError {
+        message: format!("invalid digit {} for radix {}", c, radix),
+    })
 }
 
 /// Convert a digit (0-35) to its character representation

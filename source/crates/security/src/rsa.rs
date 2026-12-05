@@ -4,10 +4,10 @@
 //!
 //! ## Usage
 //!
-//! ```rust
-//! use plan9_security::rsa::{RSAKeyPair, RSAPublicKey};
+//! ```no_run
+//! use plan9_security::rsa::RSAKeyPair;
 //!
-//! let (private, public) = RSAKeyPair::generate(2048);
+//! let (private, public) = RSAKeyPair::generate(2048, 65537);
 //! let ciphertext = public.encrypt(b"Hello");
 //! let plaintext = private.decrypt(&ciphertext).unwrap();
 //! ```
