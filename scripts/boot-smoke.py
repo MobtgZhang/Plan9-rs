@@ -89,6 +89,7 @@ class Qmp:
     def __init__(self, sock):
         self.socket = sock
         self.stream = sock.makefile("rb")
+        self.deleted_devices = set()
         greeting = self.receive()
         if "QMP" not in greeting:
             raise RuntimeError(f"invalid QMP greeting: {greeting}")
@@ -98,7 +99,17 @@ class Qmp:
         line = self.stream.readline()
         if not line:
             raise RuntimeError("QEMU closed QMP")
-        return json.loads(line)
+        message = json.loads(line)
+        if message.get("event") == "DEVICE_DELETED":
+            device = message["data"].get("device")
+            if device is not None:
+                self.deleted_devices.add(device)
+        return message
+
+    def wait_device_deleted(self, device):
+        while device not in self.deleted_devices:
+            self.receive()
+        self.deleted_devices.remove(device)
 
     def call(self, operation, **arguments):
         request = {"execute": operation, "arguments": arguments}
@@ -789,7 +800,7 @@ def serve_9p(listener, factotum=False, disconnect=False, executables=None, versi
     completed_clunks = 0
     shared_offset = 0
     with listener.accept()[0] as connection:
-        connection.settimeout(25)
+        connection.settimeout(90 if factotum else 25)
         with connection.makefile("rb") as reader:
             while header := reader.read(7):
                 size, kind, tag = struct.unpack("<IBH", header)
@@ -1255,15 +1266,10 @@ def check_acid_registers(output, pc, sp):
         raise RuntimeError(f"acid could not recover the guest PC, SP and crash-stack marker: {output!r}")
 
 
-def prepare_native_acid_iso(source, destination):
+def prepare_native_iso(source, destination, profile):
     replacements = {
         "/cfg/plan9.ini": b"cdboot=yes\nconsole=0\nvgasize=text\nbootfile=/amd64/9pc64\n",
-        "/usr/glenda/lib/profile": (
-            b"dossrv -r -f /dev/sdC0/data\n"
-            b"mount /srv/dos /n/dos\n"
-            b"acid -m amd64 -l /n/dos/crash.acid /n/dos/crash.core </n/dos/acid.in\n"
-            b"echo P9NATIVE-END\n"
-        ),
+        "/usr/glenda/lib/profile": profile,
     }
     args = ["xorriso", "-indev", str(source)]
     for name in replacements:
@@ -1292,7 +1298,11 @@ def check_native_acid(source, core, module, pc, sp, marker_address, log_path):
     iso = directory / "9front.iso"
     disk = directory / "payload.img"
     commands = directory / "acid.in"
-    prepare_native_acid_iso(source, iso)
+    prepare_native_iso(source, iso,
+                       b"dossrv -r -f /dev/sdC0/data\n"
+                       b"mount /srv/dos /n/dos\n"
+                       b"acid -m amd64 -l /n/dos/crash.acid /n/dos/crash.core </n/dos/acid.in\n"
+                       b"echo P9NATIVE-END\n")
     commands.write_text(f'print("P9REG ", p9pc, " ", p9sp, " ", p9read64({marker_address:#x}), "\\n");\n')
     with disk.open("xb") as payload:
         payload.truncate(8 << 20)
@@ -1888,7 +1898,7 @@ def check_venti_arena_migration(binaries, environment, directory, rust_venti, lo
 
 
 @contextmanager
-def fossil_console(binaries, environment, disk, venti_address, log):
+def fossil_console(binaries, environment, disk, venti_address, log, *, open_flags="-P"):
     with socket.socket() as reserve:
         reserve.bind(("127.0.0.1", 0))
         port = reserve.getsockname()[1]
@@ -1897,7 +1907,7 @@ def fossil_console(binaries, environment, disk, venti_address, log):
     commands = [f"fsys main config {disk}"]
     if venti_address:
         commands.append(f"fsys main venti {venti_address}")
-    commands.extend(("fsys main open -P -c 1000", "uname root :root", f"listen tcp!127.0.0.1!{port}"))
+    commands.extend((f"fsys main open {open_flags} -c 1000", "uname root :root", f"listen tcp!127.0.0.1!{port}"))
     argv = ["setsid", "--ctty", binaries / "fossil/fossil", "-t"]
     for command in commands:
         argv.extend(("-c", command))
@@ -2175,42 +2185,50 @@ def rust_factotum(binary, directory, domain, password, log, *, user="root", serv
             agent.wait(timeout=5)
 
 
+def receive_aan_frame(connection):
+    def exact(length):
+        output = bytearray()
+        while len(output) < length:
+            chunk = connection.recv(length - len(output))
+            if not chunk:
+                raise RuntimeError("AAN closed in the middle of a frame")
+            output.extend(chunk)
+        return output
+
+    length, sequence, ack = struct.unpack("<III", exact(12))
+    if length > 8192:
+        raise RuntimeError(f"invalid AAN payload length {length}")
+    return sequence, ack, exact(length)
+
+
+def send_aan_frame(connection, sequence, ack, data):
+    connection.sendall(struct.pack("<III", len(data), sequence, ack) + data)
+
+
 def check_aan_reconnect(shell):
-    def receive(connection):
-        def exact(length):
-            output = bytearray()
-            while len(output) < length:
-                chunk = connection.recv(length - len(output))
-                if not chunk:
-                    raise RuntimeError("AAN closed in the middle of a frame")
-                output.extend(chunk)
-            return output
-
-        length, sequence, ack = struct.unpack("<III", exact(12))
-        return sequence, ack, exact(length)
-
-    def send(connection, sequence, ack, data):
-        connection.sendall(struct.pack("<III", len(data), sequence, ack) + data)
+    def expect_frame(connection, expected):
+        while True:
+            frame = receive_aan_frame(connection)
+            if frame == expected:
+                return
+            if frame[0] != 0xFFFFFFFF or frame[2] or frame[1] > expected[1]:
+                raise RuntimeError(f"AAN: expected {expected!r}, got {frame!r}")
 
     def peer(listener):
         connection, _ = listener.accept()
         with connection:
             connection.settimeout(15)
-            if receive(connection) != (0, 0, b"aan-outbound"):
-                raise RuntimeError("invalid initial AAN data")
-            send(connection, 0, 0, b"aan-initial\n")
-            if receive(connection) != (0xFFFFFFFF, 1, b""):
-                raise RuntimeError("AAN heartbeat did not acknowledge delivered data")
+            expect_frame(connection, (0, 0, b"R"))
+            send_aan_frame(connection, 0, 0, b"aan-initial\n")
+            expect_frame(connection, (0xFFFFFFFF, 1, b""))
         connection, _ = listener.accept()
         with connection:
             connection.settimeout(15)
-            if receive(connection) != (0, 1, b"aan-outbound"):
-                raise RuntimeError("AAN failed to replay unacknowledged data")
-            send(connection, 0, 1, b"aan-initial\n")
-            send(connection, 1, 1, b"aan-after-reconnect\n")
-            if receive(connection) != (0xFFFFFFFF, 2, b""):
-                raise RuntimeError("AAN did not acknowledge the post-reconnect frame")
-            send(connection, 2, 1, b"")
+            expect_frame(connection, (0, 1, b"R"))
+            send_aan_frame(connection, 0, 1, b"aan-initial\n")
+            send_aan_frame(connection, 1, 1, b"aan-after-reconnect\n")
+            expect_frame(connection, (0xFFFFFFFF, 2, b""))
+            send_aan_frame(connection, 2, 1, b"")
 
     def one_way_peer(listener):
         connection, _ = listener.accept()
@@ -2219,18 +2237,35 @@ def check_aan_reconnect(shell):
             for start in range(0, 24, 10):
                 sequences = range(start, min(start + 10, 24))
                 for sequence in sequences:
-                    send(connection, sequence, 0, f"aan-window-{sequence}\n".encode())
+                    send_aan_frame(connection, sequence, 0, f"aan-window-{sequence}\n".encode())
                 for sequence in sequences:
-                    if receive(connection) != (0xFFFFFFFF, sequence + 1, b""):
-                        raise RuntimeError("AAN did not advance the one-way send window")
-            send(connection, 24, 0, b"")
+                    expect_frame(connection, (0xFFFFFFFF, sequence + 1, b""))
+            send_aan_frame(connection, 24, 0, b"")
+
+    def closing_peer(listener):
+        with listener.accept()[0] as connection:
+            connection.settimeout(8)
+            expect_frame(connection, (0, 0, b"C"))
+            expect_frame(connection, (1, 0, b""))
+            send_aan_frame(connection, 0, 1, b"aan-final-inbound\n")
+            expect_frame(connection, (0xFFFFFFFF, 1, b""))
+        with listener.accept()[0] as connection:
+            connection.settimeout(8)
+            expect_frame(connection, (1, 1, b""))
+            send_aan_frame(connection, 1, 1, b"")
+            expect_frame(connection, (0xFFFFFFFF, 2, b""))
+        with listener.accept()[0] as connection:
+            connection.settimeout(8)
+            expect_frame(connection, (1, 2, b""))
+            send_aan_frame(connection, 1, 2, b"")
+            expect_frame(connection, (0xFFFFFFFF, 2, b""))
 
     with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as worker:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
         listener.settimeout(20)
         future = worker.submit(peer, listener)
-        command = (b"{ printf aan-outbound; sleep 12 } | aan -c -m 10 tcp!10.0.2.2!"
+        command = (b"{ printf R; sleep 12 } | aan -c -m 10 tcp!10.0.2.2!"
                    + str(listener.getsockname()[1]).encode())
         output = shell.command(command, timeout=36)
         future.result(timeout=20)
@@ -2246,6 +2281,334 @@ def check_aan_reconnect(shell):
         future.result(timeout=10)
         if output.splitlines() != [f"aan-window-{sequence}".encode() for sequence in range(24)]:
             raise RuntimeError(f"AAN lost one-way stream data: {output!r}")
+
+    with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as worker:
+        port = listen_local(listener)
+        listener.settimeout(12)
+        result = worker.submit(closing_peer, listener)
+        command = (b"printf C | aan -c -r -m 8 tcp!10.0.2.2!"
+                   + str(port).encode() + b" | cat; echo aan-close-pipeline-finished")
+        output = shell.command(command, timeout=45).partition(b"\n")[2]
+        result.result(timeout=12)
+        if output.splitlines() != [b"aan-final-inbound", b"aan-close-pipeline-finished"]:
+            raise RuntimeError(f"AAN lost or duplicated data during reliable close: {output!r}")
+
+
+def check_native_aan(shell, source, log_path):
+    def relay(rust_listener, native_listener):
+        with rust_listener.accept()[0] as rust, native_listener.accept()[0] as native:
+            for origin, target, expected in ((rust, native, b"rust-before\n"),
+                                             (native, rust, b"native-before\n")):
+                origin.settimeout(10)
+                line = bytearray()
+                next_sequence = 0
+                while len(line) < len(expected):
+                    sequence, ack, data = receive_aan_frame(origin)
+                    if sequence == 0xFFFFFFFF:
+                        continue
+                    if sequence != next_sequence or not data:
+                        raise RuntimeError(f"unexpected initial AAN frame: {sequence} {data!r}")
+                    send_aan_frame(target, sequence, ack, data)
+                    next_sequence += 1
+                    line.extend(data)
+                if line != expected:
+                    raise RuntimeError(f"unexpected initial AAN data: {line!r}")
+
+        with rust_listener.accept()[0] as rust, native_listener.accept()[0] as native, \
+                selectors.DefaultSelector() as selector:
+            for origin, target in ((rust, native), (native, rust)):
+                origin.settimeout(15)
+                selector.register(origin, selectors.EVENT_READ, target)
+            deadline = time.monotonic() + 45
+            while selector.get_map():
+                ready = selector.select(max(0, deadline - time.monotonic()))
+                if not ready:
+                    raise TimeoutError("native AAN did not finish after reconnect")
+                for key, _ in ready:
+                    origin, target = key.fileobj, key.data
+                    data = origin.recv(8192)
+                    if data:
+                        try:
+                            target.sendall(data)
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass
+                    else:
+                        selector.unregister(origin)
+                        try:
+                            target.shutdown(socket.SHUT_WR)
+                        except OSError:
+                            pass
+
+    def command(identity, port):
+        return (b"{ echo " + identity + b"-before; sleep 12; echo " + identity
+                + b"-after; sleep 8 } | aan -c -m 20 tcp!10.0.2.2!" + str(port).encode())
+
+    with tempfile.TemporaryDirectory(prefix="native-aan-") as temp, ExitStack() as stack:
+        iso = Path(temp) / "9front.iso"
+        prepare_native_iso(source.resolve(strict=True), iso,
+                           b"ip/ipconfig -g 10.0.2.2 ether /net/ether0 10.0.2.15 255.255.255.0\n"
+                           b"echo AAN-NATIVE-READY\n")
+        log = stack.enter_context(log_path.open("wb", buffering=0))
+        selector = stack.enter_context(selectors.DefaultSelector())
+        qemu = ["qemu-system-x86_64", "-cpu", "max", "-m", "512", "-boot", "d", "-cdrom", iso,
+                "-display", "none", "-monitor", "none", "-serial", "stdio", "-nic", "user,model=e1000"]
+        process = stack.enter_context(subprocess.Popen(qemu, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                        stderr=subprocess.STDOUT))
+        stack.callback(process.kill)
+        native = SerialShell(process, selector, log)
+        native.read_until(re.compile(rb"bootargs is [^\r\n]+\] "), 90, "9front boot prompt")
+        native.send(b"")
+        native.read_until(re.compile(rb"user\[glenda\]: "), 60, "9front login prompt")
+        native.send(b"")
+        native.read_until(re.compile(rb"(?m)^AAN-NATIVE-READY\r?\n"), 60, "9front network setup")
+        rust_listener = stack.enter_context(socket.socket())
+        native_listener = stack.enter_context(socket.socket())
+        rust_port, native_port = listen_local(rust_listener), listen_local(native_listener)
+        worker = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        result = worker.submit(relay, rust_listener, native_listener)
+        check_exit = b" && echo AAN-EXIT-OK || echo AAN-EXIT-FAILED $status"
+        native.send(command(b"native", native_port) + check_exit + b"; echo AAN-NATIVE-DONE")
+        output = shell.command(command(b"rust", rust_port) + check_exit, timeout=60)
+        native_output = native.read_until(re.compile(rb"(?m)^AAN-NATIVE-DONE\r?\n"),
+                                          30, "native AAN completion")
+        result.result(timeout=10)
+        for received, peer in ((output, b"native"), (native_output, b"rust")):
+            received_lines = received.splitlines()
+            if b"AAN-EXIT-OK" not in received_lines:
+                raise RuntimeError(f"AAN command receiving {peer!r} failed: {received!r}")
+            lines = [line for line in received_lines if line.startswith(peer + b"-")]
+            if lines != [peer + b"-before", peer + b"-after"]:
+                raise RuntimeError(f"native AAN lost or duplicated {peer!r} stream data: {received!r}")
+
+
+def usb_disk_seed(offset):
+    return (offset * 13 + (offset >> 9) * 17) & 0xff
+
+
+def prepare_xhci(directory, arch):
+    writable = directory / "usb-rw.img"
+    protected = directory / "usb-ro.img"
+    initial = bytes(usb_disk_seed(index) for index in range(2 << 20))
+    writable.write_bytes(initial)
+    protected.write_bytes(bytes(byte ^ 0x69 for byte in initial))
+    devices = ["-machine", "i8042=off"] if arch == "x86_64" else []
+    pci_bus = ",bus=pciB,addr=2" if arch == "sparc64" else ""
+    second_pci_bus = ",bus=pciB,addr=3" if arch == "sparc64" else ""
+    devices += ["-device", "qemu-xhci,id=smokexhci" + pci_bus,
+               "-device", "qemu-xhci,id=smokexhci2" + second_pci_bus,
+               "-device", "usb-kbd,bus=smokexhci.0,port=1,id=smokekbd",
+               "-device", "usb-mouse,bus=smokexhci2.0,port=1,id=smokemouse",
+               "-blockdev", f"driver=raw,node-name=usbrw,file.driver=file,file.filename={writable}",
+               "-blockdev", f"driver=raw,node-name=usbro,read-only=on,file.driver=file,file.filename={protected}"]
+    return devices, writable, protected, initial
+
+
+def check_usb_images(writable, protected, initial):
+    expected = bytearray(initial)
+    for sector in range(8, 144):
+        expected[sector * 512:(sector + 1) * 512] = bytes([sector ^ 0xa5]) * 512
+    expected[200 * 512:208 * 512] = bytes(usb_disk_seed(index) ^ 0x5a for index in range(4096))
+    if writable.read_bytes() != expected or protected.read_bytes() != bytes(byte ^ 0x69 for byte in initial):
+        raise RuntimeError("USB BOT writes did not persist exactly within the requested sectors")
+
+
+def check_xhci(shell, qmp):
+    boot = shell.read_prompt(90)
+    if boot.count(b"[xhci] command ring online") != 2:
+        raise RuntimeError("two xHCI controllers did not complete their first DMA commands")
+    expect_line(shell, b"cat /dev/usb/ctl", b"xhci online devices 2")
+    qmp.call("device_add", driver="usb-bot", bus="smokexhci.0", port="3", id="smokedisk")
+    qmp.call("device_add", driver="scsi-hd", bus="smokedisk.0", lun=0, drive="usbrw")
+    qmp.call("device_add", driver="scsi-hd", bus="smokedisk.0", lun=1, drive="usbro",
+             logical_block_size=4096, physical_block_size=4096)
+    qmp.call("qom-set", path="/machine/peripheral/smokedisk", property="attached", value=True)
+    expect_line(shell, b"echo probe > /dev/usb/ctl && cat /dev/usb/ctl", b"xhci online devices 3")
+    found = shell.command(b"for (p in /dev/usb/[0-9]*) cat $p/ctl")
+    match = re.search(rb"(?m)^port (\d+) speed [1-3] [\da-f]{4}:[\da-f]{4} boot-keyboard$", found)
+    if not match:
+        raise RuntimeError(f"USB boot keyboard not enumerated: {found!r}")
+    mouse = re.search(rb"(?m)^port (\d+) speed [1-3] [\da-f]{4}:[\da-f]{4} boot-mouse$", found)
+    if not mouse:
+        raise RuntimeError(f"USB boot mouse not enumerated: {found!r}")
+    keyboard_controller, keyboard_port = divmod(int(match[1]), 256)
+    mouse_controller, mouse_port = divmod(int(mouse[1]), 256)
+    if keyboard_controller == mouse_controller or keyboard_port != mouse_port:
+        raise RuntimeError(f"xHCI controllers did not expose distinct names for the same port: {found!r}")
+    writable = re.search(rb"(?m)^port (\d+) speed 4 [\da-f]{4}:[\da-f]{4} mass-storage block 512 bytes 2097152 rw$", found)
+    if not writable:
+        raise RuntimeError(f"SuperSpeed USB BOT LUN 0 did not report the expected geometry: {found!r}")
+    disk = b"/dev/usb/" + writable[1]
+    expect_line(shell, b"cat " + disk + b"/ctl1", b"lun 1 block 4096 bytes 2097152 ro")
+    command = b"/bin/aux/procsmoke usb-disk "
+    expect_line(shell, command + disk + b"/data rw", b"usb-disk-rw-ok", timeout=60)
+    expect_line(shell, b"echo sync > " + disk + b"/ctl && echo usb-disk-sync-ok", b"usb-disk-sync-ok")
+    expect_line(shell, command + disk + b"/data1 ro", b"usb-disk-ro-ok")
+    shell.send(command + disk + b"/data unplug " + disk + b"/data1")
+    shell.read_until(re.compile(rb"(?m)^usb-disk-unplug-ready\r?\n"), 10, "open USB disk before unplug")
+    qmp.call("device_del", id="smokedisk")
+    if b"usb-disk-unplug-ok" not in shell.read_prompt(15).splitlines():
+        raise RuntimeError("an already open USB disk fd survived disconnect")
+    expect_line(shell, b"echo probe > /dev/usb/ctl && cat /dev/usb/ctl", b"xhci online devices 2")
+    qmp.wait_device_deleted("smokedisk")
+    qmp.call("device_add", driver="usb-storage", bus="smokexhci.0", port="3", id="smokewrite2", drive="usbrw")
+    expect_line(shell, b"echo probe > /dev/usb/ctl && cat /dev/usb/ctl", b"xhci online devices 3")
+    expect_line(shell, command + disk + b"/data reconnected", b"usb-disk-reconnect-ok")
+    expect_line(shell, command + disk + b"/data1 missing", b"usb-lun-removed-ok")
+    shell.send(b"/bin/aux/procsmoke usb-mouse /dev/usb/" + mouse[1] + b"/hid")
+    ready = re.compile(rb"(?m)^usb-mouse-ready\r?\n")
+    shell.read_until(ready, 10, "queue USB mouse press")
+    deadline = time.monotonic() + 5
+    while not any(device["current"] and device["name"] == "QEMU HID Mouse"
+                  for device in qmp.call("query-mice")):
+        if time.monotonic() >= deadline:
+            raise RuntimeError("QEMU did not activate the USB mouse")
+        time.sleep(0.01)
+    qmp.call("input-send-event", events=[
+        {"type": "btn", "data": {"down": True, "button": "left"}},
+        {"type": "rel", "data": {"axis": "x", "value": 13}},
+        {"type": "rel", "data": {"axis": "y", "value": -7}},
+    ])
+    shell.read_until(ready, 10, "queue USB mouse release")
+    qmp.call("input-send-event", events=[{"type": "btn", "data": {"down": False, "button": "left"}}])
+    result = shell.read_prompt(15)
+    if b"usb-mouse-ok" not in result.splitlines():
+        raise RuntimeError(f"xHCI mouse boot report validation failed: {result!r}")
+    port = b"/dev/usb/" + match[1]
+    command = b"/bin/aux/procsmoke usb-keyboard " + port + b"/hid"
+    for reconnect in (False, True):
+        if reconnect:
+            qmp.call("device_del", id="smokekbd")
+            expect_line(shell, b"echo probe > /dev/usb/ctl && cat /dev/usb/ctl", b"xhci online devices 2")
+            qmp.wait_device_deleted("smokekbd")
+            qmp.call("device_add", driver="usb-kbd", bus="smokexhci.0", port="1", id="smokekbd2")
+            expect_line(shell, b"echo probe > /dev/usb/ctl && cat /dev/usb/ctl", b"xhci online devices 3")
+        rounds = 1 if reconnect else 136
+        shell.send(command + f" {rounds}".encode())
+        for _ in range(rounds):
+            shell.read_until(re.compile(rb"(?m)^usb-keyboard-ready\r?\n"), 10, "queue USB HID read")
+            qmp.call("send-key", keys=[{"type": "qcode", "data": "a"}], **{"hold-time": 20})
+        result = shell.read_prompt(15)
+        if b"usb-keyboard-ok" not in result.splitlines():
+            raise RuntimeError(f"xHCI boot report validation failed: {result!r}")
+    check_xhci_hubs(shell, qmp)
+
+
+def check_xhci_serial(shell, qmp, peer, workers):
+    def exchange():
+        peer.settimeout(20)
+        received = 0
+        while received < 136 * 113:
+            data = peer.recv(4096)
+            if not data:
+                raise RuntimeError("QEMU USB serial peer closed before the transfer finished")
+            for offset, byte in enumerate(data, received):
+                round_number, index = divmod(offset, 113)
+                if byte != (round_number + index * 13) & 0xff:
+                    raise RuntimeError(f"wrong outgoing USB serial byte at {offset}")
+            peer.sendall(bytes(byte ^ 0xa5 for byte in data))
+            received += len(data)
+        if received != 136 * 113:
+            raise RuntimeError("QEMU USB serial peer received extra data")
+
+    qmp.call("device_add", driver="usb-serial", bus="smokexhci2.0", port="2",
+             id="smokeserial", chardev="smokeserial")
+    expect_line(shell, b"echo probe > /dev/usb/ctl && echo usb-serial-probed", b"usb-serial-probed")
+    found = shell.command(b"for (p in /dev/usb/[0-9]*) cat $p/ctl")
+    serial = re.search(rb"(?m)^port (\d+) speed 1 0403:6001 ftdi-serial$", found)
+    if not serial:
+        raise RuntimeError(f"FTDI USB serial device not enumerated: {found!r}")
+    path = b"/dev/usb/" + serial[1]
+    expect_line(shell, b"echo baud 115200 > " + path + b"/serialctl && echo usb-baud-ok", b"usb-baud-ok")
+    transfer = workers.submit(exchange)
+    shell.send(b"/bin/aux/procsmoke usb-serial " + path + b"/serial")
+    shell.read_until(re.compile(rb"(?m)^usb-serial-unplug-ready\r?\n"), 40, "test USB serial duplex transfer")
+    transfer.result(timeout=5)
+    qmp.call("device_del", id="smokeserial")
+    result = shell.read_prompt(15)
+    if b"usb-serial-ok" not in result.splitlines():
+        raise RuntimeError(f"USB serial detach did not invalidate the open channel: {result!r}")
+    qmp.wait_device_deleted("smokeserial")
+
+
+def check_xhci_hubs(shell, qmp):
+    def probe(count):
+        expect_line(shell, b"echo probe > /dev/usb/ctl && cat /dev/usb/ctl",
+                    f"xhci online devices {count}".encode(), timeout=30)
+
+    qmp.call("device_del", id="smokewrite2")
+    qmp.wait_device_deleted("smokewrite2")
+    for port, identity in (("2", "smokehub"), ("2.1", "smokenested")):
+        qmp.call("device_add", driver="usb-hub", bus="smokexhci.0", port=port, id=identity)
+    probe(4)
+    found = shell.command(b"for (p in /dev/usb/[0-9]*) cat $p/ctl")
+    hubs = sorted(int(match) for match in re.findall(rb"(?m)^port (\d+) speed 1 [\da-f]{4}:[\da-f]{4} usb2-hub$", found))
+    if len(hubs) != 2 or hubs[1] - hubs[0] != 1 << 32:
+        raise RuntimeError(f"USB hub route did not expose the nested topology: {found!r}")
+    sibling = f"/dev/usb/{hubs[0] + (2 << 32)}/hid".encode()
+    disk = f"/dev/usb/{hubs[1] + (1 << 36)}/data".encode()
+    command = b"/bin/aux/procsmoke usb-disk " + disk
+    qmp.call("device_add", driver="usb-mouse", bus="smokexhci.0", port="2.2", id="smokesibling")
+    for removed, remaining in (("smokenesteddisk", 5), ("smokenested", 4)):
+        qmp.call("device_add", driver="usb-storage", bus="smokexhci.0", port="2.1.1",
+                 id="smokenesteddisk", drive="usbrw")
+        probe(6)
+        expect_line(shell, command + b" reconnected", b"usb-disk-reconnect-ok")
+        shell.send(command + b" unplug")
+        shell.read_until(re.compile(rb"(?m)^usb-disk-unplug-ready\r?\n"), 10, "open nested USB disk")
+        qmp.call("device_del", id=removed)
+        if b"usb-disk-unplug-ok" not in shell.read_prompt(15).splitlines():
+            raise RuntimeError("an open USB disk fd survived downstream detach")
+        qmp.wait_device_deleted(removed)
+        probe(remaining)
+        expect_line(shell, command + b" missing", b"usb-lun-removed-ok")
+        expect_line(shell, b"test -f " + sibling + b" && echo usb-sibling-ok", b"usb-sibling-ok")
+    qmp.call("device_del", id="smokehub")
+    qmp.wait_device_deleted("smokehub")
+    probe(2)
+
+
+def prepare_ac97(directory):
+    capture = directory / "capture.raw"
+    capture.write_bytes(b"\x34\x12\xcd\xab" * (1 << 22))
+    playback = directory / "playback.raw"
+    config = directory / "alsa.conf"
+    config.write_text(
+        'pcm.null { type null }\n'
+        f'pcm.capture {{ type file slave.pcm "null" file "/dev/null" infile "{capture}" format "raw" }}\n'
+        f'pcm.playback {{ type file slave.pcm "null" file "{playback}" format "raw" }}\n')
+    devices = ["-audiodev", "alsa,id=ac97,in.dev=capture,out.dev=playback,in.fixed-settings=off,out.fixed-settings=off",
+               "-device", "AC97,audiodev=ac97"]
+    return devices, dict(os.environ, ALSA_CONFIG_PATH=str(config)), playback
+
+
+def check_ac97(shell, qmp):
+    boot = shell.read_prompt(90)
+    if b"[ac97] Intel ICH PCM DMA enabled" not in boot:
+        raise RuntimeError("Intel AC97 driver did not attach")
+    expect_line(shell, b"cat /dev/audioctl", b"rate 48000 channels 2 format S16LE")
+    expect_line(shell, b"echo rate 44100 > /dev/audioctl && cat /dev/audioctl",
+                b"rate 44100 channels 2 format S16LE")
+    expect_line(shell, b"echo rate 48000 > /dev/audioctl && echo volume 100 100 > /dev/volume && cat /dev/volume",
+                b"volume 100 master 100")
+    shell.send(b"/bin/aux/procsmoke ac97-playback & /bin/aux/procsmoke ac97-capture; wait; echo AC97-DONE")
+    result = shell.read_until(re.compile(rb"(?m)^AC97-DONE\r?\n"), 30, "full-duplex AC97 DMA")
+    lines = result.splitlines()
+    if b"ac97-playback-ok" not in lines or b"ac97-capture-ok" not in lines:
+        shell.read_prompt(5)
+        counters = shell.command(b"cat /dev/audioctl")
+        pic = qmp.call("human-monitor-command", **{"command-line": "info pic"})
+        raise RuntimeError(f"AC97 transfer failed: {result!r}; {counters!r}\n{pic}")
+    shell.read_prompt(5)
+    result = shell.command(b"cat /dev/audioctl")
+    counters = re.search(rb"(?m)^playback_irq (\d+) capture_irq (\d+)$", result)
+    if not counters or min(map(int, counters.groups())) < 3:
+        raise RuntimeError(f"missing DMA completion interrupts: {result!r}")
+
+
+def check_ac97_playback(path):
+    waveform = (struct.pack("<hh", 8192, -8192) * 32 + struct.pack("<hh", -8192, 8192) * 32)
+    if not path.is_file() or waveform * 8 not in path.read_bytes():
+        raise RuntimeError("host did not receive the expected AC97 PCM waveform")
 
 
 def check_rcpu_reconnect(shell, port):
@@ -2790,6 +3153,25 @@ def check_sabre_ethernet(shell):
         raise RuntimeError("no VirtIO interrupts delivered on Sabre INO 17")
 
 
+def check_pseries_ethernet(shell):
+    wait_for_dhcp(shell, b"ipconfig")
+    deadline = time.monotonic() + 12
+    while b"10.0.3.15/24" not in shell.command(b"ipconfig"):
+        if time.monotonic() >= deadline:
+            raise RuntimeError("pSeries VirtIO NIC did not obtain a second DHCP lease")
+        time.sleep(0.1)
+    for interface, driver, mac, peer in (
+        (b"0", b"driver: e1000e", b"525400123456", b"10.0.2.2"),
+        (b"1", b"driver: virtio-net", b"525400123457", b"10.0.3.2"),
+    ):
+        prefix = b"cat /net/ether" + interface
+        expect_line(shell, prefix + b"/addr", mac)
+        expect_line(shell, prefix + b"/ifstats", driver)
+        output = shell.command(b"ping -n 2 " + peer)
+        if b"reply from " + peer not in output or b"2 sent, 2 received" not in output:
+            raise RuntimeError(f"{driver.decode()} TX/RX failed on pSeries: {output!r}")
+
+
 def check_network(shell, qmp):
     wait_for_dhcp(shell)
     check_9p_mount(shell)
@@ -3257,6 +3639,44 @@ def check_esp_family(shell, peer, lock, esp_packets, family, target, guest):
     shell.command(b"rm /tmp/espkeys")
 
 
+def check_ahci_storage(qemu, log, directory):
+    command = qemu + ["-device", "ich9-ahci,id=sata0", "-device", "ich9-ahci,id=sata1"]
+    images = []
+    for index, bus in enumerate(("sata0.0", "sata0.1", "sata1.0")):
+        image = Path(directory) / f"sata{index}.img"
+        with image.open("wb") as disk:
+            disk.truncate(16 * 1024 * 1024)
+        images.append(image)
+        command += ["-drive", f"if=none,id=disk{index},file={image},format=raw,cache=directsync",
+                    "-device", f"ide-hd,bus={bus},drive=disk{index},serial=plan9-sata-{index}"]
+    with selectors.DefaultSelector() as selector, subprocess.Popen(command, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+        try:
+            shell = SerialShell(process, selector, log)
+            shell.read_prompt(90)
+            units = sorted(set(re.findall(rb"/dev/sd/sd\d+", shell.command(b"ls /dev/sd"))))
+            if len(units) != len(images):
+                raise RuntimeError(f"expected three SATA disks, found {units!r}")
+            for index, unit in enumerate(units):
+                start = str(16000 + 32 * index).encode()
+                end = str(16016 + 32 * index).encode()
+                expect_line(shell, b"echo part sdtest " + start + b" " + end + b" > " + unit + b"/ctl && echo partition-ok",
+                            b"partition-ok")
+                expect_line(shell, b"/bin/aux/procsmoke sd-io " + unit + b"/raw " + unit + b"/sdtest " + start,
+                            b"sd-io-stress-ok", 120)
+        finally:
+            process.kill()
+            process.wait()
+    for image in images:
+        with image.open("rb") as disk:
+            guards = []
+            for index in range(len(images)):
+                disk.seek((15999 + 32 * index) * 512)
+                guards.append(disk.read(512) == bytes([0x9d]) * 512)
+            if sum(guards) != 1:
+                raise RuntimeError(f"SATA disk {image.name} did not preserve independent writes: {guards!r}")
+
+
 def check_rootdisk(qemu, log, directory):
     block = 4096
     size = 64 * 1024 * 1024
@@ -3294,6 +3714,9 @@ def check_rootdisk(qemu, log, directory):
                     if len(units) != 1:
                         raise RuntimeError(f"expected one local NVMe device, found {units!r}")
                     ctl = units[0] + b"/ctl"
+                    expect_line(shell, b"echo part sdtest 130000 130016 > " + ctl + b" && echo partition-ok", b"partition-ok")
+                    expect_line(shell, b"/bin/aux/procsmoke sd-io " + units[0] + b"/raw " + units[0] + b"/sdtest 130000",
+                                b"sd-io-stress-ok", 120)
                     expect_line(shell, b"echo previous > /usr/root/durable && chmod 600 /usr/root/durable && echo rootsync > " +
                                 ctl + b" && echo synced", b"synced", 90)
                     expect_line(shell, b"echo current > /usr/root/durable && echo rootsync > " + ctl + b" && echo synced",
@@ -3313,6 +3736,27 @@ def check_rootdisk(qemu, log, directory):
                 process.kill()
                 process.wait()
 
+    image = Path(directory) / "nvme4k.img"
+    with image.open("wb") as disk:
+        disk.truncate(size)
+    command = qemu + ["-drive", f"if=none,id=p9root4k,file={image},format=raw,cache=writeback",
+                      "-device", "nvme,drive=p9root4k,serial=plan9-nvme4k,logical_block_size=4096,physical_block_size=4096"]
+    with selectors.DefaultSelector() as selector, subprocess.Popen(command, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+        try:
+            shell = SerialShell(process, selector, log)
+            shell.read_prompt(90)
+            units = sorted(set(re.findall(rb"/dev/sd/sd\d+", shell.command(b"ls /dev/sd"))))
+            if len(units) != 1:
+                raise RuntimeError(f"expected one 4K NVMe device, found {units!r}")
+            unit = units[0]
+            expect_line(shell, b"echo part sdtest 16000 16002 > " + unit + b"/ctl && echo partition-ok", b"partition-ok")
+            expect_line(shell, b"/bin/aux/procsmoke sd-io " + unit + b"/raw " + unit + b"/sdtest 16000 4096",
+                        b"sd-io-stress-ok", 120)
+        finally:
+            process.kill()
+            process.wait()
+
 
 def check_firmware_boot_info(qmp, path, address, length, ranges, rootfs, machine, seed):
     qmp.call("pmemsave", val=address, size=length, filename=str(path))
@@ -3331,10 +3775,23 @@ def check_firmware_boot_info(qmp, path, address, length, ranges, rootfs, machine
     expected = [6, 3, 3, 4, 2]
     if machine == 43:
         expected.append(0x504c0002)
-    if seed is not None:
+    kinds = [kind for kind, _ in tags]
+    has_seed = seed is not None or 0x504c0003 in kinds
+    if has_seed:
         expected.append(0x504c0003)
-    if offset != length or [kind for kind, _ in tags] != expected + [0]:
-        raise RuntimeError("invalid Open Firmware boot info tag sequence")
+    if machine == 21:
+        expected.append(0x504c0004)
+    if offset != length or kinds != expected + [0]:
+        raise RuntimeError(f"invalid Open Firmware boot info tag sequence: {[hex(kind) for kind in kinds]}")
+    if machine == 21:
+        pci = tags[-2][1]
+        if len(pci) != 88:
+            raise RuntimeError("invalid pSeries PCI handoff size")
+        buid, tokens, _, dma_base, dma_size, *ranges_pci = struct.unpack(">11Q", pci)
+        if not buid or not tokens >> 32 or not tokens & 0xffffffff or not dma_size or (dma_base | dma_size) & 4095:
+            raise RuntimeError("invalid pSeries PCI configuration or DMA window")
+        if not any(ranges_pci[index] and ranges_pci[index + 1] for index in (1, 4)):
+            raise RuntimeError("missing pSeries PCI memory window")
     memory, init, archive, meminfo, loader = (data for _, data in tags[:5])
     end_tag = tags[-1][1]
     if machine == 43:
@@ -3357,11 +3814,16 @@ def check_firmware_boot_info(qmp, path, address, length, ranges, rootfs, machine
     header = path.read_bytes()
     if header[:7] != b"\x7fELF\x02\x02\x01" or struct.unpack_from(">HH", header, 16) != (2, machine):
         raise RuntimeError("Open Firmware init module does not point to the expected ELF image")
-    if seed is None:
+    if not has_seed:
         return None
-    if tags[-2][1] != seed:
+    seed_index = kinds.index(0x504c0003)
+    firmware_seed = tags[seed_index][1]
+    if len(firmware_seed) != 32 or not any(firmware_seed):
+        raise RuntimeError("invalid Open Firmware RNG seed")
+    if seed is not None and firmware_seed != seed:
         raise RuntimeError("Open Firmware RNG handoff differs from injected seed")
-    return address + length - 8 - len(seed)
+    seed_address = address + 16 + sum((len(data) + 15) & -8 for _, data in tags[:seed_index])
+    return seed_address, len(firmware_seed)
 
 
 def firmware_seed_command(seed):
@@ -3444,8 +3906,8 @@ def check_open_firmware(arch, shell, qmp, scratch, native_abi=False, upstream_ec
     shell.read_until(re.compile(clock), 10, "Open Firmware CPU clock discovery and hardware counter")
     direct = rb"open-firmware " + platform + rb": direct console "
     shell.read_until(re.compile(direct + rb"ready\r*\n"), 5, "direct console output")
-    seed_address = check_firmware_boot_info(qmp, scratch / "boot-info.bin", address, length, ranges,
-                                            (module_start, module_end), 43 if arch == "sparc64" else 21, seed)
+    seed_range = check_firmware_boot_info(qmp, scratch / "boot-info.bin", address, length, ranges,
+                                         (module_start, module_end), 43 if arch == "sparc64" else 21, seed)
     shell.process.stdin.write(b"Z")
     shell.process.stdin.flush()
     shell.read_until(re.compile(direct + rb"received 5a\r*\n"), 5, "direct console input")
@@ -3455,10 +3917,11 @@ def check_open_firmware(arch, shell, qmp, scratch, native_abi=False, upstream_ec
     boot = shell.read_prompt(30)
     if b"[kstart] switching to user mode" not in boot:
         raise RuntimeError(f"{arch} did not enter the shared kernel and start init")
-    if seed_address is not None:
+    if seed_range is not None:
+        seed_address, seed_length = seed_range
         seed_dump = scratch / "rng-consumed.bin"
-        qmp.call("pmemsave", val=seed_address, size=len(seed), filename=str(seed_dump))
-        cleared = seed_dump.read_bytes() == bytes(len(seed))
+        qmp.call("pmemsave", val=seed_address, size=seed_length, filename=str(seed_dump))
+        cleared = seed_dump.read_bytes() == bytes(seed_length)
         seed_dump.unlink()
         if b"[kernel] firmware RNG initialized" not in boot or not cleared:
             raise RuntimeError("Open Firmware RNG seed was not consumed and cleared by the kernel")
@@ -3484,6 +3947,15 @@ def check_open_firmware(arch, shell, qmp, scratch, native_abi=False, upstream_ec
             raise RuntimeError(f"missing CMD646 PCI BAR resources: {listing!r}")
         expect_line(shell, b"/bin/aux/procsmoke ata", b"ata-smoke-ok")
         check_sabre_ethernet(shell)
+    else:
+        for vendor, device in ((b"8086", b"10d3"), (b"1af4", b"1041")):
+            match = re.search(rb"\[pci\] bus=([0-9a-f]+) dev=([0-9a-f]+) func=([0-9a-f]+) vendor=0000"
+                              + vendor + b" device=0000" + device, boot)
+            if match is None:
+                raise RuntimeError(f"missing pSeries PCI Ethernet device {vendor!r}/{device!r}")
+            address = b".".join(str(int(value, 16)).encode() for value in match.groups())
+            expect_line(shell, b"/bin/aux/procsmoke pci " + address + b" 02.00.00", b"pci-smoke-ok")
+        check_pseries_ethernet(shell)
     expect_line(shell, b"/bin/uname", b"Plan9 plan9rs 1.0 " + platform)
     expect_line(shell, b"echo $cputype $objtype", platform + b" " + platform)
     expect_line(shell, b"echo open-firmware > /tmp/ofboot; cat /tmp/ofboot", b"open-firmware")
@@ -3532,13 +4004,19 @@ def main():
     parser.add_argument("--dump", action="store_true")
     parser.add_argument("--cpu-service", action="store_true")
     parser.add_argument("--tls-service", type=Path)
+    parser.add_argument("--aan", action="store_true")
+    parser.add_argument("--ac97", action="store_true")
+    parser.add_argument("--xhci", action="store_true")
+    parser.add_argument("--native-aan-iso", type=Path)
     parser.add_argument("--passwords", action="store_true")
+    parser.add_argument("--virtio-rng", action="store_true")
     parser.add_argument("--plumber")
     parser.add_argument("--rust-plumber", type=Path)
     parser.add_argument("--rc-reference")
     parser.add_argument("--acid")
     parser.add_argument("--native-acid-iso", type=Path)
     parser.add_argument("--rootdisk", action="store_true")
+    parser.add_argument("--ahci-storage", action="store_true")
     parser.add_argument("--smp-stress-seconds", type=int)
     parser.add_argument("--plan9port")
     parser.add_argument("--rust-fossil")
@@ -3557,12 +4035,18 @@ def main():
         parser.error("--open-firmware requires sparc64 or power64")
     if args.firmware_seed and not (args.open_firmware and args.arch == "sparc64"):
         parser.error("--firmware-seed requires SPARC64 OpenBIOS")
+    service_test = args.aan or args.tls_service
+    open_firmware_baseline = args.open_firmware and not (args.passwords or args.xhci or args.network or service_test)
     if args.smp_stress_seconds is not None and (
             args.arch not in ("x86_64", "mips64el") or args.smp_stress_seconds < 1):
         parser.error("--smp-stress-seconds requires x86_64 or mips64el and a positive duration")
     if args.acid and kernel_arch(args.arch) != "x86_64":
         parser.error("--acid requires the x86_64 guest")
-    if args.passwords and args.arch not in ("x86_64", "aarch64", "power64") and not args.firmware_seed:
+    if args.virtio_rng and (not (args.passwords or args.tls_service) or args.firmware_seed or args.arch not in (
+            "x86_64", "aarch64", "riscv64", "loongarch64", "mips64el", "sparc64", "power64")):
+        parser.error("--virtio-rng requires a supported password or TLS guest without an injected firmware seed")
+    if (args.passwords and args.arch not in ("x86_64", "aarch64", "power64")
+            and not (args.firmware_seed or args.virtio_rng)):
         parser.error("--passwords requires a guest with a secure RNG")
     if args.native_abi and kernel_arch(args.arch) not in ("x86", "x86_64", "aarch64", "riscv64", "mips64el", "power64", "sparc64"):
         parser.error("--native-abi requires an IA32, AMD64, AArch64, RISC-V64, MIPS64EL, POWER64 or SPARC64 guest")
@@ -3575,6 +4059,18 @@ def main():
         parser.error("--native-plan9-utilities requires the AMD64 native ABI test and a directory containing cat, ls, pwd and rc")
     if args.native_acid_iso and not args.acid:
         parser.error("--native-acid-iso requires --acid")
+    if args.native_aan_iso and not args.aan:
+        parser.error("--native-aan-iso requires --aan and an AMD64 9front ISO")
+    if service_test and args.arch not in ("x86_64", "aarch64", "riscv64", "loongarch64", "mips64el", "sparc64", "power64"):
+        parser.error("AAN and TLS tests require a supported network smoke-test guest")
+    if service_test and args.arch in ("sparc64", "power64") and not args.open_firmware:
+        parser.error("SPARC64 and POWER64 service tests require --open-firmware")
+    if args.ac97 and args.arch != "x86_64":
+        parser.error("--ac97 requires the AMD64 guest")
+    if args.xhci and args.arch not in ("x86_64", "aarch64", "riscv64", "loongarch64", "mips64el", "sparc64", "power64"):
+        parser.error("--xhci requires an AMD64, AArch64, RISC-V64, LoongArch64, MIPS64EL, SPARC64 or POWER64 guest")
+    if args.xhci and args.arch in ("sparc64", "power64") and not args.open_firmware:
+        parser.error("SPARC64 and POWER64 xHCI tests require --open-firmware")
     if args.ticket_port is not None and (not args.plan9port or not 1 <= args.ticket_port <= 65535):
         parser.error("--ticket-port requires --plan9port and a valid loopback port")
     if args.rust_fossil and (not args.plan9port or args.ticket_port is not None
@@ -3601,6 +4097,14 @@ def main():
     args.firmware_seed = os.urandom(32) if args.firmware_seed else None
     if args.firmware_seed is not None:
         qemu += firmware_seed_command(args.firmware_seed)
+    if args.virtio_rng:
+        options = ",disable-legacy=on" if args.arch != "mips64el" else ""
+        if args.arch == "sparc64":
+            options += ",iommu_platform=on,bus=pciB,addr=2"
+        if args.arch == "power64":
+            options += ",iommu_platform=on"
+        qemu += ["-object", "rng-random,id=p9rng,filename=/dev/urandom",
+                 "-device", "virtio-rng-pci,rng=p9rng,max-bytes=8,period=25" + options]
 
     try:
         with tempfile.TemporaryDirectory(prefix="plan9-qmp-") as tmp, \
@@ -3609,11 +4113,13 @@ def main():
                 ThreadPoolExecutor(max_workers=1) as workers:
             if args.rootdisk:
                 check_rootdisk(qemu, log, tmp)
+            elif args.ahci_storage:
+                check_ahci_storage(qemu, log, tmp)
             else:
                 qmp_path = Path(tmp) / "qmp"
                 if args.open_firmware and args.native_abi:
                     qemu = prepare_native_of_image(args.arch, Path(tmp), qemu, args.native_plan9_echo)
-                if args.open_firmware and args.arch == "sparc64":
+                if args.open_firmware and args.arch == "sparc64" and not (args.network or service_test):
                     qemu += [
                         "-netdev", "user,id=sabre0", "-device",
                         "e1000,netdev=sabre0,bus=pciB,addr=0,mac=52:54:00:12:34:56",
@@ -3626,7 +4132,7 @@ def main():
                         "e1000-82544gc,netdev=sabre3,bus=sabre-exp,addr=4,mac=52:54:00:12:34:59",
                     ]
                 ata_images = []
-                if args.open_firmware and args.arch == "sparc64" and not args.passwords:
+                if open_firmware_baseline and args.arch == "sparc64":
                     for unit, sectors in enumerate(SABRE_ATA_SECTORS):
                         image = Path(tmp) / f"ata{unit}.img"
                         with image.open("xb") as disk:
@@ -3640,9 +4146,20 @@ def main():
                     create_image(dump_image, "dump", 2 * int(qemu[qemu.index("-m") + 1]) << 20)
                     qemu += ["-drive", f"if=none,id=p9dump,file={dump_image},format=raw,cache=writeback",
                              "-device", "nvme,drive=p9dump,serial=plan9-dump"]
+                environment = None
+                if args.xhci:
+                    devices, writable, protected, initial = prepare_xhci(Path(tmp), args.arch)
+                    qemu += devices
+                if args.ac97:
+                    devices, environment, playback = prepare_ac97(Path(tmp))
+                    qemu += devices
                 peer, guest = socket.socketpair()
                 with peer, guest:
-                    run_qemu(args, qemu, qmp_path, peer, guest, workers, log, selector, sock)
+                    run_qemu(args, qemu, qmp_path, peer, guest, workers, log, selector, sock, environment)
+                if args.xhci:
+                    check_usb_images(writable, protected, initial)
+                if args.ac97:
+                    check_ac97_playback(playback)
                 if ata_images:
                     for image, sectors in zip(ata_images, SABRE_ATA_SECTORS):
                         with image.open("rb") as disk:
@@ -3675,9 +4192,10 @@ def main():
         return 1
     checks = ("IA32 UEFI handoff, paging, PIT, ring 3 syscall return and page protection" if args.arch == "x86-probe" else
               "local password provisioning, verification and unprivileged change" if args.passwords else
+              "two xHCI controllers, DMA, boot HID, multi-LUN USB disk I/O, FTDI duplex serial and nested hub hotplug" if args.xhci else
               "Open Firmware boot, project ELF and native Plan 9 a.out" if args.open_firmware and args.native_abi else
-              "Open Firmware handoff, shared kernel, init, rc, shell I/O and process regression" if args.open_firmware else
-              "DHCP, IPv4/IPv6 ICMP, TCP/UDP echo and listeners, UDP headers, DNS/CS, GRE, RUDP, ESP, ARP, ipmux, capture, dual-stack forwarding and traceroute" if args.network else
+              "9P mounts and cancellation, DHCP, IPv4/IPv6 ICMP, TCP/UDP echo and listeners, UDP headers, DNS/CS, GRE, RUDP, ESP, ARP, ipmux, capture, dual-stack forwarding and traceroute" if args.network else
+              "Open Firmware handoff, shared kernel, init, rc, shell I/O and process regression" if open_firmware_baseline else
               "9P mount, authentication, fid lifetime, reply multiplexing, cancellation and disconnect" if args.mount else
               "native a.out loading, system calls, notes, fork and exec" if args.native_abi else
               "panic diagnostics and saved physical memory dump" if args.dump else
@@ -3685,8 +4203,12 @@ def main():
               "formatted panic, kernel backtrace and halt" if args.panic else
               "rc differential tests" if args.rc_reference else
               "plan9port acid reads crash registers, stack memory and function bounds" if args.acid else
-              "local root sync, abrupt shutdown recovery and corrupt checkpoint fallback" if args.rootdisk else
+              "NVMe block I/O stress, local root sync, abrupt shutdown recovery and corrupt checkpoint fallback" if args.rootdisk else
+              "AHCI block I/O stress across three disks and two controllers" if args.ahci_storage else
               "CPU boot and site startup" if args.cpu_service else
+              "AAN bidirectional reconnect with native 9front" if args.native_aan_iso else
+              "AAN bidirectional replay, send-window progress and repeated disconnect during close" if args.aan else
+              "Intel AC97 DMA, IRQ, playback and capture" if args.ac97 else
               "dp9ik TLS authentication, bidirectional transfer, script framing and shutdown" if args.tls_service else
               "native plumb messages through the Rust 9P plumber" if args.rust_plumber else
               "native plumb messages through the plan9port 9P plumber" if args.plumber else
@@ -3694,10 +4216,12 @@ def main():
               "authsrv tickets with distinct client and server keys" if args.ticket_port else
               f"Fossil crash recovery and {'Rust Venti' if args.rust_venti else 'Venti'} archive restore" if args.plan9port else
               "boot and shell, device/process listings, pipes, rc login profiles and environment groups")
-    if args.firmware_seed is not None:
+    if args.firmware_seed is not None and (open_firmware_baseline or args.passwords):
         checks += ", Open Firmware RNG handoff and seed clearing"
-    if args.open_firmware and args.arch == "sparc64" and not args.passwords:
+    if open_firmware_baseline and args.arch == "sparc64":
         checks += ", Sabre ATA persistence, and E1000 and VirtIO INTx, DVMA, DHCP and ICMP"
+    if open_firmware_baseline and args.arch == "power64":
+        checks += ", pSeries PCI configuration, IOMMU DMA, E1000 and VirtIO DHCP and ICMP"
     if args.plan9port:
         client = "Rust" if args.rust_factotum else "plan9port"
         server = "Rust" if args.rust_factotum_server else "plan9port"
@@ -3706,17 +4230,25 @@ def main():
     return 0
 
 
-def run_qemu(args, qemu, qmp_path, peer, guest, workers, log, selector, sock):
+def run_qemu(args, qemu, qmp_path, peer, guest, workers, log, selector, sock, environment):
     network = []
+    usb_serial = []
     fds = ()
+    if args.xhci:
+        fds += (guest.fileno(),)
+        usb_serial = ["-chardev", f"socket,id=smokeserial,fd={guest.fileno()}"]
     if args.network:
-        nic = next(part.rsplit(",netdev=net0", 1)[0] for part in qemu if part.endswith(",netdev=net0"))
+        nic = next((part.removesuffix(",netdev=net0") for flag, part in zip(qemu, qemu[1:])
+                    if flag == "-device" and part.endswith(",netdev=net0")), None)
+        if nic is None:
+            raise ValueError("network smoke requires a QEMU NIC with netdev=net0")
+        nic = ",".join(option for option in nic.split(",") if not option.startswith("mac="))
         fds = (guest.fileno(),)
         network = ["-netdev", f"socket,id=wire,fd={guest.fileno()}",
                    "-device", f"{nic},netdev=wire,mac=52:54:00:9a:00:02"]
-    with subprocess.Popen(qemu + network + ["-qmp", f"unix:{qmp_path},server=on,wait=off"],
+    with subprocess.Popen(qemu + network + usb_serial + ["-qmp", f"unix:{qmp_path},server=on,wait=off"],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, pass_fds=fds) as process:
+                          stderr=subprocess.STDOUT, pass_fds=fds, env=environment) as process:
         guest.close()
         lock = threading.Lock()
         esp_packets = Queue()
@@ -3727,17 +4259,19 @@ def run_qemu(args, qemu, qmp_path, peer, guest, workers, log, selector, sock):
             connect_qmp(sock, qmp_path, process)
             qmp = Qmp(sock)
             with qmp.stream:
-                if args.open_firmware and not args.passwords:
+                if args.network:
+                    boot = shell.read_prompt(90)
+                    if args.firmware_seed is not None and b"[kernel] firmware RNG initialized" not in boot:
+                        raise RuntimeError("kernel did not initialize the Open Firmware RNG seed")
+                    udp_port = check_network(shell, qmp)
+                    check_wire_network(shell, peer, lock, esp_packets, raw_packets, udp_port)
+                elif args.open_firmware and not (args.passwords or args.xhci or args.aan or args.tls_service):
                     check_open_firmware(args.arch, shell, qmp, qmp_path.parent, args.native_abi,
                                         args.native_plan9_echo is not None, args.firmware_seed)
                 elif args.arch == "x86-probe":
                     check_ia32_entry(shell)
                 elif args.smp_stress_seconds:
                     check_smp_stress(shell, qmp, args.arch, args.smp_stress_seconds)
-                elif args.network:
-                    shell.read_prompt(90)
-                    udp_port = check_network(shell, qmp)
-                    check_wire_network(shell, peer, lock, esp_packets, raw_packets, udp_port)
                 elif args.mount:
                     shell.read_prompt(90)
                     wait_for_dhcp(shell)
@@ -3751,8 +4285,25 @@ def run_qemu(args, qemu, qmp_path, peer, guest, workers, log, selector, sock):
                     expect_line(shell, b"/bin/aux/procsmoke clock", b"clock-smoke-ok")
                 elif args.panic or args.dump:
                     check_panic(shell, qmp, args.arch, args.cpu_service, args.dump)
-                elif args.tls_service:
+                elif args.xhci:
+                    check_xhci(shell, qmp)
+                    check_xhci_serial(shell, qmp, peer, workers)
+                elif args.ac97:
+                    check_ac97(shell, qmp)
+                elif args.aan:
                     shell.read_prompt(90)
+                    wait_for_dhcp(shell)
+                    if args.native_aan_iso:
+                        check_native_aan(shell, args.native_aan_iso,
+                                         Path(args.log).with_name("native-aan-9front-serial.log"))
+                    else:
+                        check_aan_reconnect(shell)
+                elif args.tls_service:
+                    boot = shell.read_prompt(90)
+                    if args.virtio_rng and b"[kernel] virtio RNG initialized" not in boot:
+                        raise RuntimeError("the guest did not seed its CSPRNG from the PCI VirtIO RNG")
+                    if args.firmware_seed is not None and b"[kernel] firmware RNG initialized" not in boot:
+                        raise RuntimeError("kernel did not initialize the Open Firmware RNG seed")
                     with open(Path(args.log).with_name("tls-service-host.log"), "wb", buffering=0) as host_log:
                         check_tls_service(shell, args.tls_service.resolve(strict=True), host_log)
                 elif args.cpu_service:
@@ -3769,6 +4320,8 @@ def run_qemu(args, qemu, qmp_path, peer, guest, workers, log, selector, sock):
                     expect_line(shell, b"rc -l -c 'echo $cpurcsmoke'", b"site")
                 elif args.passwords:
                     boot = shell.read_prompt(90)
+                    if args.virtio_rng and b"[kernel] virtio RNG initialized" not in boot:
+                        raise RuntimeError("the guest did not seed its CSPRNG from the PCI VirtIO RNG")
                     if args.firmware_seed is not None and b"[kernel] firmware RNG initialized" not in boot:
                         raise RuntimeError("SPARC64 did not initialize its RNG from Open Firmware")
                     expect_line(shell, b"passwd glenda < /dev/null", b"passwd: invalid or incomplete password input")
@@ -3844,6 +4397,7 @@ def run_qemu(args, qemu, qmp_path, peer, guest, workers, log, selector, sock):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+            log.write(process.stdout.read())
             if wire:
                 wire.result(timeout=5)
 

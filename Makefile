@@ -79,11 +79,23 @@ OF_QEMU_power64 ?= qemu-system-ppc64
 OF_MACHINE_sparc64 := sun4u
 OF_MACHINE_power64 := pseries
 OF_SEED_sparc64 := --firmware-seed
+OF_QEMU_DEVICES_power64 ?= -netdev user,id=pseries0 -device e1000e,netdev=pseries0,mac=52:54:00:12:34:56 -netdev user,id=pseries1,net=10.0.3.0/24 -device virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=pseries1,mac=52:54:00:12:34:57
+OF_QEMU_DEVICES = $(OF_QEMU_DEVICES_$(ARCH))
+OF_NET_PCI_sparc64 := ,bus=pciB
+OF_NET_IOMMU_OPTION := ,iommu_platform=on
+OF_NET_IOMMU = $(if $(findstring virtio-net-pci,$(QEMU_NIC)),$(OF_NET_IOMMU_OPTION))
+OF_NET_NIC = $(QEMU_NIC)$(OF_NET_PCI_$(ARCH))$(OF_NET_IOMMU)
+
+define run-of-smoke
+	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --open-firmware $(OF_SEED_$(ARCH)) $(OF_SMOKE_FLAGS) "$(ARCH)" "$(BUILD_DIR)/$(OF_SMOKE_LOG)" -- \
+		$(OF_QEMU_$(ARCH)) -M $(OF_MACHINE_$(ARCH)) -m $(MEM) -vga none -display none -serial stdio -monitor none -audiodev none,id=audio0 \
+		-kernel "$(BUILD_DIR)/plan9-ofboot.elf" -initrd "$(BUILD_DIR)/rootfs.cpio" $(OF_QEMU_DEVICES)
+endef
 
 ofboot-smoke: ofboot
-	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --open-firmware $(OF_SEED_$(ARCH)) $(OF_SMOKE_FLAGS) "$(ARCH)" "$(BUILD_DIR)/ofboot-serial.log" -- \
-		$(OF_QEMU_$(ARCH)) -M $(OF_MACHINE_$(ARCH)) -m $(MEM) -vga none -nographic -serial stdio -monitor none \
-		-kernel "$(BUILD_DIR)/plan9-ofboot.elf" -initrd "$(BUILD_DIR)/rootfs.cpio" $(OF_QEMU_DEVICES)
+	$(run-of-smoke)
+
+OF_SMOKE_LOG = ofboot-serial.log
 
 check-all: build-tool
 	$(CARGO_CMD) run -p build-tool -- check-all
@@ -119,6 +131,7 @@ MIPS_FIRMWARE_REV := 10b1d147c08812843b2053fa214a7b73b44a8c3a
 MIPS_FIRMWARE_SHA256 := cda2abb0ea3a2467e27a31c95bbfc2fcbd684a49d843e69769b131b4d1bc4500
 UEFI_FW_mips64el ?= $(MIPS_FIRMWARE)
 UEFI_VARS_riscv64 ?= $(firstword $(wildcard /usr/share/qemu-efi-riscv64/RISCV_VIRT_VARS.fd /usr/share/edk2-riscv64/RISCV_VIRT_VARS.fd))
+UEFI_VARS_loongarch64 ?= $(wildcard $(dir $(UEFI_FW_loongarch64))QEMU_VARS.fd)
 UEFI_VARS_x86_64 ?= $(if $(filter %OVMF_CODE_4M.fd,$(UEFI_FW_x86_64)),$(dir $(UEFI_FW_x86_64))OVMF_VARS_4M.fd)
 UEFI_FW = $(UEFI_FW_$(BOOT_ARCH))
 UEFI_VARS = $(UEFI_VARS_$(BOOT_ARCH))
@@ -127,10 +140,12 @@ UEFI_PFLASH = -drive if=pflash,format=raw,readonly=on,file="$(UEFI_FW)" \
 UEFI_ARGS = $(if $(UEFI_VARS),$(UEFI_PFLASH),-bios "$(UEFI_FW)")
 
 QEMU_UEFI_KEYBOARD = -device qemu-xhci -device usb-kbd
+QEMU_VIRT_KEYBOARD = -device virtio-keyboard-device
 QEMU_CPU_aarch64 ?= cortex-a72
-QEMU_MACHINE_aarch64 = -M virt,highmem-mmio=off -cpu $(QEMU_CPU_aarch64) -device ramfb $(QEMU_UEFI_KEYBOARD) -device virtio-keyboard-device
-QEMU_MACHINE_riscv64 = -M virt -device VGA $(QEMU_UEFI_KEYBOARD) -device virtio-keyboard-device
-QEMU_MACHINE_loongarch64 = -M virt -cpu la464 -device VGA $(QEMU_UEFI_KEYBOARD) -device virtio-keyboard-pci
+QEMU_MACHINE_aarch64 = -M virt,highmem-mmio=off -cpu $(QEMU_CPU_aarch64) -device ramfb $(QEMU_UEFI_KEYBOARD) $(QEMU_VIRT_KEYBOARD)
+QEMU_MACHINE_riscv64 = -M virt -device VGA $(QEMU_UEFI_KEYBOARD) $(QEMU_VIRT_KEYBOARD)
+QEMU_VIRT_KEYBOARD_loongarch64 = -device virtio-keyboard-pci
+QEMU_MACHINE_loongarch64 = -M virt -cpu la464 -device VGA $(QEMU_UEFI_KEYBOARD) $(QEMU_VIRT_KEYBOARD_loongarch64)
 SMP ?= 4
 QEMU_MACHINE_x86 = -M q35 -cpu qemu32
 QEMU_MACHINE_x86-compat = -M q35 -cpu max -smp $(SMP)
@@ -177,7 +192,7 @@ $(MIPS_FIRMWARE):
 		mv "$$temporary" "$@"
 
 ifeq ($(ARCH):$(UEFI_FW),mips64el:$(MIPS_FIRMWARE))
-run run-console run-serial boot-smoke net-smoke mount-smoke run-native-abi native-9p-smoke panic-smoke rootdisk-smoke smp-stress rc-diff acid-smoke: firmware-mips64el
+run run-console run-serial boot-smoke net-smoke aan-smoke tls-smoke mount-smoke run-native-abi native-9p-smoke panic-smoke rootdisk-smoke smp-stress rc-diff acid-smoke xhci-smoke password-smoke: firmware-mips64el
 endif
 
 run: QEMU_OUTPUT = -display gtk $(if $(filter mips64el,$(ARCH)),-serial stdio)
@@ -186,36 +201,96 @@ run-serial: QEMU_OUTPUT = -display none -serial file:"$(BUILD_DIR)/serial.log"
 boot-smoke net-smoke mount-smoke native-9p-smoke native-abi-smoke rootdisk-smoke smp-stress rc-diff acid-smoke: QEMU_OUTPUT = -display none -serial stdio
 boot-smoke run-native-abi smp-stress: QEMU_MACHINE_x86_64 = -cpu qemu64,+rdtscp -smp $(SMP)
 boot-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" "$(ARCH)" "$(BUILD_DIR)/smoke-serial.log" --
+ifeq ($(ARCH),x86_64)
+.PHONY: ac97-smoke ahci-smoke
+ac97-smoke ahci-smoke: QEMU_OUTPUT = -display none -serial stdio
+ac97-smoke: QEMU_MACHINE_x86_64 = -cpu max -smp $(SMP)
+ac97-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --ac97 "$(ARCH)" "$(BUILD_DIR)/ac97-serial.log" --
+ahci-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --ahci-storage "$(ARCH)" "$(BUILD_DIR)/ahci-serial.log" --
+AMD64_DEVICE_SMOKES = ac97-smoke ahci-smoke
+endif
+ifneq ($(filter $(ARCH),sparc64 power64),)
+.PHONY: xhci-smoke
+xhci-smoke: OF_SMOKE_FLAGS = --xhci
+xhci-smoke: OF_SMOKE_LOG = xhci-serial.log
+xhci-smoke: ofboot
+	$(run-of-smoke)
+endif
+ifneq ($(filter $(ARCH),x86_64 aarch64 riscv64 loongarch64 mips64el),)
+.PHONY: xhci-smoke
+xhci-smoke: QEMU_OUTPUT = -display none -serial stdio
+xhci-smoke: QEMU_UEFI_KEYBOARD =
+xhci-smoke: QEMU_VIRT_KEYBOARD =
+xhci-smoke: QEMU_VIRT_KEYBOARD_loongarch64 =
+xhci-smoke: QEMU_MACHINE_mips64el = $(QEMU_MIPS_ACCEL) -M loongson3-virt -cpu Loongson-3A4000 -smp $(SMP)
+xhci-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --xhci "$(ARCH)" "$(BUILD_DIR)/xhci-serial.log" --
+USB_DEVICE_SMOKES = xhci-smoke
+endif
 .PHONY: cpu-smoke
 cpu-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --cpu-service "$(ARCH)" "$(BUILD_DIR)/cpu-serial.log" --
 cpu-smoke: QEMU_OUTPUT = -display none -serial stdio
 .PHONY: tls-smoke
-tls-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --tls-service "$(abspath $(RUST_FACTOTUM))" "$(ARCH)" "$(BUILD_DIR)/tls-service-serial.log" --
+tls-smoke: RUST_FACTOTUM ?= target/debug/rust-factotum
+tls-smoke: SERVICE_SMOKE_FLAGS = --tls-service "$(abspath $(RUST_FACTOTUM))" $(VIRTIO_PASSWORD_FLAG)
+ifneq ($(filter $(ARCH),sparc64 power64),)
+tls-smoke: OF_SMOKE_FLAGS = $(SERVICE_SMOKE_FLAGS)
+tls-smoke: OF_SMOKE_LOG = tls-service-serial.log
+tls-smoke: ofboot
+	$(run-of-smoke)
+else
+UEFI_TLS_SMOKE = tls-smoke
+tls-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" $(SERVICE_SMOKE_FLAGS) "$(ARCH)" "$(BUILD_DIR)/tls-service-serial.log" --
 tls-smoke: QEMU_OUTPUT = -display none -serial stdio
 tls-smoke: QEMU_MACHINE_x86_64 = -cpu max -smp $(SMP)
 tls-smoke: QEMU_CPU_aarch64 = neoverse-n2
-tls-smoke: RUST_FACTOTUM ?= target/debug/rust-factotum
+endif
 .PHONY: password-smoke
+VIRTIO_PASSWORD_FLAG = $(if $(filter $(ARCH),riscv64 loongarch64 mips64el power64),--virtio-rng)
 ifneq ($(filter $(ARCH),power64 sparc64),)
-password-smoke: OF_SMOKE_FLAGS = --passwords
+password-smoke: OF_SEED_sparc64 = $(if $(VIRTIO_PASSWORD_FLAG),,--firmware-seed)
+password-smoke: OF_SMOKE_FLAGS = --passwords $(VIRTIO_PASSWORD_FLAG)
+password-smoke: OF_SMOKE_LOG = password-serial.log
 OF_PASSWORD_RNG_power64 = -object rng-random,id=password-rng,filename=/dev/urandom -device spapr-rng,rng=password-rng
-password-smoke: OF_QEMU_DEVICES = $(OF_PASSWORD_RNG_$(ARCH))
-password-smoke: ofboot-smoke
+password-smoke: OF_QEMU_DEVICES = $(if $(VIRTIO_PASSWORD_FLAG),,$(OF_PASSWORD_RNG_$(ARCH)))
+password-smoke: ofboot
+	$(run-of-smoke)
 else
 UEFI_PASSWORD_SMOKE = password-smoke
-password-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --passwords "$(ARCH)" "$(BUILD_DIR)/password-serial.log" --
+password-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --passwords $(VIRTIO_PASSWORD_FLAG) "$(ARCH)" "$(BUILD_DIR)/password-serial.log" --
 password-smoke: QEMU_OUTPUT = -display none -serial stdio
 password-smoke: QEMU_MACHINE_x86_64 = -cpu max -smp $(SMP)
 password-smoke: QEMU_CPU_aarch64 = neoverse-n2
+password-smoke: QEMU_MACHINE_mips64el = $(QEMU_MIPS_ACCEL) -M loongson3-virt -cpu Loongson-3A4000 -smp $(SMP)
 endif
 .PHONY: plumb-smoke
 plumb-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" $(if $(RUST_PLUMBER),--rust-plumber "$(RUST_PLUMBER)",--plumber "$(PLAN9PORT)") "$(ARCH)" "$(BUILD_DIR)/plumb-serial.log" --
 plumb-smoke: QEMU_OUTPUT = -display none -serial stdio
+ifneq ($(filter $(ARCH),sparc64 power64),)
+net-smoke: OF_SMOKE_FLAGS = --network
+net-smoke: OF_SMOKE_LOG = net-serial.log
+aan-smoke: OF_SMOKE_FLAGS = $(AAN_SMOKE_FLAGS)
+aan-smoke: OF_SMOKE_LOG = aan-serial.log
+net-smoke aan-smoke tls-smoke: OF_QEMU_DEVICES = -netdev user,id=net0 -device $(OF_NET_NIC),mac=52:54:00:12:34:56,netdev=net0
+net-smoke aan-smoke: ofboot
+	$(run-of-smoke)
+else
+UEFI_NET_SMOKE = net-smoke
 net-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --network "$(ARCH)" "$(BUILD_DIR)/net-serial.log" --
+ifneq ($(filter $(ARCH),x86_64 aarch64 riscv64 loongarch64 mips64el),)
+UEFI_AAN_SMOKE = aan-smoke
+aan-smoke: QEMU_OUTPUT = -display none -serial stdio
+aan-smoke: QEMU_MACHINE_x86_64 = -cpu max -smp $(SMP)
+aan-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" $(AAN_SMOKE_FLAGS) "$(ARCH)" "$(BUILD_DIR)/aan-serial.log" --
+endif
+endif
+.PHONY: aan-smoke
+AAN_SMOKE_FLAGS = --aan $(if $(NATIVE_AAN_ISO),--native-aan-iso "$(NATIVE_AAN_ISO)")
 mount-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --mount "$(ARCH)" "$(BUILD_DIR)/mount-serial.log" --
 ifneq ($(filter $(ARCH),sparc64 power64),)
 native-abi-smoke: OF_SMOKE_FLAGS = --native-abi $(if $(NATIVE_PLAN9_ECHO),--native-plan9-echo "$(NATIVE_PLAN9_ECHO)")
-native-abi-smoke: ofboot-smoke
+native-abi-smoke: OF_SMOKE_LOG = native-abi-serial.log
+native-abi-smoke: ofboot
+	$(run-of-smoke)
 else
 native-abi-smoke: run-native-abi
 run-native-abi: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --native-abi $(if $(NATIVE_PLAN9_ECHO),--native-plan9-echo "$(NATIVE_PLAN9_ECHO)") $(if $(NATIVE_PLAN9_UTILITIES),--native-plan9-utilities "$(NATIVE_PLAN9_UTILITIES)") "$(ARCH)" "$(BUILD_DIR)/native-abi-serial.log" --
@@ -238,7 +313,7 @@ panic-smoke: build-tool
 	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --panic --cpu-service "$(ARCH)" "$(BUILD_DIR)/reboot-serial.log" -- $(QEMU_CMD) $(QEMU_OUTPUT)
 	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --dump "$(ARCH)" "$(BUILD_DIR)/dump-serial.log" -- $(QEMU_CMD) $(QEMU_OUTPUT)
 
-run run-console run-serial boot-smoke cpu-smoke tls-smoke $(UEFI_PASSWORD_SMOKE) plumb-smoke net-smoke mount-smoke native-9p-smoke run-native-abi rootdisk-smoke smp-stress rc-diff acid-smoke: iso
+run run-console run-serial boot-smoke cpu-smoke $(UEFI_TLS_SMOKE) $(UEFI_PASSWORD_SMOKE) $(AMD64_DEVICE_SMOKES) $(USB_DEVICE_SMOKES) plumb-smoke $(UEFI_NET_SMOKE) $(UEFI_AAN_SMOKE) mount-smoke native-9p-smoke run-native-abi rootdisk-smoke smp-stress rc-diff acid-smoke: iso
 	@test -f "$(UEFI_FW)" || { echo "No UEFI firmware for $(ARCH); set UEFI_FW_$(BOOT_ARCH)." >&2; exit 1; }
 	@if [ "$(ARCH)" = "riscv64" ] || [ -n "$(UEFI_VARS)" ]; then \
 		test -f "$(UEFI_VARS)" || { echo "No UEFI variables image for $(ARCH); set UEFI_VARS_$(BOOT_ARCH)." >&2; exit 1; }; \
@@ -280,7 +355,10 @@ help:
 	@echo "  native-abi-smoke - Test native a.out on IA32, AMD64, AArch64, RISC-V64, MIPS64EL, POWER64 or SPARC64"
 	@echo "  panic-smoke  - Test panic diagnostics, halt and restart in QEMU"
 	@echo "  rootdisk-smoke - Test local NVMe root checkpoint and recovery in QEMU"
-	@echo "  password-smoke - Test local password provisioning on AMD64, AArch64 and POWER64"
+	@echo "  ahci-smoke     - Test AMD64 AHCI block I/O across two controllers in QEMU"
+	@echo "  password-smoke - Test local password provisioning on UEFI and Open Firmware guests"
+	@echo "  ac97-smoke     - Test AMD64 AC'97 DMA, IRQ, playback and capture (QEMU with ALSA)"
+	@echo "  aan-smoke      - Test AAN reconnection; set NATIVE_AAN_ISO for 9front interop"
 	@echo "  plumb-smoke  - Test the mounted plumber with PLAN9PORT=/path/to/plan9port"
 	@echo "                 or RUST_PLUMBER=/path/to/rust-plumber"
 	@echo "  rc-diff      - Compare shell behavior with RC_REFERENCE=/path/to/plan9port/bin/rc"

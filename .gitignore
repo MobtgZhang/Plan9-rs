@@ -22,3 +22,6 @@ target
 
 # Local build outputs and ISO images
 /build/
+
+__pycache__/
+*.pyc

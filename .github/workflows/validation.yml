@@ -27,28 +27,35 @@ jobs:
           - arch: x86_64
             packages: qemu-system-x86 ovmf
             targets: x86_64-unknown-none x86_64-unknown-uefi
-            checks: boot-smoke native-abi-smoke rootdisk-smoke net-smoke mount-smoke
+            checks: boot-smoke native-abi-smoke rootdisk-smoke ahci-smoke xhci-smoke password-smoke aan-smoke net-smoke mount-smoke
+            nics: e1000e virtio-net-pci,disable-legacy=on
           - arch: aarch64
             packages: gcc-aarch64-linux-gnu qemu-system-arm qemu-efi-aarch64
             targets: aarch64-unknown-none aarch64-unknown-uefi
-            checks: boot-smoke native-abi-smoke
+            checks: boot-smoke native-abi-smoke xhci-smoke password-smoke aan-smoke
+            nics: e1000e virtio-net-pci,disable-legacy=on
           - arch: riscv64
             packages: gcc-riscv64-linux-gnu qemu-system-riscv qemu-efi-riscv64
             targets: riscv64imac-unknown-none-elf riscv64gc-unknown-none-elf
-            checks: boot-smoke native-abi-smoke
+            checks: boot-smoke native-abi-smoke xhci-smoke password-smoke aan-smoke
+            nics: e1000e virtio-net-pci,disable-legacy=on
           - arch: loongarch64
             packages: gcc-loongarch64-linux-gnu qemu-system-misc qemu-efi-loongarch64
             targets: loongarch64-unknown-none
-            checks: boot-smoke
+            checks: boot-smoke xhci-smoke password-smoke aan-smoke
+            nics: e1000e virtio-net-pci,disable-legacy=on
           - arch: mips64el
             packages: binutils-mips64el-linux-gnuabi64 qemu-system-mips
-            checks: boot-smoke native-abi-smoke
+            checks: boot-smoke native-abi-smoke xhci-smoke password-smoke aan-smoke
+            nics: e1000e,romfile= virtio-net-pci,romfile=
           - arch: sparc64
             packages: binutils-sparc64-linux-gnu qemu-system-sparc
-            checks: ofboot-smoke native-abi-smoke
+            checks: ofboot-smoke native-abi-smoke xhci-smoke password-smoke aan-smoke
+            nics: e1000 virtio-net-pci,disable-legacy=on
           - arch: power64
             packages: binutils-powerpc64-linux-gnu qemu-system-ppc
-            checks: ofboot-smoke native-abi-smoke
+            checks: ofboot-smoke native-abi-smoke xhci-smoke password-smoke aan-smoke
+            nics: e1000e virtio-net-pci,disable-legacy=on
     steps:
       - name: Install host and emulator dependencies
         env:
@@ -56,7 +63,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential ca-certificates git curl python3 \
-            cpio xorriso dosfstools mtools bzip2 $ARCH_PACKAGES
+            cpio xorriso dosfstools mtools bzip2 openssl $ARCH_PACKAGES
           curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
@@ -79,12 +86,50 @@ jobs:
               cp "build/$PLAN9_ARCH/ofboot-serial.log" "build/$PLAN9_ARCH/ofboot-baseline.log"
             fi
           done
+      - name: SPARC64 login with PCI VirtIO entropy
+        if: matrix.arch == 'sparc64'
+        run: |
+          mv build/sparc64/password-serial.log build/sparc64/password-firmware-serial.log
+          make ARCH=sparc64 -o ofboot VIRTIO_PASSWORD_FLAG=--virtio-rng password-smoke
+      - name: Authenticated TLS and persistent remote CPU sessions
+        if: matrix.arch != 'x86'
+        env:
+          PLAN9_ARCH: ${{ matrix.arch }}
+        run: |
+          cargo build --locked -p plan9-userspace --bin authsrv --bin rust-factotum
+          case "$PLAN9_ARCH" in
+            sparc64) make -o ofboot ARCH="$PLAN9_ARCH" QEMU_NIC=e1000 tls-smoke ;;
+            power64) make -o ofboot ARCH="$PLAN9_ARCH" QEMU_NIC=e1000e tls-smoke ;;
+            *) make -o iso ARCH="$PLAN9_ARCH" tls-smoke ;;
+          esac
       - name: Sustained SMP and TLB test
         if: matrix.arch == 'x86_64' || matrix.arch == 'mips64el'
         env:
           PLAN9_ARCH: ${{ matrix.arch }}
           STRESS_SECONDS: ${{ github.event_name == 'schedule' && '3600' || '30' }}
         run: make ARCH="$PLAN9_ARCH" SMP=4 STRESS_SECONDS="$STRESS_SECONDS" smp-stress
+      - name: PCI Ethernet regressions
+        if: matrix.nics != ''
+        env:
+          PLAN9_ARCH: ${{ matrix.arch }}
+          PLAN9_NICS: ${{ matrix.nics }}
+        run: |
+          logs="build/$PLAN9_ARCH"
+          if [ -f "$logs/net-serial.log" ]; then
+            mv "$logs/net-serial.log" "$logs/net-default-serial.log"
+          fi
+          case "$PLAN9_ARCH" in
+            sparc64|power64) image_target=ofboot ;;
+            *) image_target=iso ;;
+          esac
+          for nic in $PLAN9_NICS; do
+            status=0
+            make -o "$image_target" ARCH="$PLAN9_ARCH" QEMU_NIC="$nic" net-smoke || status=$?
+            if [ -f "$logs/net-serial.log" ]; then
+              mv "$logs/net-serial.log" "$logs/net-${nic%%,*}-serial.log"
+            fi
+            [ "$status" = 0 ] || exit "$status"
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -100,6 +145,15 @@ jobs:
       - name: Host tests
         run: |
           cargo test --locked -p plan9-net -p plan9-common -p plan9_drivers
+          cargo test --locked -p plan9-servers -p plan9-fs --features plan9-fs/std
+          cargo test --locked -p plan9-security
+          cargo test --locked -p plan9-userspace --bin authsrv --bin rust-factotum
+          cargo build --locked -p plan9-userspace --bin authsrv --bin passwd --bin rust-factotum --bin rust-pop3
+          python3 scripts/pop3-smoke.py target/debug/rust-pop3
+          cargo build --locked -p plan9-fs --features std --bin rust-fossil
+          python3 scripts/native-password-smoke.py target/debug/authsrv target/debug/passwd build/auth-domains.log \
+            --mail-factotum target/debug/rust-factotum --domain-factotum target/debug/rust-factotum \
+            --fossil-write target/debug/rust-fossil target/debug/rust-factotum
           cd source
           cargo install cargo-fuzz --locked --version 0.13.2
       - name: Network parser fuzzing
@@ -112,7 +166,9 @@ jobs:
         if: failure()
         with:
           name: fuzz-regression-inputs
-          path: source/fuzz/artifacts/
+          path: |
+            source/fuzz/artifacts/
+            build/auth-domains.log
           if-no-files-found: ignore
 
   alpha:
