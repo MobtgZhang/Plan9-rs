@@ -36,21 +36,18 @@ impl RpcCall {
 
 /// RPC handle for managing calls
 #[derive(Debug)]
-pub struct RpcHandle {
+pub struct RpcHandle<'conn> {
     /// Connection reference
-    conn: *mut VentiConn,
+    conn: &'conn mut VentiConn,
     /// Current tag
     tag: u8,
 }
 
-impl RpcHandle {
+impl<'conn> RpcHandle<'conn> {
     /// Create a new RPC handle
-    pub fn new(conn: &mut VentiConn) -> Result<Self, VentiError> {
+    pub fn new(conn: &'conn mut VentiConn) -> Result<Self, VentiError> {
         let tag = conn.alloc_tag()?;
-        Ok(RpcHandle {
-            conn: conn,
-            tag,
-        })
+        Ok(RpcHandle { conn: conn, tag })
     }
 
     /// Get the tag for this handle
@@ -59,19 +56,14 @@ impl RpcHandle {
     }
 
     /// Get the connection
-    pub fn conn(&self) -> &mut VentiConn {
-        // SAFETY: This is safe because RpcHandle is only used within
-        // a scope where the connection is guaranteed to be valid
-        unsafe { &mut *self.conn }
+    pub fn conn(&mut self) -> &mut VentiConn {
+        self.conn
     }
 }
 
-impl Drop for RpcHandle {
+impl Drop for RpcHandle<'_> {
     fn drop(&mut self) {
-        // Free the tag when the handle is dropped
-        unsafe {
-            (*self.conn).free_tag(self.tag);
-        }
+        self.conn.free_tag(self.tag);
     }
 }
 
@@ -92,50 +84,19 @@ pub trait VentiRpc {
 
 impl VentiRpc for VentiConn {
     fn rpc_read(&mut self, score: &Score, block_type: u32) -> RpcResult<Vec<u8>> {
-        // Allocate tag
-        let tag = self.alloc_tag()?;
-
-        // Create request
-        let _request = VtFcall::read_request(tag, *score, block_type);
-
-        // In real implementation:
-        // let response = self.rpc_call(&request).await?;
-        // return Ok(response.data);
-
-        self.free_tag(tag);
-        Err(VentiError::NotConnected)
+        self.read(score, block_type)
     }
 
     fn rpc_write(&mut self, data: &[u8], block_type: u32) -> RpcResult<Score> {
-        // Calculate score
-        let score = Score::from_data(data);
-
-        // Allocate tag
-        let tag = self.alloc_tag()?;
-
-        // Create request
-        let _request = VtFcall::write_request(tag, score, block_type, data.to_vec());
-
-        // In real implementation:
-        // let response = self.rpc_call(&request).await?;
-        // return Ok(response.score);
-
-        self.free_tag(tag);
-        Ok(score)
+        self.write(data, block_type)
     }
 
     fn rpc_ping(&mut self) -> RpcResult<()> {
-        let tag = self.alloc_tag()?;
-        let _request = VtFcall::ping(tag);
-        self.free_tag(tag);
-        Err(VentiError::NotConnected)
+        self.ping()
     }
 
     fn rpc_sync(&mut self) -> RpcResult<()> {
-        let tag = self.alloc_tag()?;
-        let _request = VtFcall::sync(tag);
-        self.free_tag(tag);
-        Err(VentiError::NotConnected)
+        self.sync()
     }
 }
 
@@ -149,13 +110,10 @@ pub fn parse_response(response: &VtFcall, expected_tag: u8) -> RpcResult<()> {
     // Check for error
     match response.msgtype {
         MsgType::Rerror => {
-            let msg = response
-                .error
-                .as_deref()
-                .unwrap_or("unknown error");
+            let msg = response.error.as_deref().unwrap_or("unknown error");
             Err(VentiError::server(msg))
         }
-        MsgType::Rping | MsgType::Rsync | MsgType::Rgoodbye => Ok(()),
+        MsgType::Rping | MsgType::Rsync => Ok(()),
         _ => Ok(()),
     }
 }
@@ -170,18 +128,10 @@ pub fn parse_read_response(response: &VtFcall, expected_tag: u8) -> RpcResult<Ve
     // Check message type
     match response.msgtype {
         MsgType::Rerror => {
-            let msg = response
-                .error
-                .as_deref()
-                .unwrap_or("unknown error");
+            let msg = response.error.as_deref().unwrap_or("unknown error");
             Err(VentiError::server(msg))
         }
-        MsgType::Rread => {
-            response
-                .data
-                .clone()
-                .ok_or(VentiError::InvalidMessage)
-        }
+        MsgType::Rread => response.data.clone().ok_or(VentiError::InvalidMessage),
         _ => Err(VentiError::protocol("unexpected message type")),
     }
 }
@@ -196,10 +146,7 @@ pub fn parse_write_response(response: &VtFcall, expected_tag: u8) -> RpcResult<S
     // Check message type
     match response.msgtype {
         MsgType::Rerror => {
-            let msg = response
-                .error
-                .as_deref()
-                .unwrap_or("unknown error");
+            let msg = response.error.as_deref().unwrap_or("unknown error");
             Err(VentiError::server(msg))
         }
         MsgType::Rwrite => response.score.ok_or(VentiError::InvalidMessage),
@@ -208,10 +155,12 @@ pub fn parse_write_response(response: &VtFcall, expected_tag: u8) -> RpcResult<S
 }
 
 /// Parse a hello response
-pub fn parse_hello_response(response: &VtFcall) -> RpcResult<([u8; 16], alloc::string::String)> {
+pub fn parse_hello_response(
+    response: &VtFcall,
+) -> RpcResult<(alloc::string::String, alloc::string::String)> {
     match response.msgtype {
         MsgType::Rhello => {
-            let sid = response.sid.ok_or(VentiError::InvalidMessage)?;
+            let sid = response.sid.clone().ok_or(VentiError::InvalidMessage)?;
             let version = response
                 .version
                 .clone()
@@ -219,10 +168,7 @@ pub fn parse_hello_response(response: &VtFcall) -> RpcResult<([u8; 16], alloc::s
             Ok((sid, version))
         }
         MsgType::Rerror => {
-            let msg = response
-                .error
-                .as_deref()
-                .unwrap_or("unknown error");
+            let msg = response.error.as_deref().unwrap_or("unknown error");
             Err(VentiError::server(msg))
         }
         _ => Err(VentiError::protocol("unexpected message type")),

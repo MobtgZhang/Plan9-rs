@@ -3,6 +3,15 @@ name = "plan9-fs"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+std = ["plan9_libventi/std", "dep:plan9-servers"]
+
 [dependencies]
 plan9-common = { path = "../common", features = ["alloc"] }
+plan9-servers = { path = "../servers", optional = true }
 plan9_libventi = { path = "../libventi", features = ["alloc"] }
+
+[[bin]]
+name = "rust-fossil"
+path = "src/bin/rust-fossil.rs"
+required-features = ["std"]

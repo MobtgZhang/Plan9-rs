@@ -206,6 +206,9 @@ impl VtCache {
     /// (without being flushed — the caller must call `flush` first if that
     /// matters). Returns the reference-counted block that was inserted.
     pub fn put(&mut self, block: VtBlock) -> CacheEntry {
+        if self.capacity == 0 {
+            return Arc::new(block);
+        }
         let score = block.score;
         // Mark the entry as dirty so the caller can flush it before
         // the block is silently evicted.
@@ -488,8 +491,12 @@ mod tests {
         let mut cache = VtCache::with_capacity(0);
         // capacity=0 means we cannot store anything; the block is silently
         // dropped (evicted immediately).
-        cache.put(VtBlock::new(Score::from_data(b"a"), 0, b"a".to_vec()));
+        let score = Score::from_data(b"a");
+        let block = cache.put(VtBlock::new(score, 0, b"a".to_vec()));
+        assert_eq!(block.data, b"a");
         assert!(cache.is_empty());
+        assert_eq!(cache.dirty_count(), 0);
+        assert!(cache.get(&score).is_none());
         assert_eq!(cache.evictions(), 0); // silently dropped, not stored then evicted
     }
 

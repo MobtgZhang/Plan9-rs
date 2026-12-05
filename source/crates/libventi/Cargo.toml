@@ -7,3 +7,4 @@ description = "Plan 9 Venti storage library"
 [features]
 default = []
 alloc = []
+std = ["alloc"]

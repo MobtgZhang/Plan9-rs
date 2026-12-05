@@ -5,6 +5,8 @@
 #![no_std]
 
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
 extern crate plan9_common;
 
@@ -26,6 +28,7 @@ pub mod ext;
 pub mod ntfs;
 pub mod xfs;
 pub mod fatimage;
+pub mod native_fossil;
 
 pub use vfs::{Vfs, Channel, MountPoint, Inode, FileType, DirEntry, Result};
 pub use vfs::{FileOperations, DirectoryOperations, VfsOperations};
