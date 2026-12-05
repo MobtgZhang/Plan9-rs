@@ -1250,6 +1250,7 @@ pub enum Error {
     Einval,
     /// I/O error
     Eio,
+    Enoent,
     Enomem,
     Etoobig,
     Ebadfd,

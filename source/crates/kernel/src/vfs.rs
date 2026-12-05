@@ -838,6 +838,7 @@ impl DevChanAdapter {
             device.read(&mut self.chan, buf, offset)
         };
         result.map_err(|error| match error {
+            DevError::Enoent => crate::proc::Error::Enoent,
             DevError::Eintr => crate::proc::Error::Eintr,
             DevError::Eagain => crate::proc::Error::Eagain,
             DevError::Remote(error) => crate::proc::Error::Remote(error),
@@ -996,6 +997,7 @@ impl crate::proc::Chan for DevChanAdapter {
         };
         match dev.write(&mut self.chan, buf, offset) {
             Ok(count) => Ok(count),
+            Err(DevError::Enoent) => Err(crate::proc::Error::Enoent),
             Err(DevError::Eintr) => Err(crate::proc::Error::Eintr),
             Err(DevError::Eagain) => Err(crate::proc::Error::Eagain),
             Err(DevError::Enomem) => Err(crate::proc::Error::Enomem),

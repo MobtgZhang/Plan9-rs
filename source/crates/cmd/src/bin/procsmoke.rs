@@ -82,15 +82,23 @@ fn check_passwords() -> ! {
     syscall::exit(0);
 }
 
-fn check_pci() {
-    let ctl = syscall::open(b"#$/pci/0.0.0ctl\0".as_ptr(), 0);
-    let raw = syscall::open(b"#$/pci/0.0.0raw\0".as_ptr(), 0);
-    check(ctl >= 0 && raw >= 0, "open the host bridge PCI control and configuration files");
+fn check_pci(address: &str, class: &str, require_bars: bool) {
+    let prefix = b"#$/pci/";
+    let mut path = [0u8; 32];
+    let suffix = prefix.len() + address.len();
+    check(suffix + 4 <= path.len(), "PCI address fits in the device path");
+    path[..prefix.len()].copy_from_slice(prefix);
+    path[prefix.len()..suffix].copy_from_slice(address.as_bytes());
+    path[suffix..suffix + 3].copy_from_slice(b"ctl");
+    let ctl = syscall::open(path.as_ptr(), 0);
+    path[suffix..suffix + 3].copy_from_slice(b"raw");
+    let raw = syscall::open(path.as_ptr(), 0);
+    check(ctl >= 0 && raw >= 0, "open PCI control and configuration files");
     let mut text = [0; 256];
     let size = syscall::read(ctl, text.as_mut_ptr(), text.len());
     check(size > 0, "read PCI control report");
     let mut fields = core::str::from_utf8(&text[..size as usize]).unwrap().split_ascii_whitespace();
-    check(fields.next() == Some("06.00.00"), "read the host bridge PCI class");
+    check(fields.next() == Some(class), "read the PCI class");
     let ids = fields.next().and_then(|field| field.split_once('/')).unwrap();
     let vendor = u16::from_str_radix(ids.0, 16).unwrap();
     let device = u16::from_str_radix(ids.1, 16).unwrap();
@@ -104,11 +112,81 @@ fn check_pci() {
         && config[..2] == expected[2..], "read the aligned PCI device ID");
     check(syscall::seek(raw, 1, 0) == 1 && syscall::read(raw, config.as_mut_ptr(), 3) == 3
         && config[..3] == expected[1..], "read unaligned PCI config bytes");
+    let mut class_bytes = class.rsplit('.').map(|value| u8::from_str_radix(value, 16).unwrap());
+    check(syscall::pread(raw, &mut config[..3], 9) == 3
+        && class_bytes.by_ref().eq(config[..3].iter().copied()), "read the raw PCI class bytes");
+    let mut bars = fields.skip(1).peekable();
+    check(!require_bars || bars.peek().is_some(), "PCI BAR resources present");
+    while let Some(bar) = bars.next() {
+        let (index, value) = bar.split_once(':').unwrap();
+        let index = index.parse::<u64>().unwrap();
+        let value = u64::from_str_radix(value, 16).unwrap();
+        let size = bars.next().unwrap().parse::<u64>().unwrap();
+        let width = if value & 7 == 4 { 8 } else { 4 };
+        config[..8].fill(0);
+        check(index < 6 && size.is_power_of_two()
+            && syscall::pread(raw, &mut config[..width], 0x10 + 4 * index) == width as i64
+            && u64::from_le_bytes(config[..8].try_into().unwrap()) == value, "read the reported PCI BAR");
+    }
     check(syscall::seek(raw, 255, 0) == 255 && syscall::read(raw, config.as_mut_ptr(), 4) == 1
         && syscall::read(raw, config.as_mut_ptr(), 4) == 0, "stop at the PCI configuration limit");
     check(syscall::write(raw, config.as_ptr(), 1) < 0, "deny writes through a read-only PCI descriptor");
     syscall::close(raw);
     syscall::close(ctl);
+}
+
+fn check_sd_io(raw: *const u8, partition: *const u8, start: u64, sector: usize) -> ! {
+    const LENGTH: usize = 8192;
+    check(matches!(sector, 512 | 4096), "supported test sector size");
+    let raw = syscall::open(raw, syscall::ORDWR);
+    let part = syscall::open(partition, syscall::ORDWR);
+    check(raw >= 0 && part >= 0 && start > 0, "open disposable SD test partition");
+    let base = start * sector as u64;
+    let guard = [0x9d; 4096];
+    check(syscall::pwrite(raw, &guard[..sector], base - sector as u64) == sector as i64,
+        "write preceding guard sector");
+    check(syscall::pwrite(raw, &guard[..sector], base + LENGTH as u64) == sector as i64,
+        "write following guard sector");
+    let mut expected = [0x5a; LENGTH];
+    check(syscall::pwrite(part, &expected, 0) == LENGTH as i64, "initialize test partition");
+    let mut bulk = [0u8; LENGTH];
+    check(syscall::pread(part, &mut bulk, 0) == LENGTH as i64 && bulk == expected,
+        "read back multi-page partition write");
+    let mut seed = 0x1234_5678u32;
+    let mut input = [0u8; 1536];
+    let mut output = [0u8; 1536];
+    for round in 0..512 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let offset = (seed as usize) % (LENGTH + 1);
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let count = (seed as usize) % input.len() + 1;
+        let effective = count.min(LENGTH - offset);
+        for (index, byte) in input[..count].iter_mut().enumerate() {
+            *byte = (round ^ index ^ (index >> 8)) as u8;
+        }
+        check(syscall::pwrite(part, &input[..count], offset as u64) == effective as i64,
+            "unaligned SD write count and partition clipping");
+        expected[offset..offset + effective].copy_from_slice(&input[..effective]);
+        output.fill(0x7b);
+        check(syscall::pread(part, &mut output[..count], offset as u64) == effective as i64,
+            "unaligned SD read count and partition clipping");
+        check(output[..effective] == expected[offset..offset + effective] && output[effective..].iter().all(|&byte| byte == 0x7b),
+            "unaligned SD read data and buffer boundary");
+    }
+    for (index, chunk) in expected.chunks(sector).enumerate() {
+        check(syscall::pread(raw, &mut bulk[..sector], base + (index * sector) as u64) == sector as i64
+            && bulk[..sector] == *chunk, "raw data matches all partition writes");
+    }
+    for offset in [base - sector as u64, base + LENGTH as u64] {
+        check(syscall::pread(raw, &mut bulk[..sector], offset) == sector as i64
+            && bulk[..sector] == guard[..sector], "partition must preserve neighboring sectors");
+    }
+    check(syscall::pread(part, &mut output[..1], LENGTH as u64) == 0
+        && syscall::pwrite(part, &input[..1], LENGTH as u64) == 0, "partition EOF");
+    syscall::close(part);
+    syscall::close(raw);
+    cmd::outln("sd-io-stress-ok");
+    syscall::exit(0);
 }
 
 fn clock_sample(fd: i64) -> [u64; 4] {
@@ -2826,6 +2904,225 @@ fn check_segment_nx() {
     }, b"sys: trap: fault execute", false);
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "powerpc64"))]
+fn check_usb_keyboard(path: &str, rounds: u64) {
+    let fd = cmd::open_read(path);
+    check(fd >= 0, "open xHCI boot keyboard endpoint");
+    let mut report = [0u8; 8];
+    let read = |report: &mut [u8]| unsafe {
+        syscall::syscall3(syscall::SYS_READ, fd as u64, report.as_mut_ptr() as u64, report.len() as u64)
+    };
+    check(read(&mut report[..7]) < 0, "reject a partial boot keyboard read");
+    for _ in 0..rounds {
+        check(read(&mut report) == syscall::EAGAIN, "queue a USB transfer");
+        cmd::outln("usb-keyboard-ready");
+        for expected in [4, 0] {
+            let mut received = false;
+            for _ in 0..400 {
+                let count = read(&mut report);
+                if count == 8 && report == [0, 0, expected, 0, 0, 0, 0, 0] {
+                    received = true;
+                    break;
+                }
+                check(count == 8 || count == syscall::EAGAIN, "read an xHCI completion");
+                syscall::sleep_ms(10);
+            }
+            check(received, "receive exact USB boot keyboard report");
+        }
+    }
+    cmd::outln("usb-keyboard-ok");
+    syscall::close(fd);
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "powerpc64"))]
+fn check_usb_mouse(path: &str) {
+    let fd = cmd::open_read(path);
+    check(fd >= 0, "open xHCI boot mouse endpoint");
+    let mut report = [0u8; 3];
+    let read = |report: &mut [u8]| unsafe {
+        syscall::syscall3(syscall::SYS_READ, fd as u64, report.as_mut_ptr() as u64, report.len() as u64)
+    };
+    check(read(&mut report[..2]) < 0, "reject a partial boot mouse read");
+    for expected in [[1, 13, 249], [0, 0, 0]] {
+        check(read(&mut report) == syscall::EAGAIN, "queue a USB mouse transfer");
+        cmd::outln("usb-mouse-ready");
+        let mut received = false;
+        for _ in 0..400 {
+            let count = read(&mut report);
+            if count == 3 && report == expected {
+                received = true;
+                break;
+            }
+            check(count == 3 || count == syscall::EAGAIN, "read an xHCI mouse completion");
+            syscall::sleep_ms(10);
+        }
+        check(received, "receive exact USB boot mouse report");
+    }
+    cmd::outln("usb-mouse-ok");
+    syscall::close(fd);
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "powerpc64"))]
+fn check_usb_serial(path: &str) {
+    let mut path_bytes = [0; 256];
+    check(path.len() < path_bytes.len(), "USB serial path fits");
+    path_bytes[..path.len()].copy_from_slice(path.as_bytes());
+    let fd = syscall::open(path_bytes.as_ptr(), syscall::ORDWR);
+    check(fd >= 0, "open USB serial channel");
+    let read = |buffer: &mut [u8]| unsafe {
+        syscall::syscall3(syscall::SYS_READ, fd as u64, buffer.as_mut_ptr() as u64, buffer.len() as u64)
+    };
+    let mut byte = [0];
+    check(read(&mut byte) == syscall::EAGAIN, "queue USB serial read");
+    for round in 0..136 {
+        let output = core::array::from_fn::<u8, 113, _>(|index| (round + index * 13) as u8);
+        check(syscall::write(fd, output.as_ptr(), output.len()) == output.len() as i64,
+            "write USB serial payload");
+        let mut input = [0; 113];
+        let mut offset = 0;
+        for _ in 0..600 {
+            let limit = (offset + 13).min(input.len());
+            let received = read(&mut input[offset..limit]);
+            if received == syscall::EAGAIN {
+                syscall::sleep_ms(5);
+                continue;
+            }
+            check(received > 0 && received as usize <= limit - offset, "read USB serial payload");
+            offset += received as usize;
+            if offset == input.len() {
+                break;
+            }
+        }
+        check(offset == input.len() && input.iter().zip(output).all(|(got, sent)| *got == sent ^ 0xa5),
+            "receive exact USB serial payload without packet headers");
+    }
+    check(read(&mut byte) == syscall::EAGAIN, "queue USB serial read before disconnect");
+    cmd::outln("usb-serial-unplug-ready");
+    for _ in 0..600 {
+        let received = read(&mut byte);
+        if received == syscall::ENOENT {
+            check(syscall::write(fd, byte.as_ptr(), byte.len()) == syscall::ENOENT,
+                "report a missing USB serial channel on write after detach");
+            cmd::outln("usb-serial-ok");
+            syscall::close(fd);
+            return;
+        }
+        check(received == syscall::EAGAIN, "report a missing USB serial channel after detach");
+        syscall::sleep_ms(10);
+    }
+    check(false, "observe USB serial detach with a read pending");
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "powerpc64"))]
+fn check_usb_disk(path: &str, mode: &str, other_lun: Option<&str>) {
+    const LENGTH: u64 = 2 << 20;
+    fn seed(offset: u64) -> u8 {
+        (offset * 13 + (offset >> 9) * 17) as u8
+    }
+    let fd = cmd::open_read(path);
+    if mode == "missing" {
+        check(fd < 0, "do not expose a LUN absent after reconnect");
+        cmd::outln("usb-lun-removed-ok");
+        return;
+    }
+    check(fd >= 0, "open USB disk");
+    let mut data = [0; 4096];
+    check(syscall::pread(fd, &mut data[..1000], 509) == 1000, "read across sector boundary");
+    let media_pattern = if mode == "ro" { 0x69 } else { 0 };
+    check(data[..1000].iter().enumerate().all(|(index, byte)| *byte == seed(509 + index as u64) ^ media_pattern),
+        "check USB read contents");
+    check(syscall::pread(fd, &mut data[..16], LENGTH - 7) == 7, "clip USB read at media end");
+    check(syscall::pread(fd, &mut data[..16], LENGTH) == 0, "USB EOF");
+    if mode == "reconnected" {
+        check(syscall::pread(fd, &mut data[..512], 8 * 512) == 512, "read after USB reconnect");
+        check(data[..512].iter().all(|byte| *byte == 8 ^ 0xa5), "reconnected USB disk retained data");
+        syscall::close(fd);
+        cmd::outln("usb-disk-reconnect-ok");
+        return;
+    }
+    if mode == "unplug" {
+        let other_fd = other_lun.map(cmd::open_read);
+        check(other_fd.is_none_or(|fd| fd >= 0), "open second LUN before unplug");
+        cmd::outln("usb-disk-unplug-ready");
+        for _ in 0..300 {
+            if syscall::pread(fd, &mut data[..1], 0) < 0 {
+                if let Some(other_fd) = other_fd {
+                    check(syscall::pread(other_fd, &mut data[..1], 0) < 0, "invalidate second LUN fd");
+                    syscall::close(other_fd);
+                }
+                cmd::outln("usb-disk-unplug-ok");
+                syscall::close(fd);
+                return;
+            }
+            syscall::sleep_ms(10);
+        }
+        check(false, "stale USB disk fd must fail on disconnect");
+    }
+    syscall::close(fd);
+    let mut path_bytes = [0; 256];
+    check(path.len() < path_bytes.len(), "USB media path fits");
+    path_bytes[..path.len()].copy_from_slice(path.as_bytes());
+    let fd = syscall::open(path_bytes.as_ptr(), syscall::ORDWR);
+    if mode == "ro" {
+        check(fd < 0, "reject writable open on protected USB media");
+        cmd::outln("usb-disk-ro-ok");
+        return;
+    }
+    check(fd >= 0, "open writable USB disk");
+    check(syscall::pwrite(fd, &data[..512], 1) < 0, "reject unaligned USB write offset");
+    check(syscall::pwrite(fd, &data[..511], 0) < 0, "reject partial USB write block");
+    check(syscall::pwrite(fd, &data[..512], LENGTH) < 0, "reject USB write past EOF");
+    for sector in 8..144u64 {
+        data[..512].fill(sector as u8 ^ 0xa5);
+        check(syscall::pwrite(fd, &data[..512], sector * 512) == 512, "USB block write");
+        data[..512].fill(0);
+        check(syscall::pread(fd, &mut data[..512], sector * 512) == 512, "USB block readback");
+        check(data[..512].iter().all(|byte| *byte == sector as u8 ^ 0xa5), "USB readback contents");
+    }
+    for (index, byte) in data.iter_mut().enumerate() {
+        *byte = seed(index as u64) ^ 0x5a;
+    }
+    check(syscall::pwrite(fd, &data, 200 * 512) == data.len() as i64, "USB multi-sector DMA write");
+    data.fill(0);
+    check(syscall::pread(fd, &mut data, 200 * 512) == 4096, "USB multi-sector DMA read");
+    check(data.iter().enumerate().all(|(index, byte)| *byte == seed(index as u64) ^ 0x5a),
+        "check multi-sector USB readback");
+    syscall::close(fd);
+    cmd::outln("usb-disk-rw-ok");
+}
+
+#[cfg(target_arch = "x86_64")]
+fn check_ac97(write: bool) {
+    let mode = if write { syscall::OWRITE } else { syscall::OREAD };
+    let audio = syscall::open(c"/dev/audio".as_ptr().cast(), mode);
+    check(audio >= 0, "open PCM audio");
+    let mut samples = [0u8; 16384];
+    if write {
+        check(syscall::write(audio, samples.as_ptr(), 3) < 0, "reject partial playback frame");
+        for (index, frame) in samples.chunks_exact_mut(4).enumerate() {
+            let left = if index % 64 < 32 { 8192i16 } else { -8192i16 };
+            frame[..2].copy_from_slice(&left.to_le_bytes());
+            frame[2..].copy_from_slice(&(-left).to_le_bytes());
+        }
+    } else {
+        check(syscall::read(audio, samples.as_mut_ptr(), 3) < 0, "reject partial capture frame");
+    }
+    for size in [16384, 4100, 16384] {
+        let count = if write {
+            syscall::write(audio, samples.as_ptr(), size)
+        } else {
+            syscall::read(audio, samples.as_mut_ptr(), size)
+        };
+        check(count == size as i64, "complete AC97 DMA request");
+        if !write {
+            check(samples[..size].chunks_exact(4).all(|frame| frame == [0x34, 0x12, 0xcd, 0xab]),
+                "capture host PCM pattern exactly");
+        }
+    }
+    check(syscall::close(audio) == 0, "close PCM audio");
+    cmd::outln(if write { "ac97-playback-ok" } else { "ac97-capture-ok" });
+}
+
 #[cfg(target_arch = "sparc64")]
 fn check_ata() {
     let disks = [b"#S/sd0/raw\0", b"#S/sd1/raw\0", b"#S/sd2/raw\0"]
@@ -2954,6 +3251,44 @@ fn check_smp(cpus: usize) -> ! {
 #[no_mangle]
 pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
     match cmd::arg(argc as usize, argv as *const *const u8, 1) {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "powerpc64"))]
+        Some("usb-keyboard") => {
+            let path = cmd::arg(argc as usize, argv as *const *const u8, 2).expect("USB HID path");
+            let rounds = cmd::arg(argc as usize, argv as *const *const u8, 3)
+                .and_then(cmd::parse_u64).unwrap_or(1);
+            check_usb_keyboard(path, rounds);
+            syscall::exit(0);
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "powerpc64"))]
+        Some("usb-mouse") => {
+            let path = cmd::arg(argc as usize, argv as *const *const u8, 2).expect("USB HID path");
+            check_usb_mouse(path);
+            syscall::exit(0);
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "powerpc64"))]
+        Some("usb-serial") => {
+            let path = cmd::arg(argc as usize, argv as *const *const u8, 2).expect("USB serial path");
+            check_usb_serial(path);
+            syscall::exit(0);
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "powerpc64"))]
+        Some("usb-disk") => {
+            let path = cmd::arg(argc as usize, argv as *const *const u8, 2).expect("USB media path");
+            let mode = cmd::arg(argc as usize, argv as *const *const u8, 3).expect("USB media mode");
+            let other_lun = cmd::arg(argc as usize, argv as *const *const u8, 4);
+            check_usb_disk(path, mode, other_lun);
+            syscall::exit(0);
+        }
+        #[cfg(target_arch = "x86_64")]
+        Some("ac97-playback") => {
+            check_ac97(true);
+            syscall::exit(0);
+        }
+        #[cfg(target_arch = "x86_64")]
+        Some("ac97-capture") => {
+            check_ac97(false);
+            syscall::exit(0);
+        }
         Some("segments") => {
             check_segments();
             cmd::outln("segments-smoke-ok");
@@ -3022,9 +3357,22 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
         Some("passwords") => check_passwords(),
         Some("clock") => check_clock(),
         Some("pci") => {
-            check_pci();
+            let args = argv as *const *const u8;
+            let address = cmd::arg(argc as usize, args, 2);
+            let class = cmd::arg(argc as usize, args, 3);
+            check_pci(address.unwrap_or("0.0.0"), class.unwrap_or("06.00.00"), address.is_some());
             cmd::outln("pci-smoke-ok");
             syscall::exit(0);
+        }
+        Some("sd-io") if argc == 5 || argc == 6 => {
+            let start = cmd::arg(argc as usize, argv as *const *const u8, 4)
+                .and_then(|arg| arg.parse::<u64>().ok()).unwrap_or(0);
+            let sector = if argc == 6 {
+                cmd::arg(argc as usize, argv as *const *const u8, 5)
+                    .and_then(|arg| arg.parse::<usize>().ok()).unwrap_or(0)
+            } else { 512 };
+            let paths = argv as *const *const u8;
+            check_sd_io(unsafe { *paths.add(2) }, unsafe { *paths.add(3) }, start, sector);
         }
         #[cfg(target_arch = "sparc64")]
         Some("ata") => {

@@ -82,6 +82,7 @@ pub const SYS_UPDATE_GROUP: usize = 80;
 pub const SYS_PIPE_SHUTDOWN_WRITE: usize = 81;
 pub const SYS_OPEN_INTO: usize = 82;
 pub const SYS_CREATE_INTO: usize = 83;
+pub const ENOENT: i64 = -12;
 pub const EINTR: i64 = -13;
 pub const EAGAIN: i64 = -14;
 

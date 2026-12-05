@@ -453,6 +453,7 @@ impl From<crate::proc::Error> for Error {
             crate::proc::Error::Ok => Error::Ok,
             crate::proc::Error::Einval => Error::Einval,
             crate::proc::Error::Eio => Error::Eio,
+            crate::proc::Error::Enoent => Error::Enoent,
             crate::proc::Error::Enomem => Error::Enomem,
             crate::proc::Error::Etoobig => Error::Etoobig,
             crate::proc::Error::Ebadfd => Error::Ebadfd,
@@ -2197,6 +2198,7 @@ fn sys_internalread(frame: &SyscallFrame) -> Result<usize> {
         }
         Err(crate::proc::Error::Eagain) => Err(Error::Eagain),
         Err(crate::proc::Error::Eintr) => Err(Error::Eintr),
+        Err(crate::proc::Error::Enoent) => Err(Error::Enoent),
         Err(crate::proc::Error::Ebadfd) => Err(Error::Ebadfd),
         Err(crate::proc::Error::Edirseek) => Err(Error::Edirseek),
         Err(crate::proc::Error::Einval) if position.is_some() => Err(Error::Einval),
@@ -2290,6 +2292,7 @@ fn sys_internalwrite(frame: &SyscallFrame) -> Result<usize> {
         }
         Err(crate::proc::Error::Eagain) => Err(Error::Eagain),
         Err(crate::proc::Error::Eintr) => Err(Error::Eintr),
+        Err(crate::proc::Error::Enoent) => Err(Error::Enoent),
         Err(crate::proc::Error::Einval) if position.is_some() => Err(Error::Einval),
         Err(error @ (crate::proc::Error::Enomem | crate::proc::Error::Etoobig)) => Err(error.into()),
         Err(_) => Err(Error::Eio),

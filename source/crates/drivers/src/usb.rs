@@ -1,7 +1,7 @@
 //! USB Host Controller Driver
 //!
-//! Implements USB host controller support for UHCI, OHCI, EHCI, and xHCI.
-//! This provides the foundation for USB device enumeration and communication.
+//! USB host controller interfaces and descriptor definitions.
+//! The kernel owns the PCI xHCI integration and its DMA resources.
 
 #![allow(dead_code)]
 
@@ -9,6 +9,13 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, Ordering};
+
+pub mod boot_hid;
+pub mod cdc_acm;
+pub mod cp210x;
+pub mod ftdi;
+pub mod hub;
+pub mod mass_storage;
 
 // ============================================================================
 // USB Constants
@@ -700,12 +707,7 @@ impl UsbHostController for EhciController {
     }
     
     fn init(&mut self) -> Result<(), UsbError> {
-        // Read port count
-        self.port_count = self.get_port_count();
-        
-        // Mark initialized
-        self.initialized = true;
-        Ok(())
+        Err(UsbError::NotSupported)
     }
     
     fn start(&mut self) -> Result<(), UsbError> {
@@ -884,6 +886,9 @@ impl UsbManager {
     
     /// Initialize all controllers
     pub fn init(&mut self) -> Result<(), UsbError> {
+        if self.controllers.is_empty() {
+            return Err(UsbError::NoDevice);
+        }
         for hc in &mut self.controllers {
             hc.init()?;
             hc.start()?;
@@ -893,12 +898,9 @@ impl UsbManager {
     
     /// Allocate a new device address
     pub fn alloc_address(&self) -> Option<u8> {
-        let addr = self.next_address.fetch_add(1, Ordering::SeqCst);
-        if addr > 127 {
-            None
-        } else {
-            Some(addr)
-        }
+        self.next_address.try_update(Ordering::SeqCst, Ordering::SeqCst, |addr| {
+            (addr <= 127).then(|| addr + 1)
+        }).ok()
     }
     
     /// Get device by address
@@ -908,44 +910,10 @@ impl UsbManager {
     
     /// Enumerate devices on all ports
     pub fn enumerate(&mut self) -> Result<(), UsbError> {
-        // Snapshot the list of controllers so we can borrow them
-        // independently of `self`. Without this split we'd hit
-        // E0502 because `hc.port_reset` requires `&mut hc` while
-        // `self.alloc_address` requires `&self`.
-        let controllers: Vec<u32> = (0..self.controllers.len() as u32).collect();
-        for hc_idx in controllers {
-            let port_count = self.controllers[hc_idx as usize].port_count();
-
-            for port in 0..port_count {
-                if self.controllers[hc_idx as usize].port_connected(port) {
-                    // Reset port to detect device
-                    match self.controllers[hc_idx as usize].port_reset(port) {
-                        Ok(speed) => {
-                            // Allocate address
-                            if let Some(addr) = self.alloc_address() {
-                                // Create new device
-                                let device = Arc::new(UsbDevice::new(addr, speed, 64));
-
-                                // Grow devices vector if needed
-                                while self.devices.len() <= addr as usize {
-                                    self.devices.push(None);
-                                }
-                                self.devices[addr as usize] = Some(device.clone());
-
-                                // TODO: Get device descriptor and configure
-                                let _ = hc_idx;
-                            }
-                        }
-                        Err(e) => {
-                            // Port reset failed
-                            let _ = e;
-                        }
-                    }
-                }
-            }
+        if self.controllers.is_empty() {
+            return Err(UsbError::NoDevice);
         }
-        
-        Ok(())
+        Err(UsbError::NotSupported)
     }
 }
 
@@ -959,4 +927,27 @@ pub fn init_usb() {
 /// Get USB manager
 pub fn usb_manager() -> &'static mut UsbManager {
     unsafe { &mut *USB_MANAGER.load(Ordering::SeqCst) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_controller_is_not_a_successful_usb_bus() {
+        let mut manager = UsbManager::new();
+        assert!(matches!(manager.init(), Err(UsbError::NoDevice)));
+        assert!(matches!(manager.enumerate(), Err(UsbError::NoDevice)));
+    }
+
+    #[test]
+    fn device_addresses_do_not_wrap() {
+        let manager = UsbManager::new();
+        for address in 1..=127 {
+            assert_eq!(manager.alloc_address(), Some(address));
+        }
+        for _ in 0..256 {
+            assert_eq!(manager.alloc_address(), None);
+        }
+    }
 }

@@ -24,6 +24,12 @@ fn main() {
     let src_dir = manifest_dir.join("src");
 
     let arch_name = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    println!("cargo:rustc-check-cfg=cfg(plan9_pci_xhci)");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("none")
+        && matches!(arch_name.as_str(), "x86_64" | "aarch64" | "riscv64" | "loongarch64" | "mips64" | "sparc64" | "powerpc64")
+    {
+        println!("cargo:rustc-cfg=plan9_pci_xhci");
+    }
     println!("cargo:rustc-check-cfg=cfg(plan9_aout)");
     if matches!(arch_name.as_str(), "x86" | "x86_64" | "aarch64" | "riscv64" | "mips64" | "powerpc64" | "sparc64") {
         println!("cargo:rustc-cfg=plan9_aout");
@@ -77,7 +83,7 @@ fn main() {
             println!("cargo:rerun-if-changed=src/arch/loongarch64/boot.S");
         }
         "i686-plan9" => println!("cargo:rerun-if-changed=src/arch/x86/boot.S"),
-        "powerpc64-unknown-linux-gnuelfv2" => println!("cargo:rerun-if-changed=src/arch/power64/boot.S"),
+        "powerpc64-plan9" => println!("cargo:rerun-if-changed=src/arch/power64/boot.S"),
         "sparc64-plan9" => println!("cargo:rerun-if-changed=src/arch/sparc64/boot.S"),
         "mips64el-plan9" => {}
         other => {
