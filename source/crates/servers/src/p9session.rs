@@ -7,6 +7,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use crate::net::protocol::{P9Error, Stat, Qid};
@@ -29,7 +30,7 @@ pub enum OpenMode {
 }
 
 /// File information associated with a FID
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FidEntry {
     /// FID number
     pub fid: u32,
@@ -48,6 +49,10 @@ pub struct FidEntry {
     /// Accumulated path walked so far. Used to derive a stable Qid
     /// `path` field even without a real file-system backing store.
     pub path: String,
+    pub(crate) file: Option<Arc<crate::tree::File>>,
+    pub(crate) user: String,
+    pub(crate) remove_on_close: bool,
+    pub(crate) directory: Option<crate::DirReader>,
 }
 
 impl FidEntry {
@@ -62,6 +67,10 @@ impl FidEntry {
             walk_qids: Vec::new(),
             refcount: 1,
             path: String::new(),
+            file: None,
+            user: String::new(),
+            remove_on_close: false,
+            directory: None,
         }
     }
 
@@ -76,6 +85,10 @@ impl FidEntry {
             walk_qids: self.walk_qids.clone(),
             refcount: 1,
             path: self.path.clone(),
+            file: self.file.clone(),
+            user: self.user.clone(),
+            remove_on_close: false,
+            directory: None,
         }
     }
 }
@@ -83,9 +96,7 @@ impl FidEntry {
 /// FID pool - manages file identifiers
 pub struct FidPool {
     /// FID entries
-    entries: Vec<Option<FidEntry>>,
-    /// Free FID list
-    free_list: Vec<u32>,
+    entries: BTreeMap<u32, FidEntry>,
     /// Next FID to allocate
     next_fid: u32,
 }
@@ -93,33 +104,24 @@ pub struct FidPool {
 impl FidPool {
     /// Create a new FID pool
     pub fn new() -> Self {
-        let mut entries = Vec::with_capacity(MAX_FIDS);
-        for _ in 0..MAX_FIDS {
-            entries.push(None);
-        }
         Self {
-            entries,
-            free_list: (0..MAX_FIDS as u32).collect(),
+            entries: BTreeMap::new(),
             next_fid: 0,
         }
     }
 
     /// Allocate a new FID
     pub fn alloc(&mut self, entry: FidEntry) -> Result<u32, P9Error> {
-        let fid = self.free_list.pop()
-            .ok_or(P9Error::new(24))? as usize; // ENFILE
-
-        // Track high-water mark for diagnostics.
-        if fid as u32 >= self.next_fid {
-            self.next_fid = fid as u32 + 1;
+        let fid = entry.fid;
+        if self.exists(fid) || fid == u32::MAX {
+            return Err(P9Error::new(22));
         }
-
-        if self.entries.len() <= fid {
-            self.entries.resize(fid + 1, None);
+        if self.entries.len() == MAX_FIDS {
+            return Err(P9Error::new(24));
         }
-
-        self.entries[fid] = Some(entry);
-        Ok(fid as u32)
+        self.next_fid = self.next_fid.max(fid + 1);
+        self.entries.insert(fid, entry);
+        Ok(fid)
     }
 
     /// Highest FID ever allocated (high-water mark).
@@ -129,39 +131,30 @@ impl FidPool {
 
     /// Get FID entry
     pub fn get(&self, fid: u64) -> Option<&FidEntry> {
-        let idx = fid as usize;
-        if idx < self.entries.len() {
-            self.entries[idx].as_ref()
-        } else {
-            None
-        }
+        self.entries.get(&u32::try_from(fid).ok()?)
     }
 
     /// Get mutable FID entry
     pub fn get_mut(&mut self, fid: u64) -> Option<&mut FidEntry> {
-        let idx = fid as usize;
-        if idx < self.entries.len() {
-            self.entries[idx].as_mut()
-        } else {
-            None
-        }
+        self.entries.get_mut(&u32::try_from(fid).ok()?)
     }
 
     /// Free a FID
     pub fn free(&mut self, fid: u32) {
-        let idx = fid as usize;
-        if idx < self.entries.len() {
-            if self.entries[idx].is_some() {
-                self.entries[idx] = None;
-                self.free_list.push(fid);
-            }
-        }
+        self.entries.remove(&fid);
+    }
+
+    pub(crate) fn take(&mut self, fid: u32) -> Option<FidEntry> {
+        self.entries.remove(&fid)
+    }
+
+    pub(crate) fn drain(&mut self) -> impl Iterator<Item = FidEntry> {
+        core::mem::take(&mut self.entries).into_values()
     }
 
     /// Check if FID exists
     pub fn exists(&self, fid: u32) -> bool {
-        let idx = fid as usize;
-        idx < self.entries.len() && self.entries[idx].is_some()
+        self.entries.contains_key(&fid)
     }
 
     /// Clone FID to new FID (for Twalk)
@@ -169,15 +162,7 @@ impl FidPool {
         let old_entry = self.get(old_fid as u64)
             .ok_or(P9Error::new(9))?; // EBADF
         
-        let new_entry = old_entry.clone_as(new_fid);
-        
-        // Ensure entries array is large enough
-        let idx = new_fid as usize;
-        if self.entries.len() <= idx {
-            self.entries.resize(idx + 1, None);
-        }
-        
-        self.entries[idx] = Some(new_entry);
+        self.alloc(old_entry.clone_as(new_fid))?;
         Ok(())
     }
 }

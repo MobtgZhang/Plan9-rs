@@ -985,6 +985,16 @@ impl Fgrp {
         true
     }
 
+    pub(crate) fn replace_fd(&self, fd: i32, chan: Box<dyn Chan>, close_on_exec: bool) -> Result<i32> {
+        let channel = SharedChan::wrap(chan);
+        let mut channels = self.channels.lock();
+        let descriptor = channels.get_mut(fd as usize).and_then(Option::as_mut).ok_or(Error::Ebadfd)?;
+        let old = core::mem::replace(descriptor, Descriptor { channel, close_on_exec });
+        drop(channels);
+        drop(old);
+        Ok(fd)
+    }
+
     /// Initialize the Plan 9 standard descriptors 0 (stdin), 1 (stdout) and
     /// 2 (stderr) from a single console channel.  Each descriptor gets a
     /// duplicate channel so the process owns three independent fd entries,
@@ -1232,7 +1242,7 @@ impl Chan for SharedChan {
 pub type Result<T> = core::result::Result<T, Error>;
 
 /// Channel error
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Error {
     /// Success
     Ok,
@@ -1254,6 +1264,7 @@ pub enum Error {
     Eperm,
     /// General error
     General,
+    Remote(crate::dev::RemoteError),
 }
 
 impl Error {

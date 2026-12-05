@@ -173,7 +173,13 @@ pub(crate) fn syscall(number: u64, stack: u64) -> Result<SyscallFrame> {
     let narrow = |value: u64| u64::from(value as u32);
     match number {
         6 => args[0] = narrow(args[0]),
-        15 | 20 | 50 | 51 => args[2] = args[2] as i32 as i64 as u64,
+        15 | 20 | 50 | 51 => {
+            let length = args[2] as i32;
+            if length < 0 {
+                return Err(Error::Einval);
+            }
+            args[2] = length as u64;
+        }
         17 => args[0] = (args[0] as i32).max(0) as u64,
         30 => {
             args[0] = narrow(args[0]);

@@ -12,6 +12,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// Directory reader state
+#[derive(Clone)]
 pub struct DirReader {
     /// The directory being read
     dir: Arc<File>,
@@ -48,7 +49,9 @@ impl DirReader {
             // Get the file for this name
             if let Some(file) = self.dir.child(name) {
                 // Marshal directory entry
-                let entry = marshal_direntry(&file.dir);
+                let Ok(entry) = crate::net::protocol::stat_record(&file_stat(&file.dir.borrow())) else {
+                    break;
+                };
                 let entry_bytes = entry.as_slice();
                 
                 if total + entry_bytes.len() <= buf.len() {
@@ -79,105 +82,20 @@ impl DirReader {
     }
 }
 
-/// Marshal a directory entry to bytes
-/// 
-/// Plan 9 directory format:
-/// - size (2 bytes, big-endian)
-/// - qid (13 bytes)
-/// - mode (4 bytes)
-/// - atime (4 bytes)
-/// - mtime (4 bytes)
-/// - length (8 bytes)
-/// - name (null-terminated string)
-/// - uid (null-terminated string)
-/// - gid (null-terminated string)
-/// - muid (null-terminated string)
-fn marshal_direntry(dir: &Dir) -> Vec<u8> {
-    let name = dir.name.as_bytes();
-    let uid = dir.uid.as_bytes();
-    let gid = dir.gid.as_bytes();
-    let muid = dir.muid.as_bytes();
-
-    // Calculate total size
-    // 2 (size) + 13 (qid) + 4 (mode) + 4 (atime) + 4 (mtime) + 8 (length) + strings
-    let string_size = name.len() + uid.len() + gid.len() + muid.len() + 4; // +4 for null terminators
-    let total_size = 2 + 13 + 4 + 4 + 4 + 8 + string_size;
-
-    let mut buf = Vec::with_capacity(total_size);
-    
-    // Size (2 bytes, big-endian)
-    buf.push(((total_size >> 8) & 0xFF) as u8);
-    buf.push((total_size & 0xFF) as u8);
-    
-    // QID (13 bytes)
-    buf.push(dir.qid.qtype); // type
-    buf.push(0); // type padding
-    buf.push(0); // type padding
-    buf.push(0); // type padding
-    // path (8 bytes, big-endian)
-    let path = dir.qid.path;
-    buf.push(((path >> 56) & 0xFF) as u8);
-    buf.push(((path >> 48) & 0xFF) as u8);
-    buf.push(((path >> 40) & 0xFF) as u8);
-    buf.push(((path >> 32) & 0xFF) as u8);
-    buf.push(((path >> 24) & 0xFF) as u8);
-    buf.push(((path >> 16) & 0xFF) as u8);
-    buf.push(((path >> 8) & 0xFF) as u8);
-    buf.push((path & 0xFF) as u8);
-    // version (4 bytes, big-endian)
-    let version = dir.qid.version;
-    buf.push(((version >> 24) & 0xFF) as u8);
-    buf.push(((version >> 16) & 0xFF) as u8);
-    buf.push(((version >> 8) & 0xFF) as u8);
-    buf.push((version & 0xFF) as u8);
-    
-    // Mode (4 bytes, big-endian)
-    let mode = dir.mode.0;
-    buf.push(((mode >> 24) & 0xFF) as u8);
-    buf.push(((mode >> 16) & 0xFF) as u8);
-    buf.push(((mode >> 8) & 0xFF) as u8);
-    buf.push((mode & 0xFF) as u8);
-    
-    // Atime (4 bytes, big-endian)
-    buf.push(((dir.atime >> 24) & 0xFF) as u8);
-    buf.push(((dir.atime >> 16) & 0xFF) as u8);
-    buf.push(((dir.atime >> 8) & 0xFF) as u8);
-    buf.push((dir.atime & 0xFF) as u8);
-    
-    // Mtime (4 bytes, big-endian)
-    buf.push(((dir.mtime >> 24) & 0xFF) as u8);
-    buf.push(((dir.mtime >> 16) & 0xFF) as u8);
-    buf.push(((dir.mtime >> 8) & 0xFF) as u8);
-    buf.push((dir.mtime & 0xFF) as u8);
-    
-    // Length (8 bytes, big-endian)
-    let length = dir.length;
-    buf.push(((length >> 56) & 0xFF) as u8);
-    buf.push(((length >> 48) & 0xFF) as u8);
-    buf.push(((length >> 40) & 0xFF) as u8);
-    buf.push(((length >> 32) & 0xFF) as u8);
-    buf.push(((length >> 24) & 0xFF) as u8);
-    buf.push(((length >> 16) & 0xFF) as u8);
-    buf.push(((length >> 8) & 0xFF) as u8);
-    buf.push((length & 0xFF) as u8);
-    
-    // Name (null-terminated)
-    buf.extend_from_slice(name);
-    buf.push(0);
-    
-    // UID (null-terminated)
-    buf.extend_from_slice(uid);
-    buf.push(0);
-    
-    // GID (null-terminated)
-    buf.extend_from_slice(gid);
-    buf.push(0);
-    
-    // MUID (null-terminated)
-    buf.extend_from_slice(muid);
-    buf.push(0);
-    
-    buf
+pub(crate) fn file_stat(dir: &Dir) -> crate::net::protocol::Stat {
+    use crate::net::protocol::{Qid, Stat};
+    Stat {
+        qid: Qid::new(dir.qid.path, dir.qid.version, dir.qid.qtype),
+        mode: dir.mode.0,
+        atime: dir.atime,
+        mtime: dir.mtime,
+        length: dir.length,
+        name: dir.name.clone(),
+        uid: dir.uid.clone(),
+        gid: dir.gid.clone(),
+        muid: dir.muid.clone(),
+        ..Stat::default()
+    }
 }
 
 /// Open a file for directory reading
@@ -244,11 +162,11 @@ mod tests {
         let n = readdirfile(&mut reader, &mut buf).unwrap();
 
         assert!(n > 0);
-        assert!(!reader.eof());
+        assert!(reader.eof());
 
         // Read more
         let n2 = readdirfile(&mut reader, &mut buf).unwrap();
-        assert!(n2 > 0);
+        assert_eq!(n2, 0);
 
         closedirfile(reader);
     }

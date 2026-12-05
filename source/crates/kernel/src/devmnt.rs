@@ -1,10 +1,13 @@
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use crate::dev::{self, Chan, Dev, DirEntry, Error, Qid, qidtype};
+use crate::dev::{self, Chan, Dev, DirEntry, Error, Qid, RemoteError, RemoteErrorKind, qidtype};
 use crate::plan9_common::sync::Spinlock;
 
 mod mux;
+mod cache;
+
+use cache::{CacheKey, CacheMutation, ReadCache};
 
 const TVERSION: u8 = 100;
 const TAUTH: u8 = 102;
@@ -44,6 +47,8 @@ pub struct MountState {
     connection: Spinlock<Connection>,
     mux: Spinlock<mux::Mux>,
     next_fid: AtomicU32,
+    next_cache_scope: AtomicU32,
+    cache: Spinlock<ReadCache>,
     version: Spinlock<Version>,
     multiplexed: AtomicBool,
 }
@@ -54,6 +59,8 @@ impl MountState {
             connection: Spinlock::new(Connection { tag: 0, broken: false, msize: None }),
             mux: Spinlock::new(mux::Mux::default()),
             next_fid: AtomicU32::new(0),
+            next_cache_scope: AtomicU32::new(0),
+            cache: Spinlock::new(ReadCache::default()),
             version: Spinlock::new(Version::New),
             multiplexed: AtomicBool::new(false),
         }
@@ -66,10 +73,10 @@ impl MountState {
     fn negotiate_mux(&self, stream: mux::Stream<'_>, offer: VersionOffer<'_>) -> Result<Option<u32>, Error> {
         let mut version = self.version.lock();
         let mut mux = self.mux.lock();
-        let offered_size = match *version {
-            Version::Ready(msize) => return Ok(Some(msize)),
-            Version::Failed(error) => return Err(error),
-            Version::Pending(msize) => msize,
+        let offered_size = match &*version {
+            Version::Ready(msize) => return Ok(Some(*msize)),
+            Version::Failed(error) => return Err(error.clone()),
+            Version::Pending(msize) => *msize,
             Version::New => {
                 mux.submit(TVERSION, &offer.request()?, MSIZE)?;
                 self.multiplexed.store(true, Ordering::Release);
@@ -85,7 +92,7 @@ impl MountState {
                 Ok(Some(msize))
             }
             Err(error) => {
-                *version = Version::Failed(error);
+                *version = Version::Failed(error.clone());
                 Err(error)
             }
         }
@@ -112,6 +119,7 @@ struct Session {
     msize: u32,
     open_id: usize,
     stream: StreamType,
+    cache_scope: u32,
 }
 
 struct Connection {
@@ -283,12 +291,16 @@ fn reply_result(kind: u8, reply_type: u8, reply: Vec<u8>) -> Result<Vec<u8>, Err
     if !reply.done() {
         return Err(Error::Eio);
     }
-    Err(match message {
-        b"file does not exist" | b"does not exist" | b"not found" | b"No such file or directory" => Error::Enoent,
-        b"permission denied" | b"Permission denied" => Error::Eperm,
-        b"file already exists" | b"File exists" => Error::Eexists,
-        _ => Error::Eio,
-    })
+    let kind = match message {
+        b"file does not exist" | b"does not exist" | b"not found" | b"No such file or directory" => RemoteErrorKind::NotFound,
+        b"permission denied" | b"Permission denied" => RemoteErrorKind::Permission,
+        b"file already exists" | b"File exists" => RemoteErrorKind::Exists,
+        b"not a directory" | b"Not a directory" => RemoteErrorKind::NotDirectory,
+        b"is a directory" | b"file is a directory" | b"Is a directory" => RemoteErrorKind::IsDirectory,
+        _ => RemoteErrorKind::Io,
+    };
+    let name = Arc::from(&message[..message.len().min(crate::syscall::ERRMAX - 1)]);
+    Err(Error::Remote(RemoteError { name, kind }))
 }
 
 impl Session {
@@ -317,6 +329,17 @@ impl Session {
     }
 
     fn call(&self, kind: u8, request: &[u8]) -> Result<Vec<u8>, Error> {
+        let mutation = CacheMutation::for_request(&self.state, kind, request);
+        let result = self.exchange(kind, request);
+        if let Some(mutation) = mutation {
+            if !matches!(result, Err(Error::Eintr)) {
+                mutation.finish();
+            }
+        }
+        result
+    }
+
+    fn exchange(&self, kind: u8, request: &[u8]) -> Result<Vec<u8>, Error> {
         match self.stream {
             StreamType::Serial => return self.state.connection.lock().exchange(self.file.lock().as_mut(), kind, request, self.msize),
             StreamType::Pipe => return Err(Error::Enotsup),
@@ -352,6 +375,7 @@ struct Fid {
     valid: AtomicBool,
     io_active: AtomicBool,
     iounit: u32,
+    remove_on_close: bool,
     directory: Spinlock<Directory>,
 }
 
@@ -423,7 +447,7 @@ impl Directory {
 impl Fid {
     fn new(session: Arc<Session>, number: u32) -> Self {
         Self { session, number, valid: AtomicBool::new(true), io_active: AtomicBool::new(false), iounit: 0,
-            directory: Spinlock::new(Directory::default()) }
+            remove_on_close: false, directory: Spinlock::new(Directory::default()) }
     }
 
     fn call(&self, kind: u8, args: &[u8]) -> Result<Vec<u8>, Error> {
@@ -469,6 +493,27 @@ impl Fid {
         args.extend_from_slice(&count.to_le_bytes());
         let reply = self.call(TREAD, &args)?;
         Ok(read_payload(&reply, count as usize)?.to_vec())
+    }
+
+    fn cache_key(&self, chan: &Chan) -> Option<CacheKey> {
+        (chan.flag & dev::MOUNT_CACHE != 0 && chan.qid.type_ == qidtype::FILE && !self.remove_on_close)
+            .then_some(CacheKey { scope: self.session.cache_scope, qid: chan.qid })
+    }
+
+    fn read_cached(&self, key: Option<CacheKey>, offset: u64, count: usize) -> Result<Vec<u8>, Error> {
+        let Some(key) = key else { return self.read_at(offset, count) };
+        let generation = {
+            let mut cache = self.session.state.cache.lock();
+            if let Some(bytes) = cache.read(key, offset, count) {
+                return Ok(bytes);
+            }
+            cache.generation()
+        };
+        let bytes = self.read_at(offset, count)?;
+        if bytes.len() == count {
+            self.session.state.cache.lock().remember(generation, key, offset, &bytes);
+        }
+        Ok(bytes)
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, Error> {
@@ -542,6 +587,7 @@ impl Drop for Fid {
         if !self.valid.load(Ordering::Relaxed) {
             return;
         }
+        let mutation = self.remove_on_close.then(|| CacheMutation::new(&self.session.state));
         if self.session.uses_mux() {
             let queued = {
                 let mut mux = self.session.state.mux.lock();
@@ -553,7 +599,11 @@ impl Drop for Fid {
                 self.session.schedule_background();
             }
         } else {
-            let _ = self.call(TCLUNK, &[]);
+            if self.call(TCLUNK, &[]).is_ok() {
+                if let Some(mutation) = mutation {
+                    mutation.finish();
+                }
+            }
         }
     }
 }
@@ -647,6 +697,7 @@ pub(crate) enum PendingIo {
     #[cfg(plan9_aout)]
     Version(Box<PendingVersion>),
     Data(PendingData),
+    Tcp(crate::netfs::PendingTcp),
     Exec(Box<crate::syscall::PendingExec>),
     Metadata(PendingMetadata),
     Close(PendingClose),
@@ -661,6 +712,10 @@ impl PendingIo {
                 return Ok(Self::Union(Box::new(pending)));
             }
         }
+        let channel = match crate::netfs::PendingTcp::start(channel, address, size, write, position.is_some()) {
+            Ok(pending) => return Ok(Self::Tcp(pending)),
+            Err(channel) => channel,
+        };
         PendingData::start(channel, address, size, write, position).map(Self::Data)
     }
 
@@ -669,7 +724,8 @@ impl PendingIo {
         let channel = Box::new(crate::vfs::DevChanAdapter::new(chan.clone()));
         Some(Self::Data(PendingData {
             channel, fid, rpc: PendingRpc::default(), address, size, position: None, offset: None, done: 0,
-            write: false, directory: Some(chan.dev), names: true, count: 0,
+            write: false, directory: Some(chan.dev), names: true, count: 0, cache_key: None,
+            cache_generation: None,
         }))
     }
 
@@ -721,6 +777,7 @@ impl PendingIo {
             #[cfg(plan9_aout)]
             Self::Version(pending) => pending.progress(proc).transpose(),
             Self::Data(pending) => pending.poll(proc),
+            Self::Tcp(pending) => pending.poll(proc).transpose(),
             Self::Exec(pending) => pending.poll(proc).transpose(),
             Self::Metadata(pending) => pending.progress(proc).transpose(),
             Self::Close(pending) => pending.poll(proc),
@@ -738,12 +795,16 @@ fn mux_fid(chan: &Chan) -> Option<Arc<Fid>> {
 #[derive(Default)]
 struct PendingRpc {
     tag: Option<u16>,
+    mutation: Option<CacheMutation>,
 }
 
 impl PendingRpc {
     fn submit(&mut self, session: &Session, kind: u8, body: &[u8]) -> Result<(), Error> {
         let mut mux = session.state.mux.lock();
         self.tag = Some(mux.submit(kind, body, session.msize)?);
+        if self.mutation.is_none() {
+            self.mutation = CacheMutation::for_request(&session.state, kind, body);
+        }
         session.poll_mux(&mut mux);
         Ok(())
     }
@@ -751,6 +812,11 @@ impl PendingRpc {
     fn poll(&mut self, session: &Session, interrupted: bool) -> Option<Result<Vec<u8>, Error>> {
         let reply = session.poll_rpc(self.tag?, interrupted)?;
         self.tag = None;
+        if let Some(mutation) = self.mutation.take() {
+            if !matches!(reply, Err(Error::Eintr)) {
+                mutation.finish();
+            }
+        }
         Some(reply)
     }
 
@@ -771,18 +837,31 @@ pub(crate) struct PendingKernelRead {
     fid: Arc<Fid>,
     rpc: PendingRpc,
     count: usize,
+    cache_key: Option<CacheKey>,
+    cache_generation: Option<u64>,
 }
 
 impl PendingKernelRead {
     pub(crate) fn new(chan: &Chan, count: usize) -> Option<Self> {
         let fid = mux_fid(chan)?;
-        Some(Self { count: count.min(fid.max_io()), fid, rpc: PendingRpc::default() })
+        let cache_key = fid.cache_key(chan);
+        Some(Self { count: count.min(fid.max_io()), fid, rpc: PendingRpc::default(), cache_key, cache_generation: None })
     }
 
     pub(crate) fn progress(&mut self, output: &mut Vec<u8>, interrupted: bool) -> crate::syscall::Result<Option<usize>> {
+        let offset = output.len() as u64;
         if self.rpc.tag.is_none() {
             if interrupted {
                 return Err(Error::Eintr.into());
+            }
+            if let Some(key) = self.cache_key {
+                let mut cache = self.fid.session.state.cache.lock();
+                if let Some(bytes) = cache.read(key, offset, self.count) {
+                    output.try_reserve(bytes.len()).map_err(|_| crate::syscall::Error::Enomem)?;
+                    output.extend_from_slice(&bytes);
+                    return Ok(Some(bytes.len()));
+                }
+                self.cache_generation = cache.generation();
             }
             let mut body = [0; 16];
             body[..4].copy_from_slice(&self.fid.number.to_le_bytes());
@@ -793,6 +872,9 @@ impl PendingKernelRead {
         let Some(reply) = self.rpc.poll(&self.fid.session, interrupted) else { return Ok(None) };
         let reply = reply?;
         let bytes = read_payload(&reply, self.count)?;
+        if let Some(key) = self.cache_key.filter(|_| bytes.len() == self.count) {
+            self.fid.session.state.cache.lock().remember(self.cache_generation, key, offset, bytes);
+        }
         output.try_reserve(bytes.len()).map_err(|_| crate::syscall::Error::Enomem)?;
         output.extend_from_slice(bytes);
         Ok(Some(bytes.len()))
@@ -818,6 +900,9 @@ impl PendingClose {
             return None;
         }
         let mut rpc = PendingRpc::default();
+        if fid.remove_on_close {
+            rpc.mutation = Some(CacheMutation::new(&fid.session.state));
+        }
         rpc.submit(&fid.session, TCLUNK, &fid.number.to_le_bytes()).ok()?;
         *fid.valid.get_mut() = false;
         Some(Self { session: fid.session.clone(), rpc })
@@ -978,6 +1063,7 @@ impl PendingOpen {
         };
         let (qid, iounit) = decode_open(&reply?)?;
         fid.iounit = iounit;
+        fid.remove_on_close = mode & crate::vfs::ORCLOSE as u8 != 0;
         chan.qid = qid;
         chan.mode = mode;
         Ok(self.chan.take())
@@ -1092,6 +1178,8 @@ pub(crate) struct PendingData {
     directory: Option<usize>,
     names: bool,
     count: usize,
+    cache_key: Option<CacheKey>,
+    cache_generation: Option<u64>,
 }
 
 impl PendingData {
@@ -1101,11 +1189,13 @@ impl PendingData {
             if directory.is_some() && write {
                 return None;
             }
-            Some((mux_fid(&raw)?, directory))
+            let fid = mux_fid(&raw)?;
+            let key = fid.cache_key(&raw);
+            Some((fid, directory, key))
         });
-        let Some((fid, directory)) = prepared else { return Err(channel) };
+        let Some((fid, directory, cache_key)) = prepared else { return Err(channel) };
         Ok(Self { channel, fid, rpc: PendingRpc::default(), address, size, position, offset: None, done: 0, write,
-            directory, names: false, count: 0 })
+            directory, names: false, count: 0, cache_key, cache_generation: None })
     }
 
     pub(crate) fn poll(&mut self, proc: &crate::proc::Proc) -> Option<crate::syscall::Result<usize>> {
@@ -1131,13 +1221,15 @@ impl PendingData {
                 write_count(&reply, count)?
             } else {
                 let data = read_payload(&reply, count)?;
-                crate::syscall::put_user_bytes(proc, self.address + self.done as u64, data)?;
+                if let Some(key) = self.cache_key.filter(|_| data.len() == count) {
+                    let offset = self.offset.ok_or(Error::Eio)?.checked_add(self.done as u64).ok_or(Error::Einval)?;
+                    self.fid.session.state.cache.lock().remember(self.cache_generation, key, offset, data);
+                }
+                self.copy_read(proc, data)?;
                 data.len()
             };
-            self.done += transferred;
-            if self.position.is_none() {
-                let offset = self.channel.offset().saturating_add(transferred as u64);
-                self.channel.set_offset(offset);
+            if self.write {
+                self.advance(transferred);
             }
             if transferred < count || self.done == self.size || interrupted {
                 return Ok(true);
@@ -1146,8 +1238,24 @@ impl PendingData {
             return Err(crate::syscall::Error::Eintr);
         }
         let Some(offset) = self.acquire()? else { return Ok(false) };
-        let count = (self.size - self.done).min(self.fid.max_io());
-        let offset = offset.checked_add(self.done as u64).ok_or(Error::Einval)?;
+        let (offset, count) = loop {
+            let count = (self.size - self.done).min(self.fid.max_io());
+            let position = offset.checked_add(self.done as u64).ok_or(Error::Einval)?;
+            let Some(key) = self.cache_key.filter(|_| !self.write) else { break (position, count) };
+            let (bytes, generation) = {
+                let mut cache = self.fid.session.state.cache.lock();
+                (cache.read(key, position, count), cache.generation())
+            };
+            if let Some(bytes) = bytes {
+                self.copy_read(proc, &bytes)?;
+                if self.done == self.size {
+                    return Ok(true);
+                }
+            } else {
+                self.cache_generation = generation;
+                break (position, count);
+            }
+        };
         let mut body = self.fid.number.to_le_bytes().to_vec();
         body.extend_from_slice(&offset.to_le_bytes());
         body.extend_from_slice(&(count as u32).to_le_bytes());
@@ -1160,6 +1268,19 @@ impl PendingData {
         };
         self.submit(kind, &body, count)?;
         Ok(false)
+    }
+
+    fn copy_read(&mut self, proc: &crate::proc::Proc, bytes: &[u8]) -> crate::syscall::Result<()> {
+        crate::syscall::put_user_bytes(proc, self.address + self.done as u64, bytes)?;
+        self.advance(bytes.len());
+        Ok(())
+    }
+
+    fn advance(&mut self, count: usize) {
+        self.done += count;
+        if self.position.is_none() {
+            self.channel.set_offset(self.channel.offset().saturating_add(count as u64));
+        }
     }
 
     fn progress_directory(&mut self, proc: &crate::proc::Proc, device: usize) -> crate::syscall::Result<bool> {
@@ -1462,6 +1583,10 @@ pub(crate) fn transport_id(chan: &Chan) -> Option<usize> {
     fid(chan).ok().map(|fid| fid.session.open_id)
 }
 
+pub(crate) fn mount_instance(chan: &Chan) -> Option<usize> {
+    fid(chan).ok().map(|fid| Arc::as_ptr(&fid.session) as usize)
+}
+
 pub(crate) fn mux_stream(file: &Transport) -> Option<StreamType> {
     if let Some(id) = file.dev_chan().as_ref().and_then(crate::netfs::tcp_data_channel) {
         Some(StreamType::Tcp(id))
@@ -1486,7 +1611,8 @@ fn session_for(mut file: Box<Transport>) -> Result<Arc<Session>, Error> {
     let (open_id, state) = connection_state(file.as_ref())?;
     let msize = state.connection.lock().negotiate(file.as_mut(), VersionOffer::DEFAULT)?;
     state.multiplexed.store(true, Ordering::Release);
-    Ok(Arc::new(Session { file: Spinlock::new(file), state, msize, open_id, stream: StreamType::Serial }))
+    let cache_scope = state.next_cache_scope.fetch_add(1, Ordering::Relaxed);
+    Ok(Arc::new(Session { file: Spinlock::new(file), state, msize, open_id, stream: StreamType::Serial, cache_scope }))
 }
 
 #[cfg(plan9_aout)]
@@ -1660,6 +1786,7 @@ impl PendingConnect {
             let session = Arc::new(Session {
                 file: Spinlock::new(self.file.take().ok_or(Error::Ebadfd)?), state: self.state.clone(),
                 msize, open_id: self.open_id, stream: self.stream,
+                cache_scope: self.state.next_cache_scope.fetch_add(1, Ordering::Relaxed),
             });
             self.number = session.fid()?;
             self.request[..4].copy_from_slice(&self.number.to_le_bytes());
@@ -1703,6 +1830,7 @@ impl MntDev {
         let reply = fid.call(kind, args)?;
         let (qid, iounit) = decode_open(&reply)?;
         fid.iounit = iounit;
+        fid.remove_on_close = mode & crate::vfs::ORCLOSE as u8 != 0;
         chan.qid = qid;
         chan.mode = mode;
         chan.aux = Some(Arc::new(fid));
@@ -1742,7 +1870,7 @@ impl Dev for MntDev {
             return fid.read_dir(buf, offset, chan.dev, false);
         }
         fid.transfer(offset, buf.len(), |position, range| {
-            let data = fid.read_at(position, range.len())?;
+            let data = fid.read_cached(fid.cache_key(chan), position, range.len())?;
             buf[range.start..range.start + data.len()].copy_from_slice(&data);
             Ok(data.len())
         })

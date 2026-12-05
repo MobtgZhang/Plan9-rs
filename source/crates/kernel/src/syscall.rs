@@ -194,8 +194,13 @@ pub mod nr {
     #[cfg(plan9_aout)]
     pub const NATIVE_OLD_FWSTAT: usize = 77;
 
-    /// Total number of syscalls
-    pub const NUM: usize = if cfg!(plan9_aout) { 78 } else { 67 };
+    pub const CHANGE_PASSWORD: usize = 78;
+    pub const UPDATE_ACCOUNT: usize = 79;
+    pub const UPDATE_GROUP: usize = 80;
+    pub const PIPE_SHUTDOWN_WRITE: usize = 81;
+    pub const OPEN_INTO: usize = 82;
+    pub const CREATE_INTO: usize = 83;
+    pub const NUM: usize = CREATE_INTO + 1;
 }
 
 /// Plan 9 rfork ABI flags supported by this kernel.
@@ -221,53 +226,54 @@ pub mod rfork {
 pub(crate) const ERRMAX: usize = 128;
 
 /// Error codes (Plan 9 style)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    Ok = 0,
-    Failed = -1,
-    Enomem = -2,      // Out of memory
-    Eio = -3,         // I/O error
-    Ebadfd = -4,      // Bad file descriptor
-    Enofile = -5,     // No such file
-    Eperm = -6,       // Permission denied
-    Eexists = -7,     // File exists
-    Enotdir = -8,     // Not a directory
-    Eisdir = -9,      // Is a directory
-    Einval = -10,     // Invalid argument
-    Ebadf = -11,      // Bad file descriptor
-    Enoent = -12,     // No such file or directory
-    Eintr = -13,      // Interrupted
-    Eagain = -14,     // Try again
-    Eoverflow = -15,   // Overflow
-    Enegadv = -16,    // Advertise error
-    Ebadpid = -17,    // Bad process ID
-    Enotinrepo = -18, // Not in repository
-    Eshort = -19,     // Short write
-    Etoosmall = -20,  // Too small
-    Etimedout = -21,  // Timed out
-    Enochild = -22,   // No child processes
-    Ebadexec = -23,   // Bad executable format
-    Efault = -24,     // Bad address
-    Ebusy = -25,
-    Enegoff = -26,
-    Eisstream = -27,
+    Ok,
+    Failed,
+    Enomem,      // Out of memory
+    Eio,         // I/O error
+    Ebadfd,      // Bad file descriptor
+    Enofile,     // No such file
+    Eperm,       // Permission denied
+    Eexists,     // File exists
+    Enotdir,     // Not a directory
+    Eisdir,      // Is a directory
+    Einval,     // Invalid argument
+    Ebadf,      // Bad file descriptor
+    Enoent,     // No such file or directory
+    Eintr,      // Interrupted
+    Eagain,     // Try again
+    Eoverflow,   // Overflow
+    Enegadv,    // Advertise error
+    Ebadpid,    // Bad process ID
+    Enotinrepo, // Not in repository
+    Eshort,     // Short write
+    Etoosmall,  // Too small
+    Etimedout,  // Timed out
+    Enochild,   // No child processes
+    Ebadexec,   // Bad executable format
+    Efault,     // Bad address
+    Ebusy,
+    Enegoff,
+    Eisstream,
     #[cfg(plan9_aout)]
-    Eoldwstat = -28,
+    Eoldwstat,
     #[cfg(plan9_aout)]
-    Eoldfwstat = -29,
-    Eexecdir = -30,
-    Enoattach = -31,
-    Ebadusefd = -32,
-    Enofd = -33,
-    Eismtpt = -34,
-    Etoobig = -35,
-    Edirseek = -36,
-    Ebadstat = -37,
+    Eoldfwstat,
+    Eexecdir,
+    Enoattach,
+    Ebadusefd,
+    Enofd,
+    Eismtpt,
+    Etoobig,
+    Edirseek,
+    Ebadstat,
+    Remote(crate::dev::RemoteError),
 }
 
 impl Error {
-    pub(crate) fn record(self, proc: &mut Proc) {
-        let message: &[u8] = match self {
+    pub(crate) fn record(&self, proc: &mut Proc) {
+        let message: &[u8] = match &self {
             Self::Ok => b"",
             Self::Failed => b"operation failed",
             Self::Enomem => b"out of memory",
@@ -307,15 +313,55 @@ impl Error {
             Self::Eoldfwstat => b"old fwstat system call - recompile",
             Self::Eexecdir => b"cannot exec directory",
             Self::Enoattach => b"mount/attach disallowed",
+            Self::Remote(error) => &error.name,
         };
         proc.errstr[..message.len()].copy_from_slice(message);
         proc.errstr[message.len()] = 0;
     }
 
-    pub fn to_isize(self) -> isize {
+    pub fn to_isize(&self) -> isize {
         match self {
-            Self::Enoattach => Self::Eperm as isize,
-            _ => self as isize,
+            Self::Ok => 0,
+            Self::Failed => -1,
+            Self::Enomem => -2,
+            Self::Eio => -3,
+            Self::Ebadfd => -4,
+            Self::Enofile => -5,
+            Self::Eperm => -6,
+            Self::Eexists => -7,
+            Self::Enotdir => -8,
+            Self::Eisdir => -9,
+            Self::Einval => -10,
+            Self::Ebadf => -11,
+            Self::Enoent => -12,
+            Self::Eintr => -13,
+            Self::Eagain => -14,
+            Self::Eoverflow => -15,
+            Self::Enegadv => -16,
+            Self::Ebadpid => -17,
+            Self::Enotinrepo => -18,
+            Self::Eshort => -19,
+            Self::Etoosmall => -20,
+            Self::Etimedout => -21,
+            Self::Enochild => -22,
+            Self::Ebadexec => -23,
+            Self::Efault => -24,
+            Self::Ebusy => -25,
+            Self::Enegoff => -26,
+            Self::Eisstream => -27,
+            #[cfg(plan9_aout)]
+            Self::Eoldwstat => -28,
+            #[cfg(plan9_aout)]
+            Self::Eoldfwstat => -29,
+            Self::Eexecdir => -30,
+            Self::Enoattach => -6,
+            Self::Ebadusefd => -32,
+            Self::Enofd => -33,
+            Self::Eismtpt => -34,
+            Self::Etoobig => -35,
+            Self::Edirseek => -36,
+            Self::Ebadstat => -37,
+            Self::Remote(error) => error.errno(),
         }
     }
 
@@ -366,6 +412,7 @@ impl From<crate::vfs::VfsError> for Error {
             crate::vfs::VfsError::Enametoolong => Error::Einval,
             crate::vfs::VfsError::Enotsup => Error::Failed,
             crate::vfs::VfsError::Unknown => Error::Failed,
+            crate::vfs::VfsError::Remote(error) => Error::Remote(error),
         }
     }
 }
@@ -394,6 +441,7 @@ impl From<crate::dev::Error> for Error {
             crate::dev::Error::Enotsup => Error::Failed,
             crate::dev::Error::Eclosed => Error::Ebadfd,
             crate::dev::Error::Unknown => Error::Failed,
+            crate::dev::Error::Remote(error) => Error::Remote(error),
         }
     }
 }
@@ -417,6 +465,7 @@ impl From<crate::proc::Error> for Error {
             crate::proc::Error::Enegoff => Error::Enegoff,
             crate::proc::Error::Eisstream => Error::Eisstream,
             crate::proc::Error::General => Error::Failed,
+            crate::proc::Error::Remote(error) => Error::Remote(error),
         }
     }
 }
@@ -496,6 +545,8 @@ impl SyscallTable {
         table[nr::CREATE] = Some(|nr, args| sys_internalcreate(&SyscallFrame { nr, args }));
         table[nr::READ] = Some(|nr, args| sys_internalread(&SyscallFrame { nr, args }));
         table[nr::WRITE] = Some(|nr, args| sys_internalwrite(&SyscallFrame { nr, args }));
+        table[nr::PREAD] = table[nr::READ];
+        table[nr::PWRITE] = table[nr::WRITE];
         table[nr::CLOSE] = Some(|nr, args| sys_internalclose(&SyscallFrame { nr, args }));
         table[nr::SEEK] = Some(|nr, args| sys_internalseek(&SyscallFrame { nr, args }));
         table[nr::DUP] = Some(|nr, args| sys_internaldup(&SyscallFrame { nr, args }));
@@ -551,6 +602,12 @@ impl SyscallTable {
         table[nr::AUTH] = Some(|nr, args| sys_internalauth(&SyscallFrame { nr, args }));
         table[nr::LOGIN] = Some(|nr, args| sys_internallogin(&SyscallFrame { nr, args }));
         table[nr::FAUTH] = Some(|nr, args| sys_internalfauth(&SyscallFrame { nr, args }));
+        table[nr::CHANGE_PASSWORD] = Some(|nr, args| sys_internal_change_password(&SyscallFrame { nr, args }));
+        table[nr::UPDATE_ACCOUNT] = Some(|nr, args| sys_internal_update_account(&SyscallFrame { nr, args }));
+        table[nr::UPDATE_GROUP] = Some(|nr, args| sys_internal_update_group(&SyscallFrame { nr, args }));
+        table[nr::PIPE_SHUTDOWN_WRITE] = Some(|nr, args| sys_pipe_shutdown_write(&SyscallFrame { nr, args }));
+        table[nr::OPEN_INTO] = table[nr::OPEN];
+        table[nr::CREATE_INTO] = table[nr::CREATE];
 
         Self { handlers: table }
     }
@@ -1118,11 +1175,12 @@ fn report_user_exit(proc: &mut Proc, status: i32, message: Option<alloc::string:
         } else {
             None
         };
+        let queue_exit = result.as_ref().is_none_or(Result::is_err);
         if let Some(result) = result {
             wake_child_wait(parent, result);
             next = (parent.state == State::Ready).then_some(parent.pid);
         }
-        if result.is_none_or(|result| result.is_err()) {
+        if queue_exit {
             let mut tail = &mut parent.waitq;
             let mut count = 0;
             while let Some(previous) = tail {
@@ -1915,7 +1973,8 @@ fn sys_exit_text(frame: &SyscallFrame) -> Result<usize> {
 fn sys_internalopen(frame: &SyscallFrame) -> Result<usize> {
     let path_ptr = frame.arg(0);
     let omode = frame.arg(1) as u32;
-    if curproc().is_some_and(|proc| proc.native_plan9) {
+    let destination = (frame.nr == nr::OPEN_INTO).then(|| path_destination(frame.arg(2))).transpose()?;
+    if destination.is_some() || curproc().is_some_and(|proc| proc.native_plan9) {
         crate::vfs::check_native_open_mode(omode, false)?;
     }
     
@@ -1931,7 +1990,7 @@ fn sys_internalopen(frame: &SyscallFrame) -> Result<usize> {
     // Copy path from user space
     let path = copy_cstring_from_user(path_ptr)?;
     
-    wait_path(&path, crate::vfs::PathOperation::Open(omode))
+    wait_path(&path, crate::vfs::PathOperation::Open { mode: omode, destination })
 }
 
 /// CREATE - create file
@@ -1949,7 +2008,8 @@ fn sys_internalcreate(frame: &SyscallFrame) -> Result<usize> {
     let path_ptr = frame.arg(0);
     let omode = frame.arg(1) as u32;
     let perm = frame.arg(2) as u32;
-    if curproc().is_some_and(|proc| proc.native_plan9) {
+    let destination = (frame.nr == nr::CREATE_INTO).then(|| path_destination(frame.arg(3))).transpose()?;
+    if destination.is_some() || curproc().is_some_and(|proc| proc.native_plan9) {
         crate::vfs::check_native_open_mode(omode, true)?;
     }
     
@@ -1965,7 +2025,13 @@ fn sys_internalcreate(frame: &SyscallFrame) -> Result<usize> {
     // Copy path from user space
     let path = copy_cstring_from_user(path_ptr)?;
     
-    wait_path(&path, crate::vfs::PathOperation::Create { mode: omode, perm })
+    wait_path(&path, crate::vfs::PathOperation::Create { mode: omode, perm, destination })
+}
+
+fn path_destination(argument: u64) -> Result<i32> {
+    let fd = i32::try_from(argument).map_err(|_| Error::Ebadfd)?;
+    crate::vfs::fd_channel(fd).ok_or(Error::Ebadfd)?;
+    Ok(fd)
 }
 
 /// Copy a null-terminated string from user space
@@ -2040,7 +2106,7 @@ fn user_page_remaining(address: u64) -> usize {
     (PAGE_SIZE - (address & (PAGE_SIZE - 1))) as usize
 }
 
-#[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "powerpc64", target_arch = "sparc64"))]
 fn allocate_io_buffer(size: usize) -> Result<Vec<u8>> {
     let mut buffer = Vec::new();
     buffer.try_reserve_exact(size).map_err(|_| Error::Enomem)?;
@@ -2064,7 +2130,8 @@ fn sys_internalread(frame: &SyscallFrame) -> Result<usize> {
     let buf_ptr = frame.arg(1);
     let n = frame.arg(2) as usize;
     let proc = curproc_mut().ok_or(Error::Ebadfd)?;
-    let position = (proc.native_plan9 && frame.arg(3) != u64::MAX).then(|| frame.arg(3));
+    let position = ((proc.native_plan9 || frame.nr == nr::PREAD) && frame.arg(3) != u64::MAX)
+        .then(|| frame.arg(3));
 
     if fd < 0 || (!proc.native_plan9 && (buf_ptr == 0 || n == 0)) {
         return Err(Error::Ebadf);
@@ -2112,11 +2179,11 @@ fn sys_internalread(frame: &SyscallFrame) -> Result<usize> {
         Err(channel) => channel,
     };
 
-    #[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "powerpc64", target_arch = "sparc64"))]
     let mut buffer = allocate_io_buffer(n)?;
-    #[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "powerpc64", target_arch = "sparc64"))]
     let buf = buffer.as_mut_slice();
-    #[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "powerpc64", target_arch = "sparc64")))]
     let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, n) };
     let result = match position {
         Some(offset) => chan.read_at(buf, offset),
@@ -2124,7 +2191,7 @@ fn sys_internalread(frame: &SyscallFrame) -> Result<usize> {
     };
     match result {
         Ok(count) => {
-            #[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+            #[cfg(any(target_arch = "aarch64", target_arch = "powerpc64", target_arch = "sparc64"))]
             put_user_bytes(proc, buf_ptr, &buf[..count])?;
             Ok(count)
         }
@@ -2153,7 +2220,8 @@ fn sys_internalwrite(frame: &SyscallFrame) -> Result<usize> {
     let buf_ptr = frame.arg(1);
     let n = frame.arg(2) as usize;
     let proc = curproc_mut().ok_or(Error::Ebadfd)?;
-    let position = (proc.native_plan9 && frame.arg(3) != u64::MAX).then(|| frame.arg(3));
+    let position = ((proc.native_plan9 || frame.nr == nr::PWRITE) && frame.arg(3) != u64::MAX)
+        .then(|| frame.arg(3));
 
     if fd < 0 || (!proc.native_plan9 && (buf_ptr == 0 || n == 0)) {
         return Err(Error::Ebadf);
@@ -2190,21 +2258,21 @@ fn sys_internalwrite(frame: &SyscallFrame) -> Result<usize> {
         Ok(pending) => return wait_mount_io(proc, pending),
         Err(channel) => channel,
     };
-    #[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "powerpc64", target_arch = "sparc64"))]
     let buffer = {
         let mut buffer = allocate_io_buffer(n)?;
         get_user_bytes(proc, buf_ptr, &mut buffer)?;
         buffer
     };
-    #[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "powerpc64", target_arch = "sparc64"))]
     let buf = buffer.as_slice();
-    #[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "powerpc64", target_arch = "sparc64")))]
     let buf = unsafe { core::slice::from_raw_parts(buf_ptr as *const u8, n) };
     let result = match position {
         Some(offset) => channel.write_at(buf, offset),
         None => channel.write(buf),
     };
-    #[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "powerpc64", target_arch = "sparc64"))]
     drop(buffer);
     drop(channel);
     match result {
@@ -2373,6 +2441,12 @@ fn sys_internalpipe(frame: &SyscallFrame) -> Result<usize> {
     }
 
     Ok(0)
+}
+
+fn sys_pipe_shutdown_write(frame: &SyscallFrame) -> Result<usize> {
+    let fd = i32::try_from(frame.arg(0)).map_err(|_| Error::Ebadf)?;
+    let channel = crate::vfs::fd_channel(fd).ok_or(Error::Ebadf)?;
+    crate::devpipe::shutdown_write(channel.as_ref())
 }
 
 /// STAT - get file status
@@ -2908,16 +2982,24 @@ fn sys_internalsetuid(frame: &SyscallFrame) -> Result<usize> {
     let new_gid = frame.arg(1) as u32;
     let name_ptr = frame.arg(2);
 
-    let proc = curproc_mut().ok_or(Error::Eperm)?;
-    if proc.uid != 0 && new_uid != proc.uid {
-        return Err(Error::Eperm);
+    let caller = curproc().ok_or(Error::Eperm)?;
+    if caller.uid != 0 {
+        return if new_uid == caller.uid && new_gid == caller.gid && name_ptr == 0 {
+            Ok(0)
+        } else {
+            Err(Error::Eperm)
+        };
     }
 
+    let name = if name_ptr == 0 { None } else { Some(copy_cstring_from_user(name_ptr)?) };
+    let proc = curproc_mut().ok_or(Error::Eperm)?;
+    if new_uid != proc.uid || new_gid != proc.gid {
+        proc.groups.clear();
+    }
     proc.uid = new_uid;
     proc.gid = new_gid;
 
-    if name_ptr != 0 && is_user_addr(name_ptr) {
-        let name = copy_cstring_from_user(name_ptr)?;
+    if let Some(name) = name {
         let n = core::cmp::min(name.len(), proc.uname.len() - 1);
         proc.uname[..n].copy_from_slice(&name[..n]);
         proc.uname[n] = 0;
@@ -3034,29 +3116,95 @@ fn sys_internalacl(frame: &SyscallFrame) -> Result<usize> {
 /// caller's credentials, which makes it usable by `su`/`login` without
 /// granting anything until the check succeeded.
 fn sys_internalauth(frame: &SyscallFrame) -> Result<usize> {
-    let name_ptr = frame.arg(0);
-    let pass_ptr = frame.arg(1);
-
-    if name_ptr == 0 || pass_ptr == 0 {
-        return Err(Error::Ebadf);
-    }
-    if !is_user_addr(name_ptr) || !is_user_addr(pass_ptr) {
-        return Err(Error::Ebadf);
-    }
-
-    let name = core::str::from_utf8(&copy_cstring_from_user(name_ptr)?)
-        .map_err(|_| Error::Einval)?
-        .to_string();
-    let pass = core::str::from_utf8(&copy_cstring_from_user(pass_ptr)?)
-        .map_err(|_| Error::Einval)?
-        .to_string();
-
-    if crate::upasswd::user_by_name(&name).is_none() {
+    let name = copy_cstring_from_user(frame.arg(0))?;
+    let name = core::str::from_utf8(&name).map_err(|_| Error::Einval)?;
+    if crate::upasswd::user_by_name(name).is_none() {
         return Err(Error::Enoent);
     }
-    if !crate::upasswd::verify_password(&name, &pass) {
+    let (password, len) = copy_password_from_user(frame.arg(1))?;
+    if !crate::upasswd::verify_password(name, &password[..len]) {
         return Err(Error::Eperm);
     }
+    Ok(0)
+}
+
+fn copy_password_from_user(mut addr: u64) -> Result<(zeroize::Zeroizing<[u8; 128]>, usize)> {
+    let proc = curproc().ok_or(Error::Eperm)?;
+    let mut secret = zeroize::Zeroizing::new([0; 128]);
+    let mut len = 0;
+    while len < secret.len() {
+        let segment = proc.find_segment(addr).ok_or(Error::Efault)?;
+        let count = (secret.len() - len).min(user_page_remaining(addr)).min((segment.top - addr) as usize);
+        let chunk = &mut secret[len..len + count];
+        get_user_bytes(proc, addr, chunk)?;
+        if let Some(end) = chunk.iter().position(|byte| *byte == 0) {
+            return Ok((secret, len + end));
+        }
+        len += count;
+        addr = addr.checked_add(count as u64).ok_or(Error::Efault)?;
+    }
+    Err(Error::Einval)
+}
+
+fn sys_internal_change_password(frame: &SyscallFrame) -> Result<usize> {
+    let caller_uid = curproc().ok_or(Error::Eperm)?.uid;
+    let name = copy_cstring_from_user(frame.arg(0))?;
+    let name = core::str::from_utf8(&name).map_err(|_| Error::Einval)?;
+    let entry = crate::upasswd::user_by_name(name).ok_or(Error::Enoent)?;
+    if caller_uid != 0 && caller_uid != entry.uid {
+        return Err(Error::Eperm);
+    }
+    let previous = if caller_uid == 0 {
+        None
+    } else {
+        Some(copy_password_from_user(frame.arg(1))?)
+    };
+    let (password, len) = copy_password_from_user(frame.arg(2))?;
+    let previous = previous.as_ref().map(|(bytes, len)| &bytes[..*len]);
+    crate::upasswd::change_password(name, caller_uid, previous, &password[..len])?;
+    Ok(0)
+}
+
+fn sys_internal_update_account(frame: &SyscallFrame) -> Result<usize> {
+    if curproc().ok_or(Error::Eperm)?.uid != 0 {
+        return Err(Error::Eperm);
+    }
+    fn record(pointer: u64) -> Result<alloc::string::String> {
+        const LIMIT: usize = 384;
+        let bytes = copy_user_string::<LIMIT>(pointer)?;
+        if bytes.len() == LIMIT {
+            return Err(Error::Einval);
+        }
+        alloc::string::String::from_utf8(bytes).map_err(|_| Error::Einval)
+    }
+    let previous = match frame.arg(0) {
+        0 => None,
+        pointer => Some(record(pointer)?),
+    };
+    crate::upasswd::update_account(previous.as_deref(), &record(frame.arg(1))?, frame.arg(2) == 1)?;
+    Ok(0)
+}
+
+fn sys_internal_update_group(frame: &SyscallFrame) -> Result<usize> {
+    use crate::upasswd::GroupChange;
+    if curproc().ok_or(Error::Eperm)?.uid != 0 {
+        return Err(Error::Eperm);
+    }
+    let group = copy_cstring_from_user(frame.arg(1))?;
+    let group = core::str::from_utf8(&group).map_err(|_| Error::Einval)?;
+    let argument = frame.arg(2);
+    let member;
+    let change = match frame.arg(0) {
+        0 => GroupChange::Create(u32::try_from(argument).map_err(|_| Error::Einval)?),
+        1 => GroupChange::Delete,
+        operation @ (2 | 3) => {
+            member = copy_cstring_from_user(argument)?;
+            let name = core::str::from_utf8(&member).map_err(|_| Error::Einval)?;
+            GroupChange::Member { name, add: operation == 2 }
+        }
+        _ => return Err(Error::Einval),
+    };
+    crate::upasswd::update_group(group, change)?;
     Ok(0)
 }
 
@@ -3086,14 +3234,15 @@ fn sys_internallogin(frame: &SyscallFrame) -> Result<usize> {
     let caller_root = caller.uid == 0;
     let already = caller.uid == entry.uid;
 
-    if !caller_root && !already {
-        if pass_ptr == 0 || !is_user_addr(pass_ptr) {
+    if !caller_root {
+        if entry.uid == 0 {
             return Err(Error::Eperm);
         }
-        let pass = core::str::from_utf8(&copy_cstring_from_user(pass_ptr)?)
-            .map_err(|_| Error::Einval)?
-            .to_string();
-        if !crate::upasswd::verify_password(&name, &pass) {
+        if already && caller.uname.split(|byte| *byte == 0).next() == Some(entry.name.as_bytes()) {
+            return Ok(0);
+        }
+        let (password, len) = copy_password_from_user(pass_ptr)?;
+        if !crate::upasswd::verify_password(&name, &password[..len]) {
             return Err(Error::Eperm);
         }
     }

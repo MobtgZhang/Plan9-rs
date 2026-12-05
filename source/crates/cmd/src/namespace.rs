@@ -24,6 +24,7 @@ fn change(argc: usize, argv: *const *const u8, mount: bool) -> i32 {
                 b'b' => flags |= 1,
                 b'a' => flags |= 2,
                 b'c' => flags |= 4,
+                b'C' if mount => flags |= 8,
                 b'n' if mount => authenticate = false,
                 b'q' if mount => quiet = true,
                 b'k' if mount => {
@@ -72,8 +73,7 @@ fn change(argc: usize, argv: *const *const u8, mount: bool) -> i32 {
         syscall::bind(source.as_ptr(), target.as_ptr(), flags)
     };
     if result < 0 && !quiet {
-        outln(if mount { "mount: failed" } else { "bind: failed" });
-        1
+        crate::passwd::report_error(if mount { "mount" } else { "bind" })
     } else {
         0
     }
@@ -99,11 +99,12 @@ fn open_service(source: &str) -> i64 {
     syscall::open(path.as_ptr(), syscall::ORDWR)
 }
 
-const RPC_MAX: usize = 4096;
+pub const RPC_MAX: usize = 4096;
 const RPC_WRITE: &[u8] = b"write ";
+pub const FACTOTUM_RPC: &[u8] = b"/mnt/factotum/rpc\0";
 
 fn authenticate_mount(auth: i64, keys: &str) -> bool {
-    let rpc = syscall::open(b"/mnt/factotum/rpc\0".as_ptr(), 2);
+    let rpc = syscall::open(FACTOTUM_RPC.as_ptr(), syscall::ORDWR | syscall::OCEXEC);
     if rpc < 0 {
         return false;
     }
@@ -112,29 +113,50 @@ fn authenticate_mount(auth: i64, keys: &str) -> bool {
     result
 }
 
-fn proxy_mount_auth(auth: i64, rpc: i64, keys: &str) -> Option<()> {
-    let mut request = [0; RPC_MAX + RPC_WRITE.len()];
-    let mut response = [0; RPC_MAX];
-    let start = b"start proto=p9any role=client";
+pub fn proxy_mount_auth(auth: i64, rpc: i64, keys: &str) -> Option<()> {
+    let mut response = zeroize::Zeroizing::new([0; RPC_MAX]);
+    proxy_auth(auth, rpc, keys, AuthRole::Mount, &mut response).map(|_| ())
+}
+
+pub enum AuthRole {
+    Mount,
+    Client,
+    Server,
+}
+
+pub struct AuthSession<'a> {
+    pub client: &'a [u8],
+    pub secret: &'a [u8],
+}
+
+pub fn proxy_auth<'a>(
+    auth: i64,
+    rpc: i64,
+    keys: &str,
+    role: AuthRole,
+    response: &'a mut [u8; RPC_MAX],
+) -> Option<AuthSession<'a>> {
+    let mut request = zeroize::Zeroizing::new([0; RPC_MAX + RPC_WRITE.len()]);
+    let start: &[u8] = match role {
+        AuthRole::Mount | AuthRole::Client => b"start proto=p9any role=client",
+        AuthRole::Server => b"start proto=p9any role=server",
+    };
     let length = start.len() + 1 + keys.len();
     request.get_mut(..start.len())?.copy_from_slice(start);
     request[start.len()] = b' ';
     request.get_mut(start.len() + 1..length)?.copy_from_slice(keys.as_bytes());
-    if rpc_exchange(rpc, &request[..length], &mut response)?.0 != b"ok" {
+    if rpc_exchange(rpc, &request[..length], response)?.0 != b"ok" {
         return None;
     }
     loop {
-        match rpc_exchange(rpc, b"read", &mut response)? {
-            (b"done", _) => {
-                let (status, info) = rpc_exchange(rpc, b"authinfo", &mut response)?;
-                return (status == b"ok" && valid_auth_info(info)).then_some(());
-            }
-            (b"ok", data) if data.is_empty() || syscall::write(auth, data.as_ptr(), data.len()) == data.len() as i64 => {}
+        match rpc_exchange(rpc, b"read", response)? {
+            (b"done", _) => break,
+            (b"ok", data) => write_auth(auth, data, &role)?,
             (b"phase", _) => {
                 request[..RPC_WRITE.len()].copy_from_slice(RPC_WRITE);
                 let mut length = RPC_WRITE.len();
                 loop {
-                    match rpc_exchange(rpc, &request[..length], &mut response)? {
+                    match rpc_exchange(rpc, &request[..length], response)? {
                         (b"ok", _) => break,
                         (b"toosmall", size) => {
                             let end = core::str::from_utf8(size).ok()?.trim().parse::<usize>().ok()?
@@ -144,6 +166,9 @@ fn proxy_mount_auth(auth: i64, rpc: i64, keys: &str) -> Option<()> {
                                 return None;
                             }
                             let count = syscall::read(auth, output.as_mut_ptr(), output.len());
+                            if count == syscall::EINTR && !matches!(role, AuthRole::Mount) {
+                                continue;
+                            }
                             if count <= 0 || count as usize > output.len() {
                                 return None;
                             }
@@ -156,19 +181,39 @@ fn proxy_mount_auth(auth: i64, rpc: i64, keys: &str) -> Option<()> {
             _ => return None,
         }
     }
+    let (status, info) = rpc_exchange(rpc, b"authinfo", response)?;
+    if status != b"ok" {
+        return None;
+    }
+    parse_auth_session(info)
 }
 
-fn valid_auth_info(mut data: &[u8]) -> bool {
-    for _ in 0..4 {
-        let Some((length, rest)) = data.split_first_chunk::<2>() else {
-            return false;
-        };
-        let Some(remainder) = rest.get(u16::from_le_bytes(*length) as usize..) else {
-            return false;
-        };
+fn write_auth(fd: i64, mut bytes: &[u8], role: &AuthRole) -> Option<()> {
+    if matches!(role, AuthRole::Mount) {
+        return (bytes.is_empty() || syscall::write(fd, bytes.as_ptr(), bytes.len()) == bytes.len() as i64).then_some(());
+    }
+    while !bytes.is_empty() {
+        let count = syscall::write(fd, bytes.as_ptr(), bytes.len());
+        if count == syscall::EINTR {
+            continue;
+        }
+        if count <= 0 {
+            return None;
+        }
+        bytes = bytes.get(count as usize..)?;
+    }
+    Some(())
+}
+
+fn parse_auth_session(mut data: &[u8]) -> Option<AuthSession<'_>> {
+    let mut fields = [&[][..]; 4];
+    for field in &mut fields {
+        let (length, rest) = data.split_first_chunk::<2>()?;
+        let (value, remainder) = rest.split_at_checked(u16::from_le_bytes(*length) as usize)?;
+        *field = value;
         data = remainder;
     }
-    data.is_empty()
+    data.is_empty().then_some(AuthSession { client: fields[0], secret: fields[3] })
 }
 
 fn rpc_exchange<'a>(rpc: i64, request: &[u8], response: &'a mut [u8]) -> Option<(&'a [u8], &'a [u8])> {
@@ -188,7 +233,7 @@ fn rpc_exchange<'a>(rpc: i64, request: &[u8], response: &'a mut [u8]) -> Option<
 }
 
 fn usage(mount: bool) -> i32 {
-    outln(if mount { "usage: mount [-abcnq] [-k keypattern] service target [aname]" } else { "usage: bind [-abc] source target" });
+    outln(if mount { "usage: mount [-abcCnq] [-k keypattern] service target [aname]" } else { "usage: bind [-abc] source target" });
     1
 }
 

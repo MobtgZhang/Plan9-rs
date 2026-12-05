@@ -12,7 +12,7 @@
 extern crate alloc;
 
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use alloc::boxed::Box;
 use core::cell::RefCell;
@@ -156,13 +156,13 @@ pub struct File {
     /// Reference count
     refcount: AtomicU32,
     /// File metadata
-    pub dir: Dir,
+    pub dir: RefCell<Dir>,
     /// Parent directory (interior mutability)
-    parent: RefCell<Option<Arc<File>>>,
+    parent: RefCell<Weak<File>>,
     /// Children (name -> File)
     children: RefCell<Vec<(String, Arc<File>)>>,
-    /// File tree reference
-    tree: RefCell<Option<Arc<Tree>>>,
+    pub(crate) data: RefCell<Vec<u8>>,
+    pub(crate) open_count: AtomicU32,
     /// Auxiliary data (for server-specific data)
     pub aux: RefCell<Option<Box<dyn core::any::Any>>>,
     /// User data pointer
@@ -178,10 +178,11 @@ impl File {
     pub fn new(name: String, uid: String, gid: String, perm: u32, qid: Qid) -> Arc<Self> {
         Arc::new(Self {
             refcount: AtomicU32::new(0),
-            dir: Dir::new(name, uid, gid, perm, qid),
-            parent: RefCell::new(None),
+            open_count: AtomicU32::new(0),
+            dir: RefCell::new(Dir::new(name, uid, gid, perm, qid)),
+            parent: RefCell::new(Weak::new()),
             children: RefCell::new(Vec::new()),
-            tree: RefCell::new(None),
+            data: RefCell::new(Vec::new()),
             aux: RefCell::new(None),
             udata: RefCell::new(0),
             nxchild: AtomicU32::new(0),
@@ -192,17 +193,7 @@ impl File {
     /// Create a directory file
     pub fn new_dir(name: String, uid: String, gid: String, perm: u32) -> Arc<Self> {
         let qid = Qid::new(0, 0, qidtype::DIR);
-        Arc::new(Self {
-            refcount: AtomicU32::new(0),
-            dir: Dir::new(name, uid, gid, perm | FileMode::DIR, qid),
-            parent: RefCell::new(None),
-            children: RefCell::new(Vec::new()),
-            tree: RefCell::new(None),
-            aux: RefCell::new(None),
-            udata: RefCell::new(0),
-            nxchild: AtomicU32::new(0),
-            nchild: AtomicU32::new(0),
-        })
+        Self::new(name, uid, gid, perm | FileMode::DIR, qid)
     }
 
     /// Increment reference count
@@ -222,22 +213,22 @@ impl File {
 
     /// Get file name
     pub fn name(&self) -> String {
-        self.dir.name.clone()
+        self.dir.borrow().name.clone()
     }
 
     /// Check if this is a directory
     pub fn is_dir(&self) -> bool {
-        self.dir.is_dir()
+        self.dir.borrow().is_dir()
     }
 
     /// Get parent
     pub fn parent(&self) -> Option<Arc<File>> {
-        self.parent.borrow().clone()
+        self.parent.borrow().upgrade()
     }
 
     /// Set parent
     pub fn set_parent(&self, parent: Arc<File>) {
-        *self.parent.borrow_mut() = Some(parent);
+        *self.parent.borrow_mut() = Arc::downgrade(&parent);
     }
 
     /// Add a child file
@@ -272,7 +263,6 @@ impl File {
     pub fn child_names(&self) -> Vec<String> {
         self.children.borrow()
             .iter()
-            .filter(|(_, f)| f.refcount() > 0)
             .map(|(n, _)| n.clone())
             .collect()
     }
@@ -293,10 +283,12 @@ impl File {
         let mut current: Arc<File> = Arc::clone(start);
 
         for name in names {
-            current = if *name == ".." {
+            current = if *name == "." {
+                current
+            } else if *name == ".." {
                 match current.parent() {
                     Some(parent) => parent,
-                    None => return None,
+                    None => current,
                 }
             } else {
                 match current.child(name) {
@@ -343,17 +335,12 @@ impl Tree {
     pub fn new(uid: &str, gid: &str, mode: u32, _destroy: Option<fn(&File)>) -> Arc<Self> {
         let root = File::new_dir("/".to_string(), uid.to_string(), gid.to_string(), mode);
 
-        let tree = Arc::new(Self {
-            root: Arc::clone(&root),
+        Arc::new(Self {
+            root,
             refcount: AtomicU32::new(1),
-            qidgen: AtomicU64::new(0),
+            qidgen: AtomicU64::new(1),
             dirqidgen: AtomicU64::new(1),
-        });
-
-        // Set tree reference in root
-        *root.tree.borrow_mut() = Some(Arc::clone(&tree));
-
-        tree
+        })
     }
 
     /// Create a new tree with default settings
@@ -386,23 +373,25 @@ impl Tree {
         if !parent.is_dir() {
             return Err(TreeError::NotADirectory);
         }
+        validate_name(name)?;
 
         // Check if file already exists
         if parent.child(name).is_some() {
             return Err(TreeError::FileExists);
         }
 
-        let qtype = if (perm & FileMode::DIR) != 0 { qidtype::DIR } else { 0 };
+        let qtype = (perm >> 24) as u8;
         let qid = Qid::new(self.next_qid(), 0, qtype);
 
         let file = File::new(
             name.to_string(),
             uid.to_string(),
-            parent.dir.gid.clone(),
+            parent.dir.borrow().gid.clone(),
             perm,
             qid,
         );
 
+        file.set_parent(Arc::clone(parent));
         parent.add_child(name.to_string(), Arc::clone(&file));
         file.incref(); // Return reference
         file.incref(); // Tree reference
@@ -414,11 +403,28 @@ impl Tree {
     pub fn remove(&self, file: &Arc<File>) -> Result<(), TreeError> {
         let parent = file.parent().ok_or(TreeError::NoParent)?;
 
-        if parent.num_children() == 0 && !file.is_dir() {
+        if file.num_children() != 0 {
             return Err(TreeError::HasChildren);
         }
+        let name = file.name();
+        if parent.child(&name).is_none_or(|child| !Arc::ptr_eq(&child, file)) {
+            return Err(TreeError::NotFound);
+        }
+        parent.remove_child(&name);
+        *file.parent.borrow_mut() = Weak::new();
+        Ok(())
+    }
 
-        parent.remove_child(file.name().as_str());
+    pub(crate) fn rename(&self, file: &Arc<File>, name: &str) -> Result<(), TreeError> {
+        validate_name(name)?;
+        let parent = file.parent().ok_or(TreeError::NoParent)?;
+        let mut children = parent.children.borrow_mut();
+        if children.iter().any(|(old, child)| old == name && !Arc::ptr_eq(child, file)) {
+            return Err(TreeError::FileExists);
+        }
+        let (old, _) = children.iter_mut().find(|(_, child)| Arc::ptr_eq(child, file)).ok_or(TreeError::NotFound)?;
+        *old = name.into();
+        file.dir.borrow_mut().name = name.into();
         Ok(())
     }
 
@@ -441,6 +447,13 @@ impl Tree {
     pub fn root(&self) -> Arc<File> {
         Arc::clone(&self.root)
     }
+}
+
+fn validate_name(name: &str) -> Result<(), TreeError> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+        return Err(TreeError::InvalidName);
+    }
+    Ok(())
 }
 
 /// Tree operation errors

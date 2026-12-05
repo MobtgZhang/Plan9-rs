@@ -4,7 +4,7 @@ use crate::dev::{self, Chan, Dev, DirEntry, Error, Qid, qidtype};
 use crate::plan9_common::sync::Spinlock;
 use crate::proc::{self, Chan as File};
 use crate::syscall::{self, Error as SysError};
-use crate::vfs::ORCLOSE;
+use crate::vfs::{ORCLOSE, OTRUNC};
 
 pub struct FdDev;
 
@@ -18,7 +18,7 @@ pub(crate) fn is_descriptor(chan: &Chan) -> bool {
 }
 
 pub(crate) fn reopen(chan: &Chan, mode: u32, native: bool) -> syscall::Result<Box<dyn File>> {
-    if mode & ORCLOSE != 0 || (!native && mode > 2) {
+    if mode & ORCLOSE != 0 || (!native && mode & !OTRUNC > 2) {
         return Err(SysError::Eperm);
     }
     let (fd, control) = descriptor(chan.qid.path).ok_or(SysError::Ebadfd)?;

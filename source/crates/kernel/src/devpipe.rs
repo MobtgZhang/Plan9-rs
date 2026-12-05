@@ -27,6 +27,7 @@ struct PipeState {
     consumed: [u64; 2],
     limit: usize,
     opens: [usize; 2],
+    write_closed: [bool; 2],
     hung_up: bool,
 }
 
@@ -40,6 +41,7 @@ impl Pipe {
                 consumed: [0; 2],
                 limit: PIPE_QUEUE_LIMIT,
                 opens: [0; 2],
+                write_closed: [false; 2],
                 hung_up: false,
             }),
         })
@@ -66,10 +68,10 @@ struct OpenEnd {
 impl OpenEnd {
     fn read(&self, output: &mut [u8]) -> Result<usize, Error> {
         let mut state = self.pipe.state.lock();
-        let hung_up = state.hung_up;
+        let eof = state.hung_up || state.write_closed[1 - self.index];
         let incoming = &mut state.incoming[self.index];
         let count = output.len().min(incoming.len());
-        if count == 0 && !output.is_empty() && !hung_up {
+        if count == 0 && !output.is_empty() && !eof {
             return Err(Error::Eagain);
         }
         let (first, wrapped) = incoming.as_slices();
@@ -83,7 +85,7 @@ impl OpenEnd {
 
     fn enqueue(&self, input: &[u8], block: bool) -> Result<u64, Error> {
         let mut state = self.pipe.state.lock();
-        if state.hung_up {
+        if state.hung_up || state.write_closed[self.index] {
             return Err(Error::Eio);
         }
         let peer = 1 - self.index;
@@ -112,6 +114,7 @@ impl Drop for OpenEnd {
             state.hung_up = state.opens != [0, 0];
             if !state.hung_up {
                 state.limit = PIPE_QUEUE_LIMIT;
+                state.write_closed = [false; 2];
             }
         }
     }
@@ -300,6 +303,16 @@ impl PendingIo {
             }
         }
     }
+}
+
+pub(crate) fn shutdown_write(channel: &dyn File) -> syscall::Result<usize> {
+    if !matches!(channel.access_mode(), 1 | 2) {
+        return Err(SysError::Ebadfd);
+    }
+    let chan = channel.io_device_chan().ok_or(SysError::Einval)?;
+    let end = PipeDev::opened(&chan).ok_or(SysError::Einval)?;
+    end.pipe.state.lock().write_closed[end.index] = true;
+    Ok(0)
 }
 
 pub(crate) fn open_pair() -> crate::proc::Result<[Box<dyn crate::proc::Chan>; 2]> {

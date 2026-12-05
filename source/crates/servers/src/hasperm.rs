@@ -37,7 +37,7 @@ pub use mode_consts::*;
 /// # Returns
 /// * `true` if access is permitted
 pub fn hasperm(file: &File, uid: &str, gid: &str, mode: u8) -> bool {
-    let dir = &file.dir;
+    let dir = file.dir.borrow();
 
     // Check owner permission
     if dir.uid == uid {
@@ -58,7 +58,7 @@ pub fn hasperm(file: &File, uid: &str, gid: &str, mode: u8) -> bool {
 
 /// Check if a user has read permission
 pub fn can_read(file: &File, uid: &str, gid: &str) -> bool {
-    hasperm(file, uid, gid, 0) // Note: Plan 9 uses 2 for read, but we use 0 for simplicity
+    hasperm(file, uid, gid, 2)
 }
 
 /// Check if a user has write permission
@@ -68,7 +68,7 @@ pub fn can_write(file: &File, uid: &str, gid: &str) -> bool {
 
 /// Check if a user has execute permission
 pub fn can_execute(file: &File, uid: &str, gid: &str) -> bool {
-    hasperm(file, uid, gid, 2) // Note: Plan 9 uses 0 for execute
+    hasperm(file, uid, gid, 0)
 }
 
 /// Mode bits for permission checking
@@ -108,7 +108,7 @@ impl PermResult {
 
 /// Detailed permission check with error reporting
 pub fn check_permission(file: &File, uid: &str, gid: &str, requested: u8) -> PermResult {
-    let dir = &file.dir;
+    let dir = file.dir.borrow();
 
     // Check if file is read-only
     if (dir.mode.0 & mode_consts::RDONLY) != 0 && (requested & WRITE) != 0 {
@@ -127,7 +127,7 @@ pub fn check_permission(file: &File, uid: &str, gid: &str, requested: u8) -> Per
     if dir.uid == uid {
         let perm = (dir.mode.0 >> 6) & 0x7;
         let requested_perm: u32 = requested as u32;
-        if (perm & requested_perm) != 0 {
+        if (perm & requested_perm) == requested_perm {
             return PermResult::Granted;
         }
         return PermResult::Denied;
@@ -137,7 +137,7 @@ pub fn check_permission(file: &File, uid: &str, gid: &str, requested: u8) -> Per
     if dir.gid == gid {
         let perm = (dir.mode.0 >> 3) & 0x7;
         let requested_perm: u32 = requested as u32;
-        if (perm & requested_perm) != 0 {
+        if (perm & requested_perm) == requested_perm {
             return PermResult::Granted;
         }
         return PermResult::Denied;
@@ -146,7 +146,7 @@ pub fn check_permission(file: &File, uid: &str, gid: &str, requested: u8) -> Per
     // Check other
     let perm = dir.mode.0 & 0x7;
     let requested_perm: u32 = requested as u32;
-    if (perm & requested_perm) != 0 {
+    if (perm & requested_perm) == requested_perm {
         return PermResult::Granted;
     }
 
@@ -162,16 +162,16 @@ pub fn can_traverse(file: &File, uid: &str, gid: &str) -> bool {
 
 /// Check if user is the owner
 pub fn is_owner(file: &File, uid: &str) -> bool {
-    file.dir.uid == uid
+    file.dir.borrow().uid == uid
 }
 
 /// Check if user is in the file's group
 pub fn is_group(file: &File, gid: &str) -> bool {
-    file.dir.gid == gid
+    file.dir.borrow().gid == gid
 }
 
 /// Check if file is publicly accessible (mode bits for "other" are set)
 pub fn is_public(file: &File) -> bool {
-    let perm = file.dir.mode.0 & 0x7;
+    let perm = file.dir.borrow().mode.0 & 0x7;
     perm != 0
 }

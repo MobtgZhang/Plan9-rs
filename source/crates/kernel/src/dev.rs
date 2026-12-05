@@ -56,7 +56,6 @@ pub mod devtype {
     pub const PROC: usize = 9;     // 'p' - proc fs
     pub const FS: usize = 10;      // 'f' - file system
     pub const PIPE: usize = 11;    // '|' - pipe
-    pub const TLS: usize = 12;     // 'I' - TLS/SSL
     pub const SD: usize = 13;     // 's' - storage/disk
     pub const AOE: usize = 14;    // 'A' - AoE
     pub const CAP: usize = 15;    // 'C' - capability
@@ -99,6 +98,7 @@ pub mod qidtype {
 /// Channel - represents an open file or device
 pub(crate) const CREATED_OPEN: u32 = 1 << 31;
 pub(crate) const MOUNT_POINT: u32 = 1 << 30;
+pub(crate) const MOUNT_CACHE: u32 = 1 << 29;
 
 pub struct Chan {
     /// Device type
@@ -464,7 +464,7 @@ impl dyn Dev {
 // ============================================================================
 
 /// Device error
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Error {
     /// Operation succeeded
     Ok,
@@ -503,6 +503,36 @@ pub enum Error {
     Eclosed,
     /// Unknown error
     Unknown,
+    Remote(RemoteError),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteError {
+    pub(crate) name: alloc::sync::Arc<[u8]>,
+    pub(crate) kind: RemoteErrorKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteErrorKind {
+    Io,
+    NotFound,
+    Permission,
+    Exists,
+    NotDirectory,
+    IsDirectory,
+}
+
+impl RemoteError {
+    pub(crate) fn errno(&self) -> isize {
+        match self.kind {
+            RemoteErrorKind::Io => -3,
+            RemoteErrorKind::NotFound => -12,
+            RemoteErrorKind::Permission => -6,
+            RemoteErrorKind::Exists => -7,
+            RemoteErrorKind::NotDirectory => -8,
+            RemoteErrorKind::IsDirectory => -9,
+        }
+    }
 }
 
 /// Type alias for Error (for compatibility)
@@ -531,6 +561,7 @@ impl Error {
             Error::Enotsup => -1,
             Error::Eclosed => -1,
             Error::Unknown => -1,
+            Error::Remote(error) => error.errno(),
         }
     }
 }
@@ -641,6 +672,7 @@ const CONS_ROOT: u64 = 0;
 const CONS_IO: u64 = 1;
 const CONS_TIME: u64 = 2;
 const CONS_BINTIME: u64 = 3;
+const CONS_RANDOM: u64 = 4;
 
 fn clock_adjustment(path: u64, data: &[u8]) -> Result<crate::rtc::Adjustment, Error> {
     use crate::rtc::Adjustment;
@@ -686,6 +718,7 @@ impl ConsDev {
             "cons" => Qid::new(CONS_IO, 0, qidtype::FILE),
             "time" => Qid::new(CONS_TIME, 0, qidtype::FILE),
             "bintime" => Qid::new(CONS_BINTIME, 0, qidtype::FILE),
+            "random" => Qid::new(CONS_RANDOM, 0, qidtype::FILE),
             _ => return Err(Error::Enoent),
         })
     }
@@ -875,6 +908,7 @@ impl Dev for ConsDev {
             CONS_IO => (b"cons", 0o666, 0),
             CONS_TIME => (b"time", 0o664, 12 + 3 * 22),
             CONS_BINTIME => (b"bintime", 0o664, 24),
+            CONS_RANDOM => (b"random", 0o444, 0),
             _ => return Err(Error::Enoent),
         };
         Ok(DirEntry { mode, length, ..device_file_stat(ch, name) })
@@ -892,7 +926,7 @@ impl Dev for ConsDev {
 
     fn open(&mut self, ch: &mut Chan, mode: u8) -> Result<(), Error> {
         let access = mode & 3;
-        if ch.qid.path == CONS_ROOT && access != 0 {
+        if matches!(ch.qid.path, CONS_ROOT | CONS_RANDOM) && access != 0 {
             return Err(Error::Eperm);
         }
         if matches!(ch.qid.path, CONS_TIME | CONS_BINTIME) && (access == 3
@@ -909,7 +943,12 @@ impl Dev for ConsDev {
             return Err(Error::Eperm);
         }
         match ch.qid.path {
-            CONS_ROOT => return Ok(read_bytes(b"cons\ntime\nbintime\n", buf, offset)),
+            CONS_ROOT => return Ok(read_bytes(b"cons\ntime\nbintime\nrandom\n", buf, offset)),
+            CONS_RANDOM => {
+                let count = buf.len().min(4096);
+                crate::krandom::fill(&mut buf[..count])?;
+                return Ok(count);
+            }
             CONS_TIME => {
                 let clock = crate::rtc::read_clock().ok_or(Error::Eio)?;
                 let text = alloc::format!("{:>11} {:>21} {:>21} {:>21} {:>21} ",
@@ -965,6 +1004,7 @@ impl Dev for ConsDev {
                 crate::rtc::adjust_clock(change).ok_or(Error::Eio)?;
             }
             CONS_ROOT => return Err(Error::Eisdir),
+            CONS_RANDOM => return Err(Error::Eperm),
             _ => return Err(Error::Enoent),
         }
         Ok(buf.len())
@@ -1398,8 +1438,6 @@ impl DevTable {
         self.register(Box::new(crate::devaudio::AudioDev::new()));
         // Register mnt device (#M) - mount driver
         self.register(Box::new(crate::devmnt::MntDev::new()));
-        // Register TLS device (#T) - TLS/SSL
-        self.register(Box::new(crate::devtls::TlsDev::new()));
         // Register bridge device (#B) and Ethernet device (#l).
         self.register(Box::new(crate::devbridge::BridgeDev::new()));
         self.register(Box::new(crate::netfs::NetFs::ethernet()));

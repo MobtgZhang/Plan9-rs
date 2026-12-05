@@ -5,3 +5,10 @@ edition = "2021"
 
 [dependencies]
 plan9-common = { path = "../common" }
+plan9-security = { path = "../security" }
+
+[target.'cfg(unix)'.dependencies]
+plan9_libplumb = { path = "../libplumb", features = ["std"] }
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+plan9_libventi = { path = "../libventi", features = ["std"] }

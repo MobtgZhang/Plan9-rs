@@ -76,7 +76,14 @@ pub const SYS_LOGIN: usize = 63;
 pub const SYS_FAUTH: usize = 64;
 pub const SYS_EXITS_TEXT: usize = 65;
 pub const SYS_WAIT_STATUS: usize = 66;
+pub const SYS_CHANGE_PASSWORD: usize = 78;
+pub const SYS_UPDATE_ACCOUNT: usize = 79;
+pub const SYS_UPDATE_GROUP: usize = 80;
+pub const SYS_PIPE_SHUTDOWN_WRITE: usize = 81;
+pub const SYS_OPEN_INTO: usize = 82;
+pub const SYS_CREATE_INTO: usize = 83;
 pub const EINTR: i64 = -13;
+pub const EAGAIN: i64 = -14;
 
 /// Open mode bits (Plan 9): OREAD=0, OWRITE=1, ORDWR=2, OEXEC=3.
 pub const OREAD: u32 = 0;
@@ -461,6 +468,16 @@ pub fn read(fd: i64, buf: *mut u8, len: usize) -> i64 {
     retry_io(|| unsafe { syscall3(SYS_READ, fd as u64, buf as u64, len as u64) })
 }
 
+pub fn pread(fd: i64, output: &mut [u8], offset: u64) -> i64 {
+    retry_io(|| unsafe {
+        syscall4(SYS_PREAD, fd as u64, output.as_mut_ptr() as u64, output.len() as u64, offset)
+    })
+}
+
+pub fn pwrite(fd: i64, input: &[u8], offset: u64) -> i64 {
+    retry_io(|| unsafe { syscall4(SYS_PWRITE, fd as u64, input.as_ptr() as u64, input.len() as u64, offset) })
+}
+
 fn retry_io(mut operation: impl FnMut() -> i64) -> i64 {
     const EAGAIN: i64 = -14;
     loop {
@@ -476,9 +493,17 @@ pub fn open(path: *const u8, flags: u32) -> i64 {
     unsafe { syscall2(SYS_OPEN, path as u64, flags as u64) }
 }
 
+pub fn open_into(path: *const u8, flags: u32, destination: i64) -> i64 {
+    unsafe { syscall3(SYS_OPEN_INTO, path as u64, flags as u64, destination as u64) }
+}
+
 /// Full Plan 9 create: `create(name, omode, perm)`.
 pub fn create3(path: *const u8, omode: u32, perm: u32) -> i64 {
     unsafe { syscall3(SYS_CREATE, path as u64, omode as u64, perm as u64) }
+}
+
+pub fn create_into(path: *const u8, mode: u32, perm: u32, destination: i64) -> i64 {
+    unsafe { syscall4(SYS_CREATE_INTO, path as u64, mode as u64, perm as u64, destination as u64) }
 }
 
 /// Remove a file (Plan 9 `remove`).
@@ -492,6 +517,10 @@ pub fn pipe(fds: &mut [i64; 2]) -> i64 {
 }
 
 /// Plan 9 `dup(oldfd, newfd)`: install the duplicate at `newfd`.
+pub fn pipe_shutdown_write(fd: i64) -> i64 {
+    unsafe { syscall1(SYS_PIPE_SHUTDOWN_WRITE, fd as u64) }
+}
+
 pub fn dup2(oldfd: i64, newfd: i64) -> i64 {
     unsafe { syscall2(SYS_DUP, oldfd as u64, newfd as u64) }
 }
@@ -504,6 +533,7 @@ pub fn fork() -> i64 {
     unsafe { syscall0(SYS_FORK) }
 }
 
+pub const RFNAMEG: u32 = 1;
 pub const RFENVG: u32 = 1 << 1;
 pub const RFFDG: u32 = 1 << 2;
 pub const RFNOTEG: u32 = 1 << 3;
@@ -716,6 +746,26 @@ pub fn auth(name: *const u8, password: *const u8) -> i64 {
 /// Switch to another user, verifying `password` unless the caller is root.
 pub fn login(name: *const u8, password: *const u8) -> i64 {
     unsafe { syscall2(SYS_LOGIN, name as u64, password as u64) }
+}
+
+pub fn change_password(name: *const u8, old: *const u8, new: *const u8) -> i64 {
+    unsafe { syscall3(SYS_CHANGE_PASSWORD, name as u64, old as u64, new as u64) }
+}
+
+pub fn update_account(previous: *const u8, record: *const u8, prepare_home: bool) -> i64 {
+    unsafe { syscall3(SYS_UPDATE_ACCOUNT, previous as u64, record as u64, u64::from(prepare_home)) }
+}
+
+pub fn create_group(group: *const u8, gid: u32) -> i64 {
+    unsafe { syscall3(SYS_UPDATE_GROUP, 0, group as u64, u64::from(gid)) }
+}
+
+pub fn delete_group(group: *const u8) -> i64 {
+    unsafe { syscall3(SYS_UPDATE_GROUP, 1, group as u64, 0) }
+}
+
+pub fn change_group_member(group: *const u8, member: *const u8, add: bool) -> i64 {
+    unsafe { syscall3(SYS_UPDATE_GROUP, if add { 2 } else { 3 }, group as u64, member as u64) }
 }
 
 /// Copy `s` NUL-terminated into a 256-byte buffer.
