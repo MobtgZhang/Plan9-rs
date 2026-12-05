@@ -53,6 +53,35 @@ fn check(condition: bool, message: &str) {
     }
 }
 
+fn check_passwords() -> ! {
+    let user = b"glenda\0".as_ptr();
+    let root = b"root\0".as_ptr();
+    let empty = b"\0".as_ptr();
+    let old = b"demo-old\0".as_ptr();
+    let new = b"demo-new\0".as_ptr();
+    let former = b"authbefore\0".as_ptr();
+    let renamed = b"authafter\0".as_ptr();
+    check(syscall::auth(former, old) < 0, "recreated name must not inherit the old password");
+    check(syscall::auth(renamed, old) == 0, "renamed account keeps its password");
+    check(syscall::auth(root, empty) < 0, "deny empty unset credentials");
+    check(syscall::auth(user, old) == 0, "authenticate root-provisioned password");
+    check(syscall::change_password(root, empty, old) == 0, "set a root password for permission checks");
+    check(syscall::login(user, empty) == 0 && syscall::getuid() == 1000, "enter unprivileged account");
+    check(syscall::open(b"/etc/shadow\0".as_ptr(), syscall::OREAD) < 0, "protect shadow file");
+    let account = b"unprivileged:x:12345:12345::/usr/unprivileged:/bin/rc\0";
+    check(syscall::update_account(core::ptr::null(), account.as_ptr(), false) < 0, "deny unprivileged account edits");
+    check(syscall::create_group(c"forbidden".as_ptr().cast(), 9001) < 0, "deny unprivileged group edits");
+    check(syscall::login(root, old) < 0 && syscall::getuid() == 1000, "deny transition to uid 0");
+    check(syscall::setuid(1000, 0, root) < 0 && syscall::getgid() == 1000, "deny forgery of group and login name");
+    check(syscall::change_password(root, old, new) < 0, "deny password reset for another account");
+    check(syscall::change_password(user, empty, new) < 0, "deny changes without old password");
+    check(syscall::change_password(user, old, new) == 0, "allow authenticated self-service password change");
+    check(syscall::auth(user, old) < 0 && syscall::auth(user, new) == 0, "accept only the new password");
+    check(syscall::auth(root, old) == 0, "preserve other account records");
+    cmd::outln("password-smoke-ok");
+    syscall::exit(0);
+}
+
 fn check_pci() {
     let ctl = syscall::open(b"#$/pci/0.0.0ctl\0".as_ptr(), 0);
     let raw = syscall::open(b"#$/pci/0.0.0raw\0".as_ptr(), 0);
@@ -228,6 +257,312 @@ fn reply_pipe_request(fd: i64, kind: u8, tag: [u8; 2], data: &[u8]) {
     reply[5..7].copy_from_slice(&tag);
     reply[7..size].copy_from_slice(data);
     check(syscall::write(fd, reply.as_ptr(), size) == size as i64, "reply to local 9P request");
+}
+
+fn export_request(fd: i64, kind: u8, tag: u16, data: &[u8]) {
+    let mut frame = [0; 128];
+    let length = 7 + data.len();
+    frame[..4].copy_from_slice(&(length as u32).to_le_bytes());
+    frame[4] = kind;
+    frame[5..7].copy_from_slice(&tag.to_le_bytes());
+    frame[7..length].copy_from_slice(data);
+    check(syscall::write(fd, frame.as_ptr(), length) == length as i64, "send exportfs request");
+}
+
+fn export_response(fd: i64, kind: u8, tag: u16, message: &str) -> [u8; 1024] {
+    let mut frame = [0; 1024];
+    read_pipe_request(fd, &mut frame[..7]);
+    let length = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
+    check((7..=frame.len()).contains(&length), "exportfs response length");
+    read_pipe_request(fd, &mut frame[7..length]);
+    check(frame[4] == kind && frame[5..7] == tag.to_le_bytes(), message);
+    frame
+}
+
+fn export_directory_request(fd: i64, tag: u16, offset: u64, count: u32) {
+    let mut request = [0u8; 16];
+    request[..4].copy_from_slice(&1u32.to_le_bytes());
+    request[4..12].copy_from_slice(&offset.to_le_bytes());
+    request[12..16].copy_from_slice(&count.to_le_bytes());
+    export_request(fd, 116, tag, &request);
+}
+
+fn start_exportfs(root: &core::ffi::CStr) -> (i64, i64) {
+    let mut pipe = [-1; 2];
+    check(syscall::pipe(&mut pipe) == 0, "pipe for exportfs test");
+    let [client, server] = pipe;
+    let pid = syscall::rfork(RFPROC | RFFDG);
+    check(pid >= 0, "fork exportfs test server");
+    if pid == 0 {
+        syscall::close(client);
+        check(syscall::dup2(server, 0) == 0 && syscall::dup2(server, 1) == 1, "redirect exportfs transport");
+        syscall::close(server);
+        let argv = [c"exportfs".as_ptr().cast(), c"-r".as_ptr().cast(), root.as_ptr().cast(), core::ptr::null()];
+        syscall::exec(c"/bin/exportfs".as_ptr().cast(), argv.as_ptr());
+        syscall::exits("cannot execute exportfs");
+    }
+    syscall::close(server);
+    (pid, client)
+}
+
+fn check_exportfs_create() {
+    let path = c"/tmp/exportfs-create-smoke".as_ptr().cast();
+    syscall::remove(path);
+    let (pid, client) = start_exportfs(c"/tmp");
+    export_request(client, 100, u16::MAX, b"\x00\x04\x00\x00\x06\x009P2000");
+    export_response(client, 101, u16::MAX, "negotiate create test version");
+    export_request(client, 104, 1, b"\x01\x00\x00\x00\xff\xff\xff\xff\x00\x00\x00\x00");
+    export_response(client, 105, 1, "attach for exportfs create test");
+    export_request(client, 110, 2, b"\x01\x00\x00\x00\x02\x00\x00\x00\x00\x00");
+    export_response(client, 111, 2, "clone the create directory fid");
+    export_request(client, 114, 3, b"\x02\x00\x00\x00\x15\x00exportfs-create-smoke\x80\x01\x00\x00\x42");
+    export_response(client, 115, 3, "create a file with ORDWR and ORCLOSE");
+    export_request(client, 118, 4, b"\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00data");
+    let written = export_response(client, 119, 4, "write through the created fid");
+    check(written[7..11] == 4u32.to_le_bytes(), "write all bytes to created file");
+    export_request(client, 114, 5, b"\x01\x00\x00\x00\x15\x00exportfs-create-smoke\x80\x01\x00\x00\x02");
+    export_response(client, 107, 5, "reject a second create with the same name");
+    export_request(client, 116, 6, b"\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00");
+    let read = export_response(client, 117, 6, "read through the created fid");
+    check(&read[7..15] == b"\x04\x00\x00\x00data", "duplicate create preserves existing data");
+    export_request(client, 120, 7, &2u32.to_le_bytes());
+    export_response(client, 121, 7, "clunk the ORCLOSE fid");
+    let mut record = [0; 256];
+    check(syscall::stat(path, record.as_mut_ptr(), record.len()) < 0, "ORCLOSE removes the created file");
+    export_request(client, 114, 8, b"\x01\x00\x00\x00\x15\x00exportfs-create-smoke\xc0\x01\x00\x80\x00");
+    let directory = export_response(client, 115, 8, "create a directory after the failed create");
+    check(directory[7] & 0x80 != 0, "Rcreate returns a directory qid");
+    export_directory_request(client, 9, 0, 128);
+    let empty = export_response(client, 117, 9, "read the created directory");
+    check(empty[7..11] == 0u32.to_le_bytes(), "the new directory is empty");
+    export_request(client, 122, 10, &1u32.to_le_bytes());
+    export_response(client, 123, 10, "remove the directory through its created fid");
+    syscall::close(client);
+    check(syscall::wait(pid as i32) == 0, "exportfs exits after the create test");
+}
+
+fn flush_export_request(client: i64, kind: u8, request: &[u8]) {
+    export_request(client, kind, 9, request);
+    syscall::sleep_ms(100);
+    export_request(client, 124, 10, &1u32.to_le_bytes());
+    export_response(client, 125, 10, "another fid responds while the remote operation waits");
+    export_request(client, 108, 11, &9u16.to_le_bytes());
+    export_response(client, 109, 11, "flush the pending operation on the exported 9P mount");
+}
+
+fn request_export_rename(client: i64, tag: u16, fid: u32, name: &[u8; 15]) {
+    let mut wstat = [0xff; 55 + 15];
+    wstat[..4].copy_from_slice(&fid.to_le_bytes());
+    wstat[4..6].copy_from_slice(&64u16.to_le_bytes());
+    wstat[6..8].copy_from_slice(&62u16.to_le_bytes());
+    wstat[47..49].copy_from_slice(&(name.len() as u16).to_le_bytes());
+    wstat[49..64].copy_from_slice(name);
+    wstat[64..].fill(0);
+    export_request(client, 126, tag, &wstat);
+}
+
+fn check_exportfs_rename(client: i64) {
+    let ready = cmd::open_read("/tmp/mnt9p/rename-ready");
+    let release = cmd::open_read("/tmp/mnt9p/rename-release");
+    check(ready >= 0 && release >= 0, "open exportfs rename barriers");
+    let walk = b"\x01\x00\x00\x00\x06\x00\x00\x00\x01\x00\x0f\x00rename-original";
+    export_request(client, 110, 19, walk);
+    export_response(client, 111, 19, "walk to the original filename");
+    let mut pending = *walk;
+    pending[4] = 7;
+    export_request(client, 110, 20, &pending);
+    let mut byte = 0;
+    check(syscall::pread(ready, core::slice::from_mut(&mut byte), 0) == 1 && byte == b'y',
+        "observe a walk blocked on remote stat");
+    let name = b"rename-finished";
+    request_export_rename(client, 21, 6, name);
+    export_response(client, 127, 21, "rename while the other walk waits for stat");
+    check(syscall::pread(release, core::slice::from_mut(&mut byte), 0) == 1 && byte == b'r',
+        "release the old stat after a successful rename");
+    export_response(client, 111, 20, "finish a walk that overlapped the rename");
+    export_request(client, 124, 22, &7u32.to_le_bytes());
+    let reply = export_response(client, 125, 22, "stat the delayed walk's fid under its new name");
+    check(&reply[52..67] == name, "stat returns the renamed file");
+    syscall::close(ready);
+    syscall::close(release);
+
+    let ready = cmd::open_read("/tmp/mnt9p/rename-commit");
+    let release = cmd::open_read("/tmp/mnt9p/rename-unblock");
+    check(ready >= 0 && release >= 0, "open exportfs rename commit barriers");
+    request_export_rename(client, 23, 6, b"rename-pendingx");
+    check(syscall::pread(ready, core::slice::from_mut(&mut byte), 0) == 1 && byte == b'y',
+        "observe downstream rename commit before its reply");
+    request_export_rename(client, 24, 7, b"rename-discardx");
+    export_request(client, 108, 25, &24u16.to_le_bytes());
+    export_response(client, 109, 25, "cancel a queued rename before dispatch");
+    request_export_rename(client, 24, 7, b"rename-complete");
+    export_request(client, 108, 26, &23u16.to_le_bytes());
+    export_response(client, 109, 26, "flush a committed rename while its result is withheld");
+    export_request(client, 124, 23, &1u32.to_le_bytes());
+    export_response(client, 125, 23, "reuse a flushed tag while the rename finishes");
+    check(syscall::pread(release, core::slice::from_mut(&mut byte), 0) == 1 && byte == b'r',
+        "release the first rename completion");
+    export_response(client, 127, 24, "rename through an alias after applying the flushed result");
+    export_request(client, 124, 27, &6u32.to_le_bytes());
+    let reply = export_response(client, 125, 27, "stat through the first rename fid");
+    check(&reply[52..67] == b"rename-complete", "stat returns the final rename");
+    syscall::close(ready);
+    syscall::close(release);
+}
+
+fn check_exportfs_mount() -> ! {
+    syscall::alarm(15_000);
+    let (pid, client) = start_exportfs(c"/tmp/mnt9p");
+    export_request(client, 100, u16::MAX, b"\x00\x04\x00\x00\x06\x009P2000");
+    export_response(client, 101, u16::MAX, "negotiate exportfs mount test version");
+    export_request(client, 104, 1, b"\x01\x00\x00\x00\xff\xff\xff\xff\x00\x00\x00\x00");
+    export_response(client, 105, 1, "attach to the exported 9P mount");
+
+    let walk = b"\x01\x00\x00\x00\x02\x00\x00\x00\x01\x00\x0b\x00export-walk";
+    flush_export_request(client, 110, walk);
+    export_request(client, 110, 9, walk);
+    export_response(client, 111, 9, "reuse the pending walk's target fid and tag");
+
+    export_request(client, 110, 2, b"\x01\x00\x00\x00\x03\x00\x00\x00\x01\x00\x0b\x00export-stat");
+    export_response(client, 111, 2, "walk to the file with the delayed stat");
+    flush_export_request(client, 124, &3u32.to_le_bytes());
+    export_request(client, 124, 9, &3u32.to_le_bytes());
+    export_response(client, 125, 9, "stat again after flushing remote stat");
+
+    export_request(client, 110, 3, b"\x01\x00\x00\x00\x04\x00\x00\x00\x01\x00\x0c\x00export-wstat");
+    export_response(client, 111, 3, "walk to the file with the delayed wstat");
+    let mut wstat = [0xff; 55];
+    wstat[..4].copy_from_slice(&4u32.to_le_bytes());
+    wstat[4..6].copy_from_slice(&49u16.to_le_bytes());
+    wstat[6..8].copy_from_slice(&47u16.to_le_bytes());
+    wstat[27..31].copy_from_slice(&0o640u32.to_le_bytes());
+    wstat[47..].fill(0);
+    flush_export_request(client, 126, &wstat);
+    export_request(client, 126, 9, &wstat);
+    export_response(client, 127, 9, "update metadata after flushing remote wstat");
+
+    export_request(client, 110, 4, b"\x01\x00\x00\x00\x05\x00\x00\x00\x00\x00");
+    export_response(client, 111, 4, "clone the directory for a remote create");
+    let create = b"\x05\x00\x00\x00\x0d\x00export-create\x80\x01\x00\x00\x02";
+    flush_export_request(client, 114, create);
+    export_request(client, 114, 9, create);
+    export_response(client, 115, 9, "create after flushing the original remote create");
+    export_request(client, 122, 12, &5u32.to_le_bytes());
+    export_response(client, 123, 12, "remove the new file");
+
+    let walk = b"\x01\x00\x00\x00\x05\x00\x00\x00\x01\x00\x0d\x00export-remove";
+    export_request(client, 110, 5, walk);
+    export_response(client, 111, 5, "walk to the file with the delayed remove");
+    flush_export_request(client, 122, &5u32.to_le_bytes());
+    export_request(client, 110, 9, walk);
+    export_response(client, 111, 9, "walk again using the removed fid number");
+    export_request(client, 122, 13, &5u32.to_le_bytes());
+    export_response(client, 123, 13, "remove after flushing the original remote remove");
+    let ready = cmd::open_read("/tmp/mnt9p/clunk-ready");
+    let release = cmd::open_read("/tmp/mnt9p/clunk-read");
+    check(ready >= 0 && release >= 0, "open exportfs clunk barriers");
+    for flush in [false, true] {
+        export_request(client, 110, 14, b"\x01\x00\x00\x00\x05\x00\x00\x00\x01\x00\x0a\x00clunk-hold");
+        export_response(client, 111, 14, "walk to file with delayed clunk");
+        export_request(client, 112, 15, b"\x05\x00\x00\x00\x00");
+        export_response(client, 113, 15, "open file with delayed clunk");
+        export_request(client, 120, 16, &5u32.to_le_bytes());
+        let mut byte = 0;
+        check(syscall::pread(ready, core::slice::from_mut(&mut byte), 0) == 1 && byte == b'c',
+            "observe downstream Tclunk");
+        export_request(client, 124, 17, &1u32.to_le_bytes());
+        export_response(client, 125, 17, "stat another fid while clunk is outstanding");
+        if flush {
+            export_request(client, 108, 18, &16u16.to_le_bytes());
+            export_response(client, 109, 18, "flush the outstanding clunk");
+        }
+        check(syscall::pread(release, core::slice::from_mut(&mut byte), 0) == 1 && byte == b'r',
+            "release downstream Rclunk");
+        if flush {
+            export_request(client, 124, 16, &1u32.to_le_bytes());
+            export_response(client, 125, 16, "reuse the clunk tag without a stale response");
+        } else {
+            export_response(client, 121, 16, "complete clunk after the downstream reply");
+        }
+    }
+    syscall::close(ready);
+    syscall::close(release);
+    check_exportfs_rename(client);
+    syscall::close(client);
+    check(syscall::wait(pid as i32) == 0, "exportfs exits after serving the mounted filesystem");
+    cmd::outln("exportfs-mount-ok");
+    syscall::exit(0);
+}
+
+fn check_exportfs() -> ! {
+    syscall::alarm(10_000);
+    let listener = syscall::open(c"/net/tcp/clone".as_ptr().cast(), syscall::ORDWR);
+    check(listener >= 0, "open TCP clone for exportfs test");
+    let mut number = [0; 24];
+    let length = syscall::read(listener, number.as_mut_ptr(), number.len());
+    check(length > 0 && length as usize <= number.len(), "read the TCP conversation number");
+    let number = core::str::from_utf8(&number[..length as usize]).unwrap().trim().as_bytes();
+    let announce = b"announce 127.0.0.1!0";
+    check(syscall::write(listener, announce.as_ptr(), announce.len()) == announce.len() as i64,
+        "announce TCP listener for exportfs test");
+
+    let (pid, client) = start_exportfs(c"/net/tcp");
+    export_request(client, 100, u16::MAX, b"\x00\x04\x00\x00\x06\x009P2000");
+    export_response(client, 101, u16::MAX, "negotiate exportfs 9P version");
+    export_request(client, 104, 1, b"\x01\x00\x00\x00\xff\xff\xff\xff\x00\x00\x00\x00");
+    export_response(client, 105, 1, "attach to exportfs");
+
+    let mut walk = [0; 42];
+    walk[..12].copy_from_slice(b"\x01\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x00");
+    walk[10..12].copy_from_slice(&(number.len() as u16).to_le_bytes());
+    let end = 12 + number.len();
+    walk[12..end].copy_from_slice(number);
+    walk[end..end + 8].copy_from_slice(b"\x06\x00listen");
+    export_request(client, 110, 2, &walk[..end + 8]);
+    export_response(client, 111, 2, "walk to the TCP listen file");
+    export_request(client, 112, 3, b"\x02\x00\x00\x00\x00");
+    syscall::sleep_ms(100);
+    export_request(client, 124, 4, &1u32.to_le_bytes());
+    export_response(client, 125, 4, "stat completes while Topen waits for a connection");
+    export_request(client, 108, 5, &3u16.to_le_bytes());
+    export_response(client, 109, 5, "flush the blocked open");
+    export_request(client, 110, 3, b"\x02\x00\x00\x00\x03\x00\x00\x00\x00\x00");
+    export_response(client, 111, 3, "reuse the canceled open's tag and unopened fid");
+    export_request(client, 112, 6, b"\x01\x00\x00\x00\x00");
+    export_response(client, 113, 6, "open a directory after canceling a blocked open");
+    export_directory_request(client, 7, 0, 80);
+    let first = export_response(client, 117, 7, "read the first directory record");
+    let size = u32::from_le_bytes(first[7..11].try_into().unwrap()) as usize;
+    check((2..=80).contains(&size), "first directory read returns data");
+    export_directory_request(client, 8, size as u64, 80);
+    let second = export_response(client, 117, 8, "continue from the directory cursor");
+    let next = u32::from_le_bytes(second[7..11].try_into().unwrap()) as usize;
+    check((2..=80).contains(&next) && first[11..11 + size] != second[11..11 + next],
+        "directory continuation returns different records");
+    export_directory_request(client, 9, size as u64 + next as u64 + 1, 80);
+    export_response(client, 107, 9, "reject a directory offset that splits a record");
+    export_directory_request(client, 10, 0, 80);
+    let rewind = export_response(client, 117, 10, "rewind the directory");
+    check(first[7..11 + size] == rewind[7..11 + size], "rewind returns the first records again");
+    export_request(client, 120, 11, &1u32.to_le_bytes());
+    export_response(client, 121, 11, "clunk the directory opened by the shared descriptor worker");
+    syscall::close(client);
+    check(syscall::wait(pid as i32) == 0, "exportfs exits after a complete stream");
+    syscall::close(listener);
+
+    for invalid in [b"\x06\x00\x00\x00".as_slice(), b"\x07\x00\x00\x00\x64".as_slice()] {
+        let (pid, client) = start_exportfs(c"/net/tcp");
+        check(syscall::write(client, invalid.as_ptr(), invalid.len()) == invalid.len() as i64,
+            "send a malformed frame to exportfs");
+        syscall::close(client);
+        let mut status = [0; 128];
+        let length = syscall::wait_status(pid as i32, &mut status);
+        check(length > 0 && status[..length as usize].starts_with(b"invalid or incomplete 9P request frame"),
+            "exportfs rejects a malformed frame");
+    }
+    check_exportfs_create();
+    cmd::outln("exportfs-flush-ok");
+    syscall::exit(0);
 }
 
 fn serve_pipe_mount(fd: i64) -> ! {
@@ -1850,6 +2185,46 @@ fn check_srv_close_on_exit() {
     check(fd >= 0 && syscall::close(fd) == 0, "reuse removed service name");
 }
 
+fn check_mount_cache() {
+    let path = b"/tmp/mnt9p/cache-test\0";
+    let fd = syscall::open(path.as_ptr(), syscall::OREAD);
+    let mut byte = [0];
+    check(fd >= 0 && syscall::read(fd, byte.as_mut_ptr(), 1) == 1 && byte == *b"a", "read original cached file");
+    check(syscall::close(fd) == 0, "close cached file");
+    let fd = syscall::open(path.as_ptr(), syscall::OREAD);
+    check(fd >= 0 && syscall::read(fd, byte.as_mut_ptr(), 1) == 1 && byte == *b"a", "reuse cache across opens");
+    let writer = syscall::open(path.as_ptr(), syscall::OWRITE);
+    check(writer >= 0 && syscall::write(writer, b"b".as_ptr(), 1) == 1, "write through cached mount");
+    check(syscall::close(writer) == 0 && syscall::seek(fd, 0, 0) == 0, "rewind cached reader");
+    check(syscall::read(fd, byte.as_mut_ptr(), 1) == 1 && byte == *b"b", "discard cached bytes after writing");
+    check(syscall::close(fd) == 0, "close reader after cache invalidation");
+    syscall::write_all(1, b"mount-cache-ok\n");
+}
+
+fn check_mount_errors() {
+    let paths: [&[u8]; 2] = [b"/tmp/mnt9p/error-one\0", b"/tmp/mnt9p/error-two\0"];
+    let errors: [&[u8]; 2] = [b"first remote read error\0", b"second remote read error\0"];
+    let mut children = [-1; 2];
+    for (index, path) in paths.into_iter().enumerate() {
+        let child = syscall::fork();
+        check(child >= 0, "fork remote error reader");
+        if child == 0 {
+            let fd = syscall::open(path.as_ptr(), syscall::OREAD);
+            let mut byte = [0];
+            let mut error = [0; 128];
+            check(fd >= 0 && syscall::read(fd, byte.as_mut_ptr(), 1) < 0, "receive server read error");
+            check(syscall::errstr(&mut error) == 0 && error.starts_with(errors[index]), "retain this request's remote error");
+            syscall::close(fd);
+            syscall::exit(0);
+        }
+        children[index] = child;
+    }
+    for child in children {
+        check(syscall::wait(child as i32) == 0, "reap remote error reader");
+    }
+    syscall::write_all(1, b"mount-errors-ok\n");
+}
+
 fn check_mount_io() {
     let mut output = [0; 512];
     let file = cmd::open_read("/tmp/mnt9p/remote");
@@ -2475,7 +2850,8 @@ fn check_ata() {
 }
 
 #[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
-fn check_shared_segment_shootdown() {
+fn check_shared_segment_shootdown(target: usize) {
+    check((1..16).contains(&target), "invalid TLB test CPU");
     check(ctl(syscall::getpid(), b"wired 0"), "wire freeing process to CPU 0");
     let base = attach_segment(5, 0, 3 * SEGMENT_PAGE);
     let control = unsafe { AtomicU64::from_ptr((base + 2 * SEGMENT_PAGE) as *mut u64) };
@@ -2488,7 +2864,10 @@ fn check_shared_segment_shootdown() {
     check(child >= 0, "fork with shared segment");
     if child == 0 {
         syscall::close(pipe[0]);
-        check(ctl(syscall::getpid(), b"wired 1") && current_cpu() == 1, "wire TLB reader to CPU 1");
+        let mut command = *b"wired 00";
+        command[6] += (target / 10) as u8;
+        command[7] += (target % 10) as u8;
+        check(ctl(syscall::getpid(), &command) && current_cpu() == target, "wire TLB reader to remote CPU");
         check(unsafe { page.read_volatile() } == 0x72, "warm the remote TLB with shared data");
         syscall::write_all(pipe[1], &[1]);
         while control.load(Ordering::Acquire) == 0 {
@@ -2599,7 +2978,9 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
         }
         #[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
         Some("segments-smp") => {
-            check_shared_segment_shootdown();
+            let target = cmd::arg(argc as usize, argv as *const *const u8, 2)
+                .map(|arg| arg.parse().unwrap_or(0)).unwrap_or(1);
+            check_shared_segment_shootdown(target);
             cmd::outln("segments-smp-smoke-ok");
             syscall::exit(0);
         }
@@ -2638,6 +3019,7 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
             syscall::exit(0);
         }
         Some("errstr") => check_errstr(),
+        Some("passwords") => check_passwords(),
         Some("clock") => check_clock(),
         Some("pci") => {
             check_pci();
@@ -2655,6 +3037,8 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
         Some("bad-exec") if argc == 3 => check_bad_exec(unsafe { *(argv as *const *const u8).add(2) }),
         Some("pipe") => check_pipes(),
         Some("pipe-mount") => check_pipe_mount(),
+        Some("exportfs") => check_exportfs(),
+        Some("exportfs-mount") => check_exportfs_mount(),
         Some("private-exec") => {
             check(ctl(syscall::getpid(), b"nohang"), "open own ctl after exec");
             syscall::exit(0);
@@ -2688,6 +3072,8 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
             cmd::outln("proc-descriptors-smoke-ok");
             syscall::exit(0);
         }
+        Some("mount-cache") => check_mount_cache(),
+        Some("mount-errors") => check_mount_errors(),
         Some("mount-io") => check_mount_io(),
         Some("mount-mutations") => check_mount_mutations(),
         Some("mount-parallel") => check_mount_parallel(false),

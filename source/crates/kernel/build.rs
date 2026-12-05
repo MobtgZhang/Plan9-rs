@@ -78,7 +78,7 @@ fn main() {
         }
         "i686-plan9" => println!("cargo:rerun-if-changed=src/arch/x86/boot.S"),
         "powerpc64-unknown-linux-gnuelfv2" => println!("cargo:rerun-if-changed=src/arch/power64/boot.S"),
-        "sparc64-unknown-linux-gnu" => println!("cargo:rerun-if-changed=src/arch/sparc64/boot.S"),
+        "sparc64-plan9" => println!("cargo:rerun-if-changed=src/arch/sparc64/boot.S"),
         "mips64el-plan9" => {}
         other => {
             panic!("Plan 9 kernel: unsupported target '{other}'");

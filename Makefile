@@ -42,7 +42,7 @@ ISO_FILE     = $(BUILD_DIR)/plan9.iso
 # Cargo commands should run from source/ where the workspace is.
 CARGO_CMD = cd $(SOURCE_DIR) && $(CARGO)
 
-.PHONY: all build-tool kernel init esp rootfs iso ofboot ofboot-smoke check-all clean firmware-x86 firmware-i386 firmware-mips64el run run-console run-serial boot-smoke net-smoke mount-smoke native-9p-smoke native-abi-smoke panic-smoke rootdisk-smoke rc-diff acid-smoke help
+.PHONY: all build-tool kernel init esp rootfs iso alpha ofboot ofboot-smoke check-all clean firmware-x86 firmware-i386 firmware-mips64el run run-console run-serial boot-smoke net-smoke mount-smoke native-9p-smoke native-abi-smoke panic-smoke rootdisk-smoke smp-stress rc-diff acid-smoke help
 
 # =============================================================================
 # Build targets (delegate to build-tool)
@@ -68,6 +68,9 @@ rootfs: build-tool
 iso: build-tool
 	$(CARGO_CMD) run -p build-tool -- --arch $(ARCH) iso
 
+alpha:
+	bash "$(PROJECT_ROOT)/scripts/build-alpha.sh"
+
 ofboot: build-tool
 	$(CARGO_CMD) run -p build-tool -- --arch $(ARCH) --build-dir "$(BUILD_DIR)" ofboot
 
@@ -75,11 +78,12 @@ OF_QEMU_sparc64 ?= qemu-system-sparc64
 OF_QEMU_power64 ?= qemu-system-ppc64
 OF_MACHINE_sparc64 := sun4u
 OF_MACHINE_power64 := pseries
+OF_SEED_sparc64 := --firmware-seed
 
 ofboot-smoke: ofboot
-	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --open-firmware $(OF_SMOKE_FLAGS) "$(ARCH)" "$(BUILD_DIR)/ofboot-serial.log" -- \
+	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --open-firmware $(OF_SEED_$(ARCH)) $(OF_SMOKE_FLAGS) "$(ARCH)" "$(BUILD_DIR)/ofboot-serial.log" -- \
 		$(OF_QEMU_$(ARCH)) -M $(OF_MACHINE_$(ARCH)) -m $(MEM) -vga none -nographic -serial stdio -monitor none \
-		-kernel "$(BUILD_DIR)/plan9-ofboot.elf" -initrd "$(BUILD_DIR)/rootfs.cpio"
+		-kernel "$(BUILD_DIR)/plan9-ofboot.elf" -initrd "$(BUILD_DIR)/rootfs.cpio" $(OF_QEMU_DEVICES)
 
 check-all: build-tool
 	$(CARGO_CMD) run -p build-tool -- check-all
@@ -123,7 +127,8 @@ UEFI_PFLASH = -drive if=pflash,format=raw,readonly=on,file="$(UEFI_FW)" \
 UEFI_ARGS = $(if $(UEFI_VARS),$(UEFI_PFLASH),-bios "$(UEFI_FW)")
 
 QEMU_UEFI_KEYBOARD = -device qemu-xhci -device usb-kbd
-QEMU_MACHINE_aarch64 = -M virt,highmem-mmio=off -cpu cortex-a72 -device ramfb $(QEMU_UEFI_KEYBOARD) -device virtio-keyboard-device
+QEMU_CPU_aarch64 ?= cortex-a72
+QEMU_MACHINE_aarch64 = -M virt,highmem-mmio=off -cpu $(QEMU_CPU_aarch64) -device ramfb $(QEMU_UEFI_KEYBOARD) -device virtio-keyboard-device
 QEMU_MACHINE_riscv64 = -M virt -device VGA $(QEMU_UEFI_KEYBOARD) -device virtio-keyboard-device
 QEMU_MACHINE_loongarch64 = -M virt -cpu la464 -device VGA $(QEMU_UEFI_KEYBOARD) -device virtio-keyboard-pci
 SMP ?= 4
@@ -172,15 +177,40 @@ $(MIPS_FIRMWARE):
 		mv "$$temporary" "$@"
 
 ifeq ($(ARCH):$(UEFI_FW),mips64el:$(MIPS_FIRMWARE))
-run run-console run-serial boot-smoke net-smoke mount-smoke run-native-abi native-9p-smoke panic-smoke rootdisk-smoke rc-diff acid-smoke: firmware-mips64el
+run run-console run-serial boot-smoke net-smoke mount-smoke run-native-abi native-9p-smoke panic-smoke rootdisk-smoke smp-stress rc-diff acid-smoke: firmware-mips64el
 endif
 
 run: QEMU_OUTPUT = -display gtk $(if $(filter mips64el,$(ARCH)),-serial stdio)
 run-console: QEMU_OUTPUT = -display none -serial stdio
 run-serial: QEMU_OUTPUT = -display none -serial file:"$(BUILD_DIR)/serial.log"
-boot-smoke net-smoke mount-smoke native-9p-smoke native-abi-smoke rootdisk-smoke rc-diff acid-smoke: QEMU_OUTPUT = -display none -serial stdio
-boot-smoke run-native-abi: QEMU_MACHINE_x86_64 = -cpu qemu64,+rdtscp -smp $(SMP)
+boot-smoke net-smoke mount-smoke native-9p-smoke native-abi-smoke rootdisk-smoke smp-stress rc-diff acid-smoke: QEMU_OUTPUT = -display none -serial stdio
+boot-smoke run-native-abi smp-stress: QEMU_MACHINE_x86_64 = -cpu qemu64,+rdtscp -smp $(SMP)
 boot-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" "$(ARCH)" "$(BUILD_DIR)/smoke-serial.log" --
+.PHONY: cpu-smoke
+cpu-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --cpu-service "$(ARCH)" "$(BUILD_DIR)/cpu-serial.log" --
+cpu-smoke: QEMU_OUTPUT = -display none -serial stdio
+.PHONY: tls-smoke
+tls-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --tls-service "$(abspath $(RUST_FACTOTUM))" "$(ARCH)" "$(BUILD_DIR)/tls-service-serial.log" --
+tls-smoke: QEMU_OUTPUT = -display none -serial stdio
+tls-smoke: QEMU_MACHINE_x86_64 = -cpu max -smp $(SMP)
+tls-smoke: QEMU_CPU_aarch64 = neoverse-n2
+tls-smoke: RUST_FACTOTUM ?= target/debug/rust-factotum
+.PHONY: password-smoke
+ifneq ($(filter $(ARCH),power64 sparc64),)
+password-smoke: OF_SMOKE_FLAGS = --passwords
+OF_PASSWORD_RNG_power64 = -object rng-random,id=password-rng,filename=/dev/urandom -device spapr-rng,rng=password-rng
+password-smoke: OF_QEMU_DEVICES = $(OF_PASSWORD_RNG_$(ARCH))
+password-smoke: ofboot-smoke
+else
+UEFI_PASSWORD_SMOKE = password-smoke
+password-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --passwords "$(ARCH)" "$(BUILD_DIR)/password-serial.log" --
+password-smoke: QEMU_OUTPUT = -display none -serial stdio
+password-smoke: QEMU_MACHINE_x86_64 = -cpu max -smp $(SMP)
+password-smoke: QEMU_CPU_aarch64 = neoverse-n2
+endif
+.PHONY: plumb-smoke
+plumb-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" $(if $(RUST_PLUMBER),--rust-plumber "$(RUST_PLUMBER)",--plumber "$(PLAN9PORT)") "$(ARCH)" "$(BUILD_DIR)/plumb-serial.log" --
+plumb-smoke: QEMU_OUTPUT = -display none -serial stdio
 net-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --network "$(ARCH)" "$(BUILD_DIR)/net-serial.log" --
 mount-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --mount "$(ARCH)" "$(BUILD_DIR)/mount-serial.log" --
 ifneq ($(filter $(ARCH),sparc64 power64),)
@@ -192,9 +222,11 @@ run-native-abi: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --
 run-native-abi: QEMU_OUTPUT = -display none -serial stdio
 .PHONY: run-native-abi
 endif
-native-9p-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --plan9port "$(PLAN9PORT)" $(if $(PLAN9_TICKET_PORT),--ticket-port "$(PLAN9_TICKET_PORT)") "$(ARCH)" "$(BUILD_DIR)/native-9p-serial.log" --
+native-9p-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --plan9port "$(PLAN9PORT)" $(if $(PLAN9_TICKET_PORT),--ticket-port "$(PLAN9_TICKET_PORT)") $(if $(PLAN9_TICKET_PROTOCOL),--ticket-protocol "$(PLAN9_TICKET_PROTOCOL)") $(if $(RUST_VENTI),--rust-venti "$(RUST_VENTI)") $(if $(RUST_FOSSIL),--rust-fossil "$(RUST_FOSSIL)") $(if $(RUST_FACTOTUM),--rust-factotum "$(RUST_FACTOTUM)") $(if $(RUST_FACTOTUM_SERVER),--rust-factotum-server "$(RUST_FACTOTUM_SERVER)") "$(ARCH)" "$(BUILD_DIR)/native-9p-serial.log" --
 rc-diff: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --rc-reference "$(RC_REFERENCE)" "$(ARCH)" "$(BUILD_DIR)/rc-diff-serial.log" --
 rootdisk-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --rootdisk "$(ARCH)" "$(BUILD_DIR)/rootdisk-serial.log" --
+STRESS_SECONDS ?= 60
+smp-stress: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --smp-stress-seconds "$(STRESS_SECONDS)" "$(ARCH)" "$(BUILD_DIR)/smp-stress-serial.log" --
 acid-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --acid "$(PLAN9PORT)/bin/acid" $(if $(NATIVE_ACID_ISO),--native-acid-iso "$(NATIVE_ACID_ISO)") "$(ARCH)" "$(BUILD_DIR)/acid-serial.log" --
 
 panic-smoke: BUILD_DIR := $(PROJECT_ROOT)/build/$(ARCH)/panic-smoke
@@ -206,7 +238,7 @@ panic-smoke: build-tool
 	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --panic --cpu-service "$(ARCH)" "$(BUILD_DIR)/reboot-serial.log" -- $(QEMU_CMD) $(QEMU_OUTPUT)
 	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --dump "$(ARCH)" "$(BUILD_DIR)/dump-serial.log" -- $(QEMU_CMD) $(QEMU_OUTPUT)
 
-run run-console run-serial boot-smoke net-smoke mount-smoke native-9p-smoke run-native-abi rootdisk-smoke rc-diff acid-smoke: iso
+run run-console run-serial boot-smoke cpu-smoke tls-smoke $(UEFI_PASSWORD_SMOKE) plumb-smoke net-smoke mount-smoke native-9p-smoke run-native-abi rootdisk-smoke smp-stress rc-diff acid-smoke: iso
 	@test -f "$(UEFI_FW)" || { echo "No UEFI firmware for $(ARCH); set UEFI_FW_$(BOOT_ARCH)." >&2; exit 1; }
 	@if [ "$(ARCH)" = "riscv64" ] || [ -n "$(UEFI_VARS)" ]; then \
 		test -f "$(UEFI_VARS)" || { echo "No UEFI variables image for $(ARCH); set UEFI_VARS_$(BOOT_ARCH)." >&2; exit 1; }; \
@@ -242,10 +274,15 @@ help:
 	@echo "  net-smoke    - Test DHCP, ICMP, TCP and UDP in QEMU"
 	@echo "  mount-smoke  - Test authenticated 9P mounts and remote file operations in QEMU"
 	@echo "  native-9p-smoke - Test factotum, Fossil and Venti with PLAN9PORT=/path/to/plan9port"
+	@echo "                     Set RUST_VENTI=/path/to/rust-venti to test the Rust archive server"
+	@echo "                     Set RUST_FOSSIL=/path/to/rust-fossil to inspect the native images"
 	@echo "                    Set PLAN9_TICKET_PORT to test an independent Plan 9 authsrv instead"
 	@echo "  native-abi-smoke - Test native a.out on IA32, AMD64, AArch64, RISC-V64, MIPS64EL, POWER64 or SPARC64"
 	@echo "  panic-smoke  - Test panic diagnostics, halt and restart in QEMU"
 	@echo "  rootdisk-smoke - Test local NVMe root checkpoint and recovery in QEMU"
+	@echo "  password-smoke - Test local password provisioning on AMD64, AArch64 and POWER64"
+	@echo "  plumb-smoke  - Test the mounted plumber with PLAN9PORT=/path/to/plan9port"
+	@echo "                 or RUST_PLUMBER=/path/to/rust-plumber"
 	@echo "  rc-diff      - Compare shell behavior with RC_REFERENCE=/path/to/plan9port/bin/rc"
 	@echo "  acid-smoke   - Inspect an x86_64 crash with PLAN9PORT=/path/to/plan9port"
 	@echo "                 Add NATIVE_ACID_ISO=/path/to/9front.iso for native acid"

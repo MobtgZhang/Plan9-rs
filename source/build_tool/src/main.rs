@@ -197,9 +197,12 @@ impl Builder {
 
     fn cargo(&self, target: &str, action: &str) -> Command {
         let mut cargo = Command::new("cargo");
-        cargo.arg(action);
-        if matches!(target, "mips64el-plan9" | "i686-plan9") {
-            cargo.args(["-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem", "-Z", "json-target-spec", "--target"])
+        cargo.args([action, "--locked"]);
+        if matches!(target, "powerpc64-unknown-linux-gnuelfv2") || target.ends_with("-plan9") {
+            cargo.args(["-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem"]);
+        }
+        if target.ends_with("-plan9") {
+            cargo.args(["-Z", "json-target-spec", "--target"])
                 .arg(self.source_dir.join(format!("{target}.json")));
         } else {
             cargo.args(["--target", target]);
@@ -233,9 +236,7 @@ impl Builder {
         }
         println!("[BUILD] Compiling plan9-cmd commands...");
         let mut cmd = self.cargo(self.kernel_triple(), "build");
-        if matches!(self.arch.as_str(), "mips64el" | "x86") {
-            cmd.env("CARGO_PROFILE_RELEASE_DEBUG", "0");
-        }
+        cmd.env("CARGO_PROFILE_RELEASE_STRIP", "debuginfo");
         let status = cmd.current_dir(self.source_dir.join("crates/cmd"))
             .arg("--manifest-path")
             .arg(self.source_dir.join("Cargo.toml"))
@@ -247,6 +248,13 @@ impl Builder {
         if !status.success() {
             anyhow::bail!("plan9-cmd build failed");
         }
+        let status = self.cargo(self.kernel_triple(), "build")
+            .current_dir(&self.source_dir)
+            .env("CARGO_PROFILE_RELEASE_STRIP", "debuginfo")
+            .args(["-p", "plan9-cmd", "--release", "--features", "tls,exportfs", "--bin", "tlsclient", "--bin", "tlssrv", "--bin", "exportfs"])
+            .status()
+            .context("Failed to build TLS commands")?;
+        anyhow::ensure!(status.success(), "TLS command build failed");
         println!("[BUILD] plan9-cmd commands built");
         Ok(())
     }
@@ -278,7 +286,8 @@ impl Builder {
             "clear", "env", "basename", "dirname", "true", "false", "cmp", "diff",
             "nl", "more", "rmdir", "ln", "uptime", "who", "expr", "fortune",
             "units", "dc", "ed", "yes", "tty", "uname", "printf",
-            "ping", "netcat", "ipconfig", "snoopy", "traceroute", "bind", "mount", "unmount", "snap",
+            "ping", "netcat", "ipconfig", "snoopy", "traceroute", "bind", "mount", "unmount", "snap", "plumb", "newns",
+            "tlssrv", "tlsclient", "rconnect", "rcpu", "aan", "exportfs",
         ] {
             let src = release.join(name);
             if !src.exists() {
@@ -303,6 +312,12 @@ impl Builder {
         std::fs::create_dir_all(&aux_bin_dir)?;
         std::fs::copy(release.join("procsmoke"), aux_bin_dir.join("procsmoke"))?;
         installed.push("aux/procsmoke".to_string());
+        let auth_bin_dir = bin_dir.join("auth");
+        std::fs::create_dir_all(&auth_bin_dir)?;
+        for name in ["newns", "login"] {
+            std::fs::copy(release.join(name), auth_bin_dir.join(name))?;
+            installed.push(format!("auth/{name}"));
+        }
         // Plan 9 keeps the shell in /rc/bin.
         std::fs::copy(release.join("rc"), rc_bin_dir.join("rc"))?;
         installed.push("rc@/rc/bin".to_string());
@@ -391,11 +406,11 @@ impl Builder {
                 failures.push(triple.to_string());
             }
         }
-        for triple in ["powerpc64-unknown-linux-gnuelfv2", "sparc64-unknown-linux-gnu"] {
+        for triple in ["powerpc64-unknown-linux-gnuelfv2", "sparc64-plan9"] {
             println!("[CHECK] {} (Open Firmware)", triple);
             let status = self.cargo(triple, "check")
                 .current_dir(&self.source_dir)
-                .args(["-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem", "--release"])
+                .arg("--release")
                 .args([
                     "-p", "plan9-kernel", "-p", "plan9-init", "-p", "plan9-cmd",
                     "--bin", "plan9_kernel", "--bin", "plan9_init", "--bin", "rc", "--bin", "cat",
@@ -534,7 +549,7 @@ impl Builder {
         // Create standard Plan 9 directory structure
         let plan9_dirs = [
             "bin", "boot", "cfg", "dev", "etc", "home", "proc",
-            "tmp", "usr", "adm", "env", "fd", "mnt", "n", "net", "rc", "rc/bin", "rc/lib",
+            "tmp", "usr", "adm", "env", "fd", "mnt", "mnt/term", "mnt/cpunote", "n", "net", "rc", "rc/bin", "rc/lib",
             "srv", "lib", "lib/modules", "lib/modules/dev",
             "lib/modules/fs", "lib/modules/ipc", "lib/modules/net",
             "usr/glenda/lib", "usr/root/lib",
@@ -547,7 +562,8 @@ impl Builder {
         std::fs::create_dir_all(self.rootfs_dir().join("lib").join("fonts"))?;
 
         let rootfs_source = self.source_dir.join("rootfs");
-        for path in ["rc/lib/rcmain", "rc/lib/login", "rc/bin/termrc", "usr/root/lib/profile", "usr/glenda/lib/profile"] {
+        for path in ["lib/namespace", "rc/lib/rcmain", "rc/lib/login", "rc/bin/termrc", "rc/bin/cpurc",
+                     "usr/root/lib/profile", "usr/glenda/lib/profile"] {
             std::fs::copy(rootfs_source.join(path), self.rootfs_dir().join(path))?;
         }
 
@@ -652,7 +668,7 @@ impl Builder {
 
     fn build_ofboot(&self) -> Result<()> {
         let triple = match self.arch.as_str() {
-            "sparc64" => "sparc64-unknown-linux-gnu",
+            "sparc64" => "sparc64-plan9",
             "power64" => "powerpc64-unknown-linux-gnuelfv2",
             arch => anyhow::bail!("Open Firmware entry is unavailable for {arch}"),
         };
@@ -677,6 +693,19 @@ impl Builder {
                 self.build_freestanding(triple, "plan9-cmd", name, &output)?;
             }
         }
+        for name in ["group", "passwd", "su", "useradd", "usermod"] {
+            let output = self.rootfs_dir().join("bin").join(name);
+            self.build_freestanding(triple, "plan9-cmd", name, &output)?;
+        }
+        let auth_bin_dir = self.rootfs_dir().join("bin/auth");
+        std::fs::create_dir_all(&auth_bin_dir)?;
+        for name in ["newns", "login"] {
+            self.build_freestanding(triple, "plan9-cmd", name, &auth_bin_dir.join(name))?;
+        }
+        for name in ["tlsclient", "tlssrv", "rconnect", "rcpu", "aan", "exportfs", "mount", "bind", "unmount"] {
+            let output = self.rootfs_dir().join("bin").join(name);
+            self.build_freestanding(triple, "plan9-cmd", name, &output)?;
+        }
         let output = self.rootfs_dir().join("bin/aux/procsmoke");
         std::fs::create_dir_all(output.parent().unwrap())?;
         self.build_freestanding(triple, "plan9-cmd", "procsmoke", &output)?;
@@ -688,13 +717,18 @@ impl Builder {
         let mut command = self.cargo(triple, "rustc");
         command.current_dir(&self.source_dir)
             .args([
-                "-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem",
                 "-p", package, "--bin", binary, "--release", "--target-dir",
             ])
-            .arg(&target_dir)
-            .args([
+            .arg(&target_dir);
+        if package == "plan9-cmd" && matches!(binary, "tlsclient" | "tlssrv") {
+            command.args(["--features", "tls"]);
+        }
+        if package == "plan9-cmd" && binary == "exportfs" {
+            command.args(["--features", "exportfs"]);
+        }
+        command.args([
                 "--", "-C", "linker=rust-lld", "-C", "linker-flavor=ld.lld", "-C",
-                "relocation-model=static", "-C", "link-arg=--no-dynamic-linker", "-C",
+                "relocation-model=static", "-C", "default-linker-libraries=no", "-C", "link-arg=--no-dynamic-linker", "-C",
                 "link-arg=-no-pie",
             ]);
         if matches!(package, "plan9-init" | "plan9-cmd" | "plan9-kernel") {
@@ -836,7 +870,13 @@ impl Builder {
         let archive = self.rootfs_cpio();
         let output = std::fs::File::create(&archive)?;
         let status = Command::new("bash")
-            .args(["-o", "pipefail", "-c", "find . ! -path './boot/9kernel.elf' -print0 | cpio --null -o -H newc"])
+            .args(["-e", "-o", "pipefail", "-c", r#"
+                if [[ -v SOURCE_DATE_EPOCH ]]; then
+                    find . -exec touch -h -d "@$SOURCE_DATE_EPOCH" -- {} +
+                fi
+                find . ! -path './boot/9kernel.elf' -print0 | LC_ALL=C sort -z |
+                    cpio --null -o -H newc --reproducible --owner=0:0
+            "#])
             .current_dir(self.rootfs_dir())
             .stdout(output)
             .status()
@@ -849,6 +889,15 @@ impl Builder {
 
     fn build_iso(&self) -> Result<()> {
         println!("[BUILD] Building ISO image for {} ...", self.arch);
+
+        let epoch = std::env::var("SOURCE_DATE_EPOCH").ok().map(|value| {
+            let epoch: u32 = value.parse().context("SOURCE_DATE_EPOCH must be a Unix timestamp")?;
+            anyhow::ensure!(epoch >= 315_532_800, "ISO timestamps must be on or after 1980-01-01 UTC");
+            let formatted = Command::new("date").args(["-u", "-d", &format!("@{epoch}"), "+%Y%m%d%H%M%S00"])
+                .output().context("Failed to format SOURCE_DATE_EPOCH")?;
+            anyhow::ensure!(formatted.status.success(), "date rejected SOURCE_DATE_EPOCH");
+            Ok::<_, anyhow::Error>(String::from_utf8(formatted.stdout)?.trim_end().to_owned())
+        }).transpose()?;
 
         // Always rebuild ESP/rootfs so a freshly built kernel and init are
         // reflected in the ISO. All architectures share the same UEFI
@@ -877,8 +926,11 @@ impl Builder {
         const MIB: u64 = 1024 * 1024;
         let esp_size = (payload_size.div_ceil(MIB) + 2).max(if mips { 64 } else { 24 }) * MIB;
         std::fs::File::create(&esp_img)?.set_len(esp_size)?;
-        let mkfs = Command::new("mkfs.vfat")
-            .arg("-F")
+        let mut mkfs = Command::new("mkfs.vfat");
+        if epoch.is_some() {
+            mkfs.arg("--invariant");
+        }
+        let mkfs = mkfs.arg("-F")
             .arg(if mips { "32" } else { "16" })
             .arg("-n")
             .arg("PLAN9ESP")
@@ -892,6 +944,7 @@ impl Builder {
         // Copy EFI/BOOT/BOOT<ARCH>.EFI and \boot\* into the ESP image.
         let mcopy = |src: &Path, dst: &str| -> Result<()> {
             let st = Command::new("mcopy")
+                .env("TZ", "UTC")
                 .arg("-i")
                 .arg(&esp_img)
                 .arg(src)
@@ -905,6 +958,7 @@ impl Builder {
         };
         let mmd = |path: &str| -> Result<()> {
             let st = Command::new("mmd")
+                .env("TZ", "UTC")
                 .arg("-i")
                 .arg(&esp_img)
                 .arg(format!("::{}", path))
@@ -940,6 +994,11 @@ impl Builder {
         // volume for EFI/BOOT.
         let mut cmd = Command::new("xorriso");
         cmd.arg("-as").arg("mkisofs")
+            .env("TZ", "UTC");
+        if let Some(date) = epoch {
+            cmd.arg(format!("--modification-date={date}")).args(["--set_all_file_dates", &date]);
+        }
+        cmd
             .arg("-r")
             .arg("-V").arg("PLAN9BOOT")
             .arg("-e").arg("esp.img").arg("-no-emul-boot")

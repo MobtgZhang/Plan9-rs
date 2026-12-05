@@ -1,0 +1,166 @@
+name: Validate and publish Alpha
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 2 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  boot:
+    name: QEMU ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    container: ubuntu:26.04
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            packages: qemu-system-x86
+            targets: i686-unknown-uefi
+            checks: boot-smoke native-abi-smoke
+          - arch: x86_64
+            packages: qemu-system-x86 ovmf
+            targets: x86_64-unknown-none x86_64-unknown-uefi
+            checks: boot-smoke native-abi-smoke rootdisk-smoke net-smoke mount-smoke
+          - arch: aarch64
+            packages: gcc-aarch64-linux-gnu qemu-system-arm qemu-efi-aarch64
+            targets: aarch64-unknown-none aarch64-unknown-uefi
+            checks: boot-smoke native-abi-smoke
+          - arch: riscv64
+            packages: gcc-riscv64-linux-gnu qemu-system-riscv qemu-efi-riscv64
+            targets: riscv64imac-unknown-none-elf riscv64gc-unknown-none-elf
+            checks: boot-smoke native-abi-smoke
+          - arch: loongarch64
+            packages: gcc-loongarch64-linux-gnu qemu-system-misc qemu-efi-loongarch64
+            targets: loongarch64-unknown-none
+            checks: boot-smoke
+          - arch: mips64el
+            packages: binutils-mips64el-linux-gnuabi64 qemu-system-mips
+            checks: boot-smoke native-abi-smoke
+          - arch: sparc64
+            packages: binutils-sparc64-linux-gnu qemu-system-sparc
+            checks: ofboot-smoke native-abi-smoke
+          - arch: power64
+            packages: binutils-powerpc64-linux-gnu qemu-system-ppc
+            checks: ofboot-smoke native-abi-smoke
+    steps:
+      - name: Install host and emulator dependencies
+        env:
+          ARCH_PACKAGES: ${{ matrix.packages }}
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates git curl python3 \
+            cpio xorriso dosfstools mtools bzip2 $ARCH_PACKAGES
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust targets
+        working-directory: source
+        env:
+          RUST_TARGETS: ${{ matrix.targets }}
+        run: |
+          rustup show active-toolchain
+          rustup component add rust-src
+          if [ -n "$RUST_TARGETS" ]; then rustup target add $RUST_TARGETS; fi
+      - name: Boot and exercise guest
+        env:
+          PLAN9_ARCH: ${{ matrix.arch }}
+          PLAN9_CHECKS: ${{ matrix.checks }}
+        run: |
+          for check in $PLAN9_CHECKS; do
+            make ARCH="$PLAN9_ARCH" "$check"
+            if [ "$check" = ofboot-smoke ]; then
+              cp "build/$PLAN9_ARCH/ofboot-serial.log" "build/$PLAN9_ARCH/ofboot-baseline.log"
+            fi
+          done
+      - name: Sustained SMP and TLB test
+        if: matrix.arch == 'x86_64' || matrix.arch == 'mips64el'
+        env:
+          PLAN9_ARCH: ${{ matrix.arch }}
+          STRESS_SECONDS: ${{ github.event_name == 'schedule' && '3600' || '30' }}
+        run: make ARCH="$PLAN9_ARCH" SMP=4 STRESS_SECONDS="$STRESS_SECONDS" smp-stress
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: serial-${{ matrix.arch }}
+          path: build/${{ matrix.arch }}/*.log
+
+  host:
+    name: Host tests and network fuzzing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Host tests
+        run: |
+          cargo test --locked -p plan9-net -p plan9-common -p plan9_drivers
+          cd source
+          cargo install cargo-fuzz --locked --version 0.13.2
+      - name: Network parser fuzzing
+        working-directory: source
+        env:
+          FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '600' || '45' }}
+        run: |
+          cargo fuzz run wire_parsers -- -max_total_time="$FUZZ_SECONDS" -max_len=4096 -timeout=5
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-regression-inputs
+          path: source/fuzz/artifacts/
+          if-no-files-found: ignore
+
+  alpha:
+    name: Rebuild and boot Alpha ISO
+    runs-on: ubuntu-24.04
+    container: ubuntu:26.04
+    timeout-minutes: 45
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    needs: [boot, host]
+    steps:
+      - name: Install build and emulator dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates git curl python3 \
+            cpio xorriso dosfstools mtools qemu-system-x86 ovmf
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+      - name: Compare builds
+        run: |
+          (cd source && rustup show active-toolchain && rustup target add x86_64-unknown-none x86_64-unknown-uefi)
+          make alpha
+          make ARCH=x86_64 ISO_FILE="$PWD/build/alpha/plan9-rs-amd64-alpha.iso" boot-smoke
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plan9-rs-amd64-alpha
+          path: |
+            build/alpha/plan9-rs-amd64-alpha.iso
+            build/alpha/SHA256SUMS
+          if-no-files-found: error
+
+  publish:
+    name: Publish Alpha prerelease
+    needs: alpha
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-alpha')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: plan9-rs-amd64-alpha
+      - name: Verify and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PLAN9_TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum -c SHA256SUMS
+          gh release create "$PLAN9_TAG" --verify-tag --prerelease --generate-notes \
+            plan9-rs-amd64-alpha.iso SHA256SUMS

@@ -3,7 +3,10 @@
 
 import argparse
 from contextlib import ExitStack, contextmanager
+from getpass import getuser
+from hashlib import sha1, sha256
 from http.client import HTTPConnection
+import itertools
 import json
 import os
 from pathlib import Path
@@ -29,8 +32,8 @@ from snap_to_acid import convert_snapshot
 PROMPT = re.compile(rb"(?:root|glenda)@plan9:[^\r\n]*> ")
 COMMANDS = b"""
 basename bind cat chmod chown clear cmp cp cut date dc diff dirname du echo ed env expr
-false fortune grep group head hostname id ipconfig kill ln ls mkdir more mount mv netcat nl passwd ping printf
-ps pwd rc rm rmdir seq sleep snap snoopy sort stat su tail tee test time touch tr traceroute true tty uname
+false fortune grep group head hostname id ipconfig kill ln ls mkdir more mount mv netcat newns nl passwd ping plumb
+printf ps pwd rc rm rmdir seq sleep snap snoopy sort stat su tail tee test time touch tr traceroute true tty uname
 uniq units unmount uptime useradd usermod wc who whoami yes
 """.split()
 HELP_FOOTER = b"redirection: < > >>    pipelines: cmd | cmd    lists: cmd ; cmd"
@@ -39,8 +42,9 @@ SABRE_ATA_SECTORS = (((512, 0x35), (1 << 37, 0xc4)), ((512, 0x91),), ((512, 0x58
 FRAMEBUFFER_MARKER = b"bootloader: GOP linear framebuffer found"
 INTERACTIVE_SELECTION = b"bootloader: selected Boot Plan 9 (verbose)"
 UDP_HEADERS_READY = re.compile(rb"netcat: UDP headers ready\r?\n")
-P9SK1_TICKET_REQUEST_SIZE = 141
-P9SK1_TICKET_PAIR_SIZE = 144
+TICKET_REQUEST_SIZE = 141
+PAK_PAIR_SIZE = 112
+TICKET_PAIR_SIZE = {"p9sk1": 144, "dp9ik": 248}
 NATIVE_UTILITIES = ("cat", "ls", "pwd", "rc")
 
 
@@ -222,6 +226,23 @@ def check_amd64_smp(shell, qmp, boot):
         expect_line(shell, f"/bin/aux/procsmoke smp {cpus}".encode(), b"smp-smoke-ok")
         expect_line(shell, b"/bin/aux/procsmoke segments-smp", b"segments-smp-smoke-ok")
     return cpus
+
+
+def check_smp_stress(shell, qmp, arch, seconds):
+    boot = shell.read_prompt(90)
+    cpus = check_amd64_smp(shell, qmp, boot) if arch == "x86_64" else len(qmp.call("query-cpus-fast"))
+    if not 2 <= cpus <= 16:
+        raise RuntimeError(f"SMP stress requires 2 to 16 CPUs, got {cpus}")
+    started = time.monotonic()
+    rounds = 0
+    while time.monotonic() - started < seconds:
+        target = 1 + rounds % (cpus - 1)
+        expect_line(shell, f"/bin/aux/procsmoke smp {cpus}".encode(), b"smp-smoke-ok", 60)
+        expect_line(shell, f"/bin/aux/procsmoke segments-smp {target}".encode(), b"segments-smp-smoke-ok", 60)
+        rounds += 1
+        if rounds % 100 == 0:
+            print(f"{arch}: {rounds} SMP stress rounds completed", flush=True)
+    print(f"{arch}: {rounds} SMP stress rounds on {cpus} CPUs in {time.monotonic() - started:.1f}s", flush=True)
 
 
 def check_panic(shell, qmp, arch, cpu_service, dump=False):
@@ -567,6 +588,22 @@ def check_rc_and_processes(shell):
     expect(b"cat /tmp/union/item", b"first")
     expect(b"@ { rfork N && cat /tmp/union/item }; cat /tmp/union/item", b"base")
     expect(b"unmount /tmp/first /tmp/union && cat /tmp/union/item", b"base")
+    expect(b"mkdir /tmp/ns-base /tmp/ns-alias /tmp/ns-provider; mkdir /tmp/ns-base/sub; "
+           b"echo provider > /tmp/ns-provider/marker; bind /tmp/ns-base /tmp/ns-alias && "
+           b"bind /tmp/ns-provider /tmp/ns-base/sub && cat /tmp/ns-alias/sub/marker", b"provider")
+    expect(b"mkdir /tmp/ns-copy; echo member > /tmp/last/marker; "
+           b"bind /tmp/union /tmp/ns-copy && cat /tmp/ns-copy/marker", b"member")
+    expect(b"mkdir /tmp/ns-dst; bind /tmp/ns-provider /tmp/ns-dst; "
+           b"{ echo forbidden > /tmp/ns-dst/new } || echo create-denied; "
+           b"! test -e /tmp/ns-provider/new && echo no-file-created", b"no-file-created")
+    expect(b"cat /tmp/ns-provider/marker/ || echo trailing-slash-rejected", b"trailing-slash-rejected")
+    expect(b"cat /tmp/ns-provider/marker/. || echo trailing-dot-rejected", b"trailing-dot-rejected")
+    shell.command(b"mkdir /tmp/rc-search; mkdir /tmp/rc-search/nested; "
+                  b"echo 'echo source $0 $1' > /tmp/rc-search/include")
+    expect(b"@ { cdpath=/tmp/rc-search; cd nested && pwd }", b"/tmp/rc-search/nested")
+    expect(b"@ { path=(/bin /tmp/rc-search); . include arg }", b"source include arg")
+    expect(b"rc -c '. /tmp/rc-search/include arg; echo caller $0'", b"caller rc")
+    expect(b"@ { . -i /tmp/rc-search/include arg }", b"% source /tmp/rc-search/include arg")
 
 
 def check_system_files(shell, arch):
@@ -600,7 +637,6 @@ def check_system_files(shell, arch):
         raise RuntimeError(f"ps listed exited commands: {processes!r}")
     expect(b"cd ..; pwd", b"/")
 
-    expect(b"cat /rc/lib/login", b". /rc/bin/termrc")
     expect(b"cat $home/lib/profile", b"path=(. /bin)")
     if any(entry in lines(b"ls /etc") for entry in (b"/etc/profile", b"/etc/profile.d")):
         raise RuntimeError("Unix login profiles were unexpectedly installed")
@@ -660,11 +696,14 @@ def serve_9p(listener, factotum=False, disconnect=False, executables=None, versi
         return struct.pack("<H", len(value)) + value
 
     directories = (b"", b"listing", b"dir-one", b"dir-two", b"list-one", b"list-two", b"list-cancel", b"mount-target")
+    qid_paths = {}
+    next_qid_path = itertools.count(1)
 
     def qid(name):
         kind = 0x80 if name in directories else 0x08 if name == b"@auth" else 0
-        path = 4 + directories.index(name) if name in directories else 2
-        return struct.pack("<BIQ", kind, 0, path)
+        if name not in qid_paths:
+            qid_paths[name] = next(next_qid_path)
+        return struct.pack("<BIQ", kind, 0, qid_paths[name])
 
     def stat(name, content):
         mode = modes.get(name, 0o666)
@@ -678,6 +717,7 @@ def serve_9p(listener, factotum=False, disconnect=False, executables=None, versi
     owners = {}
     files = {b"rpc": bytearray()} if factotum else {
         b"remote": bytearray(b"hello-9p\n"), b"flush": bytearray(b"after-flush\n"),
+        b"cache-test": bytearray(b"a"), b"error-one": b"", b"error-two": b"",
         b"flush-race": bytearray(b"completed\n"), b"listing": bytearray(),
         b"dir-one": b"1", b"dir-two": b"2",
         b"parallel-one": b"1", b"parallel-two": b"2", b"cancel-one": b"1", b"cancel-two": b"2",
@@ -691,6 +731,9 @@ def serve_9p(listener, factotum=False, disconnect=False, executables=None, versi
         b"clone-cancel": b"c", b"remove-cancel": b"", b"remove-kill": b"",
         b"remove-kill-ready": b"r",
         b"list-one": b"one", b"list-two": b"two", b"list-cancel": b"first",
+        b"export-walk": b"w", b"export-stat": b"s", b"export-wstat": b"m", b"export-remove": b"r",
+        b"rename-original": b"data", b"rename-ready": b"y", b"rename-release": b"r",
+        b"rename-commit": b"y", b"rename-unblock": b"r",
     }
     if disconnect:
         files = {b"drop-one": b"", b"drop-two": b""}
@@ -712,6 +755,13 @@ def serve_9p(listener, factotum=False, disconnect=False, executables=None, versi
         (b"authinfo", b"ok " + b"".join(map(string, (b"root", b"test", b"", b"secret")))),
     ))
     rpc_reply = b""
+    cache_reads = 0
+    export_stat_seen = False
+    rename_walk_armed = False
+    rename_walk = None
+    rename_test_done = False
+    rename_commit = None
+    read_errors = {}
     canceled = None
     flushed = set()
     held = {}
@@ -790,7 +840,9 @@ def serve_9p(listener, factotum=False, disconnect=False, executables=None, versi
                 elif kind == 110:
                     fid, newfid, count = struct.unpack_from("<IIH", body)
                     name = body[12:] if count else fids[fid]
-                    if count and (fids[fid] or name not in files):
+                    if count and not fids[fid] and name == b"walk-remote-miss":
+                        reply, payload = 107, string(b"file does not exist")
+                    elif count and (fids[fid] or name not in files):
                         payload = b"\x00\x00"
                     else:
                         fids[newfid] = name
@@ -803,7 +855,7 @@ def serve_9p(listener, factotum=False, disconnect=False, executables=None, versi
                                 walk_pair.clear()
                                 reversed_walks = True
                             continue
-                        if count and name in (b"walk-cancel", b"mount-target") and name not in flushed:
+                        if count and name in (b"walk-cancel", b"mount-target", b"export-walk") and name not in flushed:
                             canceled_fid = newfid
                             canceled = (tag, name, b"")
                             continue
@@ -840,7 +892,7 @@ def serve_9p(listener, factotum=False, disconnect=False, executables=None, versi
                 elif kind == 114:
                     fid, length = struct.unpack_from("<IH", body)
                     name = body[6:6 + length]
-                    if name == b"create-cancel" and name not in flushed:
+                    if name in (b"create-cancel", b"export-create") and name not in flushed:
                         canceled = (tag, name, b"")
                         continue
                     files[name] = bytearray()
@@ -854,6 +906,17 @@ def serve_9p(listener, factotum=False, disconnect=False, executables=None, versi
                     if name == b"chunked" and count > 64:
                         raise RuntimeError(f"request exceeds iounit: {count}")
                     if kind == 116:
+                        if name == b"cache-test":
+                            cache_reads += 1
+                        if name in (b"error-one", b"error-two"):
+                            read_errors[name] = tag
+                            if len(read_errors) == 2:
+                                for failed, request_tag in reversed(read_errors.items()):
+                                    detail = b"first" if failed == b"error-one" else b"second"
+                                    error = string(detail + b" remote read error")
+                                    connection.sendall(struct.pack("<IBH", 7 + len(error), 107, request_tag) + error)
+                                read_errors.clear()
+                            continue
                         if name == b"union-arm":
                             union_armed = True
                         if union_armed and name in (b"", b"union-release"):
@@ -945,6 +1008,24 @@ def serve_9p(listener, factotum=False, disconnect=False, executables=None, versi
                             clunk_tag = None
                             completed_clunks += 1
                             continue
+                        if name == b"rename-ready" and rename_walk is None:
+                            held[name] = tag
+                            continue
+                        if name == b"rename-release":
+                            if rename_walk is None or b"rename-finished" not in files:
+                                raise RuntimeError("rename did not overtake the pending walk")
+                            pending_tag, data = rename_walk
+                            connection.sendall(struct.pack("<IBH", 7 + len(data), 125, pending_tag) + data)
+                            rename_walk = None
+                            rename_test_done = True
+                        if name == b"rename-commit" and rename_commit is None:
+                            held[name] = tag
+                            continue
+                        if name == b"rename-unblock":
+                            if rename_commit is None or b"rename-pendingx" not in files:
+                                raise RuntimeError("queued rename ran before the first rename completed")
+                            connection.sendall(struct.pack("<IBH", 7, 127, rename_commit))
+                            rename_commit = None
                         if name == b"shared-offset":
                             if offset != shared_offset or count != 1:
                                 raise RuntimeError(f"invalid shared fid read: offset={offset}, count={count}")
@@ -1008,7 +1089,7 @@ def serve_9p(listener, factotum=False, disconnect=False, executables=None, versi
                 elif kind in (120, 122):
                     fid = struct.unpack_from("<I", body)[0]
                     name = fids[fid]
-                    if kind == 122 and name == b"remove-cancel" and name not in flushed:
+                    if kind == 122 and name in (b"remove-cancel", b"export-remove") and name not in flushed:
                         canceled_fid = fid
                         canceled = (tag, name, b"")
                         continue
@@ -1032,8 +1113,10 @@ def serve_9p(listener, factotum=False, disconnect=False, executables=None, versi
                     remove_on_clunk.discard(fid)
                     if kind == 122:
                         del files[name]
+                        qid_paths.pop(name, None)
                     elif remove_at_close:
                         files.pop(name, None)
+                        qid_paths.pop(name, None)
                     elif name == b"clunk-hold" and was_opened:
                         if clunk_tag is not None:
                             raise RuntimeError("duplicate clunk while an Rclunk is withheld")
@@ -1043,12 +1126,25 @@ def serve_9p(listener, factotum=False, disconnect=False, executables=None, versi
                         continue
                 elif kind == 124:
                     name = fids[struct.unpack_from("<I", body)[0]]
-                    if name in (b"stat-cancel", b"path-cancel") and name not in flushed:
+                    obstructed = name in (b"stat-cancel", b"path-cancel") or name == b"export-stat" and export_stat_seen
+                    if name == b"export-stat":
+                        export_stat_seen = True
+                    if obstructed and name not in flushed:
                         canceled = (tag, name, b"")
                         continue
                     payload = string(stat(name, files.get(name, b"")))
+                    if name == b"rename-original":
+                        if rename_walk_armed:
+                            rename_walk = (tag, payload)
+                            if (ready := held.pop(b"rename-ready", None)) is not None:
+                                connection.sendall(struct.pack("<IBHIc", 12, 117, ready, 1, b"y"))
+                            continue
+                        rename_walk_armed = True
                 elif kind == 126:
                     name = fids[struct.unpack_from("<I", body)[0]]
+                    if name == b"export-wstat" and name not in flushed:
+                        canceled = (tag, name, b"")
+                        continue
                     mode, _, _, length = struct.unpack_from("<IIIQ", body, 27)
                     if mode != 0xFFFFFFFF:
                         modes[name] = mode
@@ -1061,10 +1157,28 @@ def serve_9p(listener, factotum=False, disconnect=False, executables=None, versi
                         offset += 2
                         fields.append(body[offset:offset + count])
                         offset += count
-                    _, owner, group, _ = fields
+                    renamed, owner, group, _ = fields
                     if owner or group:
                         old_owner, old_group = owners.get(name, (b"alice", b"staff"))
                         owners[name] = (owner or old_owner, group or old_group)
+                    if renamed and renamed != name:
+                        if renamed in files:
+                            raise RuntimeError(f"rename target already exists: {renamed!r}")
+                        files[renamed] = files.pop(name)
+                        qid_paths[renamed] = qid_paths.pop(name)
+                        for attributes in (owners, modes):
+                            if name in attributes:
+                                attributes[renamed] = attributes.pop(name)
+                        for fid, current in fids.items():
+                            if current == name:
+                                fids[fid] = renamed
+                        if renamed == b"rename-pendingx":
+                            rename_commit = tag
+                            if (ready := held.pop(b"rename-commit", None)) is not None:
+                                connection.sendall(struct.pack("<IBHIc", 12, 117, ready, 1, b"y"))
+                            continue
+                        if renamed == b"rename-discardx":
+                            raise RuntimeError("a flushed queued rename reached the file server")
                 else:
                     raise RuntimeError(f"unexpected 9P request {kind}")
                 if kind in (124, 126):
@@ -1089,14 +1203,18 @@ def serve_9p(listener, factotum=False, disconnect=False, executables=None, versi
         required.update({102, 108, 114, 118, 122, 124, 126})
     if (disconnect or fids or not required.issubset(requests) or full_mount
             and (not reversed_requests or not reversed_directories or not reversed_lists or held or not reversed_writes or writes
+                 or cache_reads != 2 or read_errors
                  or not reversed_opens or open_pair or open_flush_tag is not None
                  or not reversed_walks or walk_pair or canceled_fid is not None or not union_overlapped
-                 or reversed_metadata != metadata.keys() or any(metadata.values()) or completed_clunks != 2
-                 or shared_offset != 2 or modes.get(b"metadata-two") != 0o640 or modes.get(b"path-two") != 0o620
+                 or reversed_metadata != metadata.keys() or any(metadata.values()) or completed_clunks != 4
+                 or shared_offset != 2 or not rename_test_done or rename_walk is not None
+                 or rename_commit is not None or b"rename-complete" not in files
+                 or modes.get(b"metadata-two") != 0o640 or modes.get(b"path-two") != 0o620
                  or modes.get(b"new") != 0o600 or owners.get(b"new") != (b"glenda", b"users")
                  or flushed != {b"flush", b"flush-race", b"listing", b"cancel-one", b"killed", b"stat-cancel",
                                 b"path-cancel", b"list-cancel", b"open-cancel", b"open-kill", b"walk-cancel",
-                                b"clone-cancel", b"create-cancel", b"remove-cancel", b"remove-kill", b"mount-target"})):
+                                b"clone-cancel", b"create-cancel", b"remove-cancel", b"remove-kill", b"mount-target",
+                                b"export-walk", b"export-stat", b"export-wstat", b"export-remove", b"export-create"})):
         raise RuntimeError(f"incomplete 9P exchange, live fids {fids}, requests {requests}")
 
 
@@ -1331,7 +1449,7 @@ def check_native_abi(shell, arch, upstream_echo=None, upstream_utilities=None, c
         peer = workers.submit(serve_9p, listener, executables=files)
         version_peer = None
         try:
-            expect_line(shell, b"mkdir /tmp/native; mount -n smokeaout /tmp/native && echo mounted", b"mounted")
+            expect_line(shell, b"mkdir /tmp/native; mount -cn smokeaout /tmp/native && echo mounted", b"mounted")
             expect_line(shell, b"echo abc > /tmp/native-local && echo prepared", b"prepared")
             if target == "x86_64":
                 expect_line(shell, b"touch /tmp/native-alias && bind /tmp/native/native-data /tmp/native-alias "
@@ -1398,6 +1516,20 @@ def check_9p_mount(shell):
     def expect(command, expected, timeout=25):
         expect_line(shell, command, expected, timeout)
 
+    expect(b"mkdir /tmp/ns-source /tmp/ns-target /tmp/ns-parent; "
+           b"echo ns-binds > /tmp/ns-source/proof; bind /tmp/ns-source /tmp/ns-parent; "
+           b"printf '%s\\n' 'bind ''/tmp/ns-source'' /tmp/ns-target' 'cd /tmp/ns-target' > /tmp/ns-include; "
+           b"printf '%s\\n' '. /tmp/ns-include' > /tmp/ns-rules; "
+           b"newns -n /tmp/ns-rules cat /tmp/ns-target/proof", b"ns-binds")
+    expect(b"newns -n /tmp/ns-rules rc -c 'pwd; test -e /tmp/ns-parent/proof || echo inherited-bind-cleared'",
+           b"inherited-bind-cleared")
+    expect(b"newns -ad -n /tmp/ns-rules cat /tmp/ns-parent/proof", b"ns-binds")
+    expect(b"test -e /tmp/ns-target/proof || echo parent-namespace-unchanged", b"parent-namespace-unchanged")
+    expect(b"auth/newns rc -c 'test -e /env/home && pwd'", b"/usr/root")
+    expect(b"printf '%s\\n' 'cd $home' > /tmp/ns-rules; newns -n /tmp/ns-rules pwd", b"/usr/root")
+    expect(b"printf '%s\\n' '. /tmp/ns-rules' > /tmp/ns-rules; "
+           b"newns -n /tmp/ns-rules true || echo recursive-namespace-rejected", b"recursive-namespace-rejected")
+
     with socket.socket() as listener, socket.socket() as agent, ThreadPoolExecutor(max_workers=2) as workers:
         publish_tcp(shell, listen_local(agent), b"smokefactotum")
         factotum = workers.submit(serve_9p, agent, True)
@@ -1416,7 +1548,12 @@ def check_9p_mount(shell):
         publish_tcp(shell, listen_local(listener), b"smoke9p")
         expect(b"chmod 600 /srv/smoke9p && ls -l /srv/smoke9p", b"-600 0 /srv/smoke9p")
         peer = workers.submit(serve_9p, listener)
-        expect(b"mkdir /tmp/mnt9p; mount -k 'user=root' smoke9p /tmp/mnt9p test-tree && ls /tmp/mnt9p", b"/tmp/mnt9p/remote")
+        expect(b"mkdir /tmp/mnt9p; mount -cCk 'user=root' smoke9p /tmp/mnt9p test-tree && ls /tmp/mnt9p", b"/tmp/mnt9p/remote")
+        expect(b"/bin/aux/procsmoke mount-cache", b"mount-cache-ok")
+        expect(b"/bin/aux/procsmoke mount-errors", b"mount-errors-ok")
+        expect(b"mkdir /tmp/fallback9p; echo fallback > /tmp/fallback9p/walk-remote-miss; "
+               b"bind -a /tmp/fallback9p /tmp/mnt9p && cat /tmp/mnt9p/walk-remote-miss", b"fallback")
+        expect(b"unmount /tmp/fallback9p /tmp/mnt9p && echo fallback-unmounted", b"fallback-unmounted")
         expect(b"cat /tmp/mnt9p/remote", b"hello-9p")
         expect(b"@ { cd /tmp/mnt9p && cat remote }", b"hello-9p")
         expect(b"touch /tmp/remotebind; bind /tmp/mnt9p/remote /tmp/remotebind && cat /tmp/remotebind", b"hello-9p")
@@ -1424,6 +1561,7 @@ def check_9p_mount(shell):
         expect(b"echo /tmp/mnt9p/remot*", b"/tmp/mnt9p/remote")
         expect(b"/bin/aux/procsmoke mount-io", b"mount-io-ok")
         expect(b"touch /tmp/clone-cancel; /bin/aux/procsmoke mount-mutations", b"mount-mutations-ok")
+        expect(b"/bin/aux/procsmoke exportfs-mount", b"exportfs-mount-ok")
         expect(b"/bin/aux/procsmoke mount-parallel", b"mount-parallel-ok")
         expect(b"mkdir /tmp/local9p; touch /tmp/local9p/local; bind -b /tmp/local9p /tmp/mnt9p && "
                b"/bin/aux/procsmoke mount-union", b"mount-union-ok")
@@ -1446,7 +1584,7 @@ def check_9p_mount(shell):
         peer.result(timeout=10)
 
 
-def relay_factotum(listener, endpoint, log):
+def relay_factotum(listener, endpoint, log, service=b"factotum"):
     with listener.accept()[0] as guest, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as host, \
             selectors.DefaultSelector() as selector:
         host.connect(str(endpoint))
@@ -1457,7 +1595,7 @@ def relay_factotum(listener, endpoint, log):
         while selector.get_map():
             events = selector.select(90)
             if not events:
-                raise RuntimeError("factotum relay timed out")
+                    raise RuntimeError(f"{service.decode()} relay timed out")
             for key, _ in events:
                 data = key.fileobj.recv(8192)
                 if data:
@@ -1467,13 +1605,13 @@ def relay_factotum(listener, endpoint, log):
                     while len(frames) >= 7:
                         size, kind, tag = struct.unpack_from("<IBH", frames)
                         if not 7 <= size <= 1024 * 1024:
-                            raise RuntimeError("invalid frame on factotum relay")
+                            raise RuntimeError(f"invalid frame on {service.decode()} relay")
                         if size > len(frames):
                             break
-                        log.write(f"factotum 9P type={kind} tag={tag} size={size}\n".encode())
+                        log.write(service + f" 9P type={kind} tag={tag} size={size}\n".encode())
                         if kind == 107:
-                            log.write(b"factotum 9P error: " + frames[9:size] + b"\n")
-                        elif kind == 117 and frames[11:size].startswith(b"error "):
+                            log.write(service + b" 9P error: " + frames[9:size] + b"\n")
+                        elif service == b"factotum" and kind == 117 and frames[11:size].startswith(b"error "):
                             log.write(b"factotum RPC error: " + frames[17:size] + b"\n")
                         del frames[:size]
                 else:
@@ -1481,7 +1619,7 @@ def relay_factotum(listener, endpoint, log):
                     key.data.shutdown(socket.SHUT_WR)
 
 
-def format_venti(binaries, environment, directory, log):
+def format_venti(binaries, environment, directory, log, arena_v4=False):
     arena = directory / "venti.arena"
     index = directory / "venti.index"
     config = directory / "venti.conf"
@@ -1489,11 +1627,30 @@ def format_venti(binaries, environment, directory, log):
         with path.open("wb") as image:
             image.truncate(size * 1024 * 1024)
     config.write_text(f"index smoke\narenas {arena}\nisect {index}\n")
-    for command in (("fmtarenas", "-a", "16m", "smoke", arena),
-                    ("fmtisect", "smoke", index), ("fmtindex", config)):
+    for command in (("fmtarenas", *(["-4"] if arena_v4 else []), "-a", "16m", "smoke", arena),
+                    ("fmtisect", *(["-1"] if arena_v4 else []), "smoke", index), ("fmtindex", config)):
         subprocess.run([binaries / "venti" / command[0], *command[1:]], env=environment,
                        stdout=log, stderr=log, timeout=20, check=True)
     return config
+
+
+@contextmanager
+def rust_venti_server(binary, arena, log, readonly=False, indexes=()):
+    argv = [binary, *(["-r"] if readonly else []), "127.0.0.1:0", arena, *indexes]
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=log) as server:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(server.stdout, selectors.EVENT_READ)
+                if not selector.select(15):
+                    raise RuntimeError("Rust Venti did not announce its address")
+            address = server.stdout.readline().strip()
+            match = re.fullmatch(rb"127\.0\.0\.1:([0-9]+)", address)
+            if match is None:
+                raise RuntimeError(f"Rust Venti returned an invalid address: {address!r}")
+            yield f"tcp!127.0.0.1!{match[1].decode()}", None
+        finally:
+            server.kill()
+            server.wait(timeout=5)
 
 
 @contextmanager
@@ -1534,6 +1691,8 @@ def venti_server(binaries, environment, config, log, readonly=False):
 def sync_venti(binaries, environment, address, http_port, log):
     subprocess.run([binaries / "venti/sync", "-h", address], env=environment,
                    stdout=log, stderr=log, timeout=20, check=True)
+    if http_port is None:
+        return
     requests = (("/set?name=l0quantum&value=0", b"l0quantum = 0"),
                 ("/flushicache", b"flushed icache"), ("/flushdcache", b"flushed dcache"))
     for endpoint, expected in requests:
@@ -1546,6 +1705,186 @@ def sync_venti(binaries, environment, address, http_port, log):
                 raise RuntimeError(f"Venti {endpoint} failed: {response.status} {result!r}")
         finally:
             http.close()
+
+
+def check_venti_arena_migration(binaries, environment, directory, rust_venti, log):
+    blocks = ((b"Plan 9 Venti arena migration\n" * 320)[:8192],
+              b"".join(sha256(index.to_bytes(2, "big")).digest() for index in range(256)))
+    scores = [sha1(block).hexdigest() for block in blocks]
+
+    def read_block(address, block, score):
+        result = subprocess.run([binaries / "venti/read", "-h", address, "-t", "0", score],
+                                stdout=subprocess.PIPE, stderr=log, env=environment, timeout=20, check=True)
+        if result.stdout != block:
+            raise RuntimeError(f"Venti returned different data for {score}")
+
+    def write_block(address, block, score):
+        result = subprocess.run([binaries / "venti/write", "-h", address], input=block,
+                                stdout=subprocess.PIPE, stderr=log, env=environment, timeout=20, check=True)
+        if result.stdout.strip() != score.encode():
+            raise RuntimeError(f"Venti returned the wrong score: {result.stdout!r}")
+
+    def check_arena(arena):
+        with rust_venti_server(rust_venti, arena, log, readonly=True) as (address, _):
+            for block, score in zip(blocks, scores):
+                read_block(address, block, score)
+
+    def clear_index_bucket(path, score, total_buckets=None):
+        with path.open("r+b") as image:
+            image.seek(256 * 1024 + 136)
+            block_bytes, block_base, _, start, stop = struct.unpack(">5I", image.read(20))
+            buckets = total_buckets or stop
+            divisor = ((1 << 32) + buckets - 1) // buckets
+            bucket = int(score[:8], 16) // divisor
+            if not start <= bucket < stop:
+                raise RuntimeError("test score is outside the chosen Venti index section")
+            image.seek(block_base + (bucket - start) * block_bytes)
+            image.write(b"\0\0")
+
+    appended = b"Rust Venti native arena append\n" * 113
+    appended_score = sha1(appended).hexdigest()
+
+    for version in (4, 5):
+        legacy = directory / f"legacy-venti-v{version}"
+        legacy.mkdir()
+        config = format_venti(binaries, environment, legacy, log, arena_v4=(version == 4))
+        with venti_server(binaries, environment, config, log) as (address, http_port):
+            for block, score in zip(blocks, scores):
+                write_block(address, block, score)
+            sync_venti(binaries, environment, address, http_port, log)
+        partition = legacy / "venti.arena"
+        check_arena(partition)
+        subprocess.run([rust_venti, "index-check", partition, legacy / "venti.index"],
+                       stdout=log, stderr=log, timeout=20, check=True)
+
+        standalone = legacy / "standalone.arena"
+        with partition.open("rb") as source, standalone.open("wb") as target:
+            source.seek(256 * 1024)
+            _, _, block_size, _ = struct.unpack(">4I", source.read(16))
+            source.seek(((256 * 1024 + 512 + block_size - 1) // block_size) * block_size)
+            source.readline()
+            _, first, end = source.readline().split()
+            start = int(first)
+            source.seek(start)
+            target.write(source.read(int(end) - start))
+        check_arena(standalone)
+        trailer = int(end) - start - block_size
+        with standalone.open("rb") as image:
+            image.seek(trailer)
+            previous = image.read(block_size)
+        with rust_venti_server(rust_venti, standalone, log) as (address, _):
+            write_block(address, appended, appended_score)
+            write_block(address, appended, appended_score)
+        used_offset = 88 if version == 4 else 92
+        old_used = struct.unpack_from(">Q", previous, used_offset + (26 if previous[used_offset + 17] else 0))[0]
+        with standalone.open("rb") as image:
+            image.seek(block_size + old_used)
+            header = image.read(38)
+        stored, original = struct.unpack_from(">HH", header, 5)
+        if header[29] != 2 or not 0 < stored < original == len(appended):
+            raise RuntimeError("Rust Venti did not write a Whack-compressed native clump")
+        with standalone.open("r+b") as image:
+            image.seek(trailer)
+            image.write(previous)
+            image.flush()
+            os.fsync(image.fileno())
+        with rust_venti_server(rust_venti, standalone, log) as (address, _):
+            read_block(address, appended, appended_score)
+        with rust_venti_server(rust_venti, standalone, log, readonly=True) as (address, _):
+            read_block(address, appended, appended_score)
+
+        with rust_venti_server(rust_venti, partition, log) as (address, _):
+            write_block(address, appended, appended_score)
+        with venti_server(binaries, environment, config, log) as (address, http_port):
+            read_block(address, appended, appended_score)
+            sync_venti(binaries, environment, address, http_port, log)
+        with venti_server(binaries, environment, config, log, readonly=True) as (address, _):
+            read_block(address, appended, appended_score)
+            for block, score in zip(blocks, scores):
+                read_block(address, block, score)
+        log.write(f"Rust Venti v{version} Whack append, interrupted publication recovery, and plan9port index replay passed\n".encode())
+
+        formatted = directory / f"rust-venti-v{version}"
+        formatted.mkdir()
+        new_arena = formatted / "venti.arena"
+        new_index = formatted / "venti.index"
+        new_config = formatted / "venti.conf"
+        command = [rust_venti, "format", *(["-4"] if version == 4 else []),
+                   new_arena, "rust", "8192", str(1024 * 1024), "2"]
+        subprocess.run(command, stdout=log, stderr=log, timeout=20, check=True)
+        with rust_venti_server(rust_venti, new_arena, log) as (address, _):
+            write_block(address, blocks[0], scores[0])
+        if subprocess.run(command, stdout=log, stderr=log, timeout=20).returncode == 0:
+            raise RuntimeError("Rust arena formatter replaced an existing partition")
+        build_index = [rust_venti, "index-build", new_arena, new_index, "rust", str(16 * 1024 * 1024)]
+        check_index = [rust_venti, "index-check", new_arena, new_index]
+        subprocess.run(build_index, stdout=log, stderr=log, timeout=20, check=True)
+        subprocess.run(check_index, stdout=log, stderr=log, timeout=20, check=True)
+        if subprocess.run(build_index, stdout=log, stderr=log, timeout=20).returncode == 0:
+            raise RuntimeError("Rust index builder replaced an existing partition")
+        new_config.write_text(f"index rust\narenas {new_arena}\nisect {new_index}\n")
+        with venti_server(binaries, environment, new_config, log) as (address, http_port):
+            read_block(address, blocks[0], scores[0])
+            write_block(address, blocks[1], scores[1])
+            sync_venti(binaries, environment, address, http_port, log)
+        check_arena(new_arena)
+        subprocess.run(check_index, stdout=log, stderr=log, timeout=20, check=True)
+        clear_index_bucket(new_index, scores[0])
+        if subprocess.run(check_index, stdout=log, stderr=log, timeout=20).returncode == 0:
+            raise RuntimeError("Rust index checker accepted an index with a missing entry")
+        with rust_venti_server(rust_venti, new_arena, log, indexes=(new_index,)) as (address, _):
+            read_block(address, blocks[0], scores[0])
+            read_block(address, blocks[1], scores[1])
+            write_block(address, appended, appended_score)
+        subprocess.run(check_index, stdout=log, stderr=log, timeout=20, check=True)
+        with rust_venti_server(rust_venti, new_arena, log, readonly=True, indexes=(new_index,)) as (address, _):
+            read_block(address, appended, appended_score)
+        with venti_server(binaries, environment, new_config, log, readonly=True) as (address, _):
+            read_block(address, appended, appended_score)
+        log.write(f"Rust Venti v{version} online index append, replay and plan9port read passed\n".encode())
+
+    multi = directory / "rust-venti-index-sections"
+    multi.mkdir()
+    arena = multi / "venti.arena"
+    config = multi / "venti.conf"
+    indexes = [multi / f"venti.index-{section}" for section in range(2)]
+    subprocess.run([rust_venti, "format", arena, "sectest", "8192", str(1024 * 1024), "2"],
+                   stdout=log, stderr=log, timeout=20, check=True)
+    config.write_text(f"index sectest\narenas {arena}\n" + "".join(f"isect {path}\n" for path in indexes))
+    for section, path in enumerate(indexes):
+        with path.open("wb") as image:
+            image.truncate(4 * 1024 * 1024)
+        options = ["-1"] if section == 0 else []
+        subprocess.run([binaries / "venti/fmtisect", *options, f"sect{section}", path],
+                       stdout=log, stderr=log, env=environment, timeout=20, check=True)
+    subprocess.run([binaries / "venti/fmtindex", config],
+                   stdout=log, stderr=log, env=environment, timeout=20, check=True)
+    fixtures = {}
+    for index in range(32):
+        block = f"native Venti index sections {index}".encode()
+        score = sha1(block).hexdigest()
+        fixtures.setdefault(int(score[0], 16) // 8, (block, score))
+    if len(fixtures) != 2:
+        raise RuntimeError("failed to generate scores for both Venti index sections")
+    with rust_venti_server(rust_venti, arena, log, indexes=indexes[::-1]) as (address, _):
+        for block, score in fixtures.values():
+            write_block(address, block, score)
+            write_block(address, block, score)
+    subprocess.run([rust_venti, "index-check", arena, *indexes], stdout=log, stderr=log, timeout=20, check=True)
+    with rust_venti_server(rust_venti, arena, log, readonly=True, indexes=indexes) as (address, _):
+        for block, score in fixtures.values():
+            read_block(address, block, score)
+    with venti_server(binaries, environment, config, log, readonly=True) as (address, _):
+        for block, score in fixtures.values():
+            read_block(address, block, score)
+    log.write(b"Rust Venti online write and reopen passed with plan9port version 1 and 2 index sections\n")
+
+    destination = directory / "migrated.arena"
+    with rust_venti_server(rust_venti, destination, log) as (address, _):
+        subprocess.run([binaries / "venti/wrarena", "-h", address, partition],
+                       stdout=log, stderr=log, env=environment, timeout=30, check=True)
+    check_arena(destination)
+    log.write(b"native Venti arena migration preserved the blocks and scores after a read-only restart\n")
 
 
 @contextmanager
@@ -1611,17 +1950,37 @@ def fossil_console(binaries, environment, disk, venti_address, log):
         os.close(slave)
 
 
-def check_fossil_recovery(shell, binaries, environment, disk, venti_address, log):
+def fossil_read(program, image, path, log, address=None, command="cat"):
+    venti = ["--venti", address] if address else []
+    return subprocess.check_output([program, image, *venti, command, path], stderr=log, timeout=30)
+
+
+def check_fossil_recovery(shell, binaries, environment, disk, venti_address, log, rust_fossil):
     with fossil_console(binaries, environment, disk, venti_address, log) as (port, console, _):
         publish_tcp(shell, port, b"fossil")
         expect_line(shell, b"mount -n fossil /tmp/fossil || echo auth-required", b"auth-required")
-        expect_line(shell, b"mount -k 'user=root' fossil /tmp/fossil && "
+        namespace_command = (b"printf '%s\\n' 'mount -c /srv/fossil /tmp/fossil' > /tmp/fossil.ns; "
+                             b"auth/newns -d -n /tmp/fossil.ns rc -c "
+                             b"'echo namespaced > /tmp/fossil/ns && cat /tmp/fossil/ns'")
+        output = shell.command(namespace_command).partition(b"\n")[2]
+        if b"namespaced" not in output.splitlines() or re.search(rb"^newns: .*failed", output, re.M):
+            raise RuntimeError(f"authenticated namespace mount failed: {output!r}")
+        expect_line(shell, b"test -e /tmp/fossil/ns || echo mount-isolated", b"mount-isolated")
+        expect_line(shell, b"mount -ck 'user=root' fossil /tmp/fossil && "
                     b"echo before > /tmp/fossil/version && cat /tmp/fossil/version", b"before")
+        expect_line(shell, b"cat /tmp/fossil/ns", b"namespaced")
         expect_line(shell, b"/bin/aux/procsmoke crash-snapshot && cp /tmp/procsmoke.snap /tmp/fossil/crash.snap && "
                     b"chmod 600 /tmp/fossil/crash.snap && "
                     b"cmp /tmp/procsmoke.snap /tmp/fossil/crash.snap && echo crash-snapshot-copied",
                     b"crash-snapshot-copied", timeout=90)
+        if rust_fossil:
+            expect_line(shell, b"cp /tmp/procsmoke.snap /tmp/fossil/public.snap && "
+                        b"chmod 644 /tmp/fossil/public.snap && echo fossil-public-copy", b"fossil-public-copy")
+        console(b"fsys main sync", rb"main sync: wrote [0-9]+ blocks")
         console(b"fsys main snap -s /active -d /snapshot/smoke")
+        expect_line(shell, b"mount -k 'user=root' fossil /tmp/snapshot main/snapshot && "
+                    b"cmp /tmp/procsmoke.snap /tmp/snapshot/smoke/crash.snap && "
+                    b"unmount /tmp/snapshot && echo crash-snapshot-created", b"crash-snapshot-created", timeout=90)
         expect_line(shell, b"echo after > /tmp/fossil/version && cat /tmp/fossil/version", b"after")
         console(b"fsys main sync", rb"main sync: wrote [0-9]+ blocks")
         expect_line(shell, b"mkdir /tmp/fossil/in-flight && echo pending > /tmp/fossil/in-flight/draft && "
@@ -1631,7 +1990,7 @@ def check_fossil_recovery(shell, binaries, environment, disk, venti_address, log
     expect_line(shell, b"unmount /tmp/fossil && rm /srv/fossil && echo disconnected", b"disconnected")
     with fossil_console(binaries, environment, disk, venti_address, log) as (port, console, wait_output):
         publish_tcp(shell, port, b"fossil")
-        expect_line(shell, b"mount -k 'user=root' fossil /tmp/fossil && cat /tmp/fossil/version", b"after")
+        expect_line(shell, b"mount -ck 'user=root' fossil /tmp/fossil && cat /tmp/fossil/version", b"after")
         expect_line(shell, b"mount -k 'user=root' fossil /tmp/snapshot main/snapshot && "
                     b"cat /tmp/snapshot/smoke/version", b"before")
         expect_line(shell, b"cmp /tmp/procsmoke.snap /tmp/fossil/crash.snap && "
@@ -1642,18 +2001,51 @@ def check_fossil_recovery(shell, binaries, environment, disk, venti_address, log
         expect_line(shell, b"echo writable > /tmp/fossil/recovered && cat /tmp/fossil/recovered", b"writable")
         expect_line(shell, b"unmount /tmp/snapshot && unmount /tmp/fossil && rm /srv/fossil && "
                     b"echo filesystem-cleanup", b"filesystem-cleanup")
+        snapshot = rust_score = None
+        if rust_fossil:
+            console(b"fsys main sync", rb"main sync: wrote [0-9]+ blocks")
+            copy = disk.with_suffix(".synced")
+            console(b"fsys main halt")
+            try:
+                shutil.copyfile(disk, copy)
+            finally:
+                console(b"fsys main unhalt")
+            try:
+                if b"active/" not in fossil_read(rust_fossil, copy, "/", log, command="ls").splitlines():
+                    raise RuntimeError("Rust Fossil could not list the native image root")
+                if (fossil_read(rust_fossil, copy, "/active/version", log) != b"after\n" or
+                        fossil_read(rust_fossil, copy, "/snapshot/smoke/version", log) != b"before\n"):
+                    raise RuntimeError("Rust Fossil could not distinguish the active tree from its snapshot")
+                snapshot = fossil_read(rust_fossil, copy, "/active/crash.snap", log)
+                if len(snapshot) <= 8192 or snapshot != fossil_read(rust_fossil, copy, "/snapshot/smoke/crash.snap", log):
+                    raise RuntimeError("Rust Fossil did not recover the native multi-block snapshot")
+                log.write(b"Rust Fossil read native active and snapshot trees from disk\n")
+                check_rust_fossil_9p(shell, binaries, environment, rust_fossil, copy, venti_address, snapshot, log)
+                output = subprocess.check_output(
+                    [rust_fossil, copy, "--venti", venti_address, "archive"], stderr=log, timeout=60)
+            finally:
+                copy.unlink()
+            match = re.fullmatch(rb"vac:([0-9a-f]{40})\n", output)
+            if not match:
+                raise RuntimeError(f"Rust Fossil did not publish a valid VAC score: {output!r}")
+            rust_score = match[1].decode()
+            log.write(b"Rust Fossil published " + output)
         score_pattern = rb"archive vac:([0-9a-f]{40})"
         archive = console(b"fsys main snap -a", rb"(?:" + score_pattern + rb")?")
         if archive[1] is None:
             _, archive = wait_output(score_pattern + rb"\r?\n", timeout=60)
-        return archive[1].decode()
+        return archive[1].decode(), snapshot, rust_score
 
 
-def check_venti_restore(shell, binaries, environment, restored, venti_address, score, log):
-    with restored.open("xb") as image:
-        image.truncate(64 * 1024 * 1024)
-    subprocess.run([binaries / "fossil/flfmt", "-y", "-h", venti_address, "-v", score, restored],
-                   env=environment, stdout=log, stderr=log, timeout=25, check=True)
+def check_venti_restore(shell, binaries, environment, restored, venti_address, score, log, rust_fossil):
+    if rust_fossil:
+        subprocess.run([rust_fossil, restored, "--venti", venti_address, "restore", str(64 * 1024 * 1024), score],
+                       stdout=log, stderr=log, timeout=25, check=True)
+    else:
+        with restored.open("xb") as image:
+            image.truncate(64 * 1024 * 1024)
+        subprocess.run([binaries / "fossil/flfmt", "-y", "-h", venti_address, "-v", score, restored],
+                       env=environment, stdout=log, stderr=log, timeout=25, check=True)
     with fossil_console(binaries, environment, restored, venti_address, log) as (port, _, _):
         publish_tcp(shell, port, b"fossil")
         expect_line(shell, b"mount -k 'user=root' fossil /tmp/fossil && echo venti-restored", b"venti-restored")
@@ -1663,6 +2055,53 @@ def check_venti_restore(shell, binaries, environment, restored, venti_address, s
                     b"crash-snapshot-restored", timeout=90)
         expect_line(shell, b"unmount /tmp/fossil && rm /srv/fossil /tmp/procsmoke.snap && echo archive-cleanup",
                     b"archive-cleanup")
+
+
+def check_rust_fossil_9p(shell, binaries, environment, program, image, address, snapshot, log, cold=False):
+    with subprocess.Popen([program, image, "--venti", address, "serve", "127.0.0.1:0"],
+                          stdout=subprocess.PIPE, stderr=log) as server:
+        try:
+            with selectors.DefaultSelector() as ready:
+                ready.register(server.stdout, selectors.EVENT_READ)
+                if not ready.select(10):
+                    raise RuntimeError("Rust Fossil did not publish its 9P address")
+            endpoint = re.fullmatch(rb"127\.0\.0\.1:([0-9]+)\n", server.stdout.readline())
+            if not endpoint:
+                raise RuntimeError("invalid Rust Fossil 9P address")
+            port = int(endpoint[1])
+            log.write(f"Rust Fossil serving {image.name} on TCP port {port}\n".encode())
+            command = [binaries / "9p", "-n", "-a", f"tcp!127.0.0.1!{port}"]
+            if not cold:
+                command.extend(["-A", "main/snapshot/smoke"])
+            if subprocess.check_output([*command, "read", "public.snap"], env=environment,
+                                       stderr=log, timeout=25) != snapshot:
+                raise RuntimeError("plan9port received incorrect multi-block data from Rust Fossil")
+            private = subprocess.run([*command, "read", "crash.snap"], env=environment,
+                                     stdout=subprocess.PIPE, stderr=log, timeout=10, check=False)
+            if private.returncode == 0 or private.stdout:
+                raise RuntimeError("Rust Fossil exposed a private file to an anonymous client")
+
+            publish_tcp(shell, port, b"rustfossil")
+            try:
+                if cold:
+                    mount = b"mount -n rustfossil /tmp/fossil"
+                    expect_line(shell, mount + b" && cat /tmp/fossil/version", b"after")
+                    expect_line(shell, b"cmp /tmp/procsmoke.snap /tmp/fossil/public.snap && echo rust-fossil-venti",
+                                b"rust-fossil-venti")
+                else:
+                    mount = b"mount -n rustfossil /tmp/fossil main/snapshot/smoke"
+                    expect_line(shell, mount + b" && cat /tmp/fossil/version", b"before")
+                    expect_line(shell, b"ls /tmp/fossil && cmp /tmp/procsmoke.snap /tmp/fossil/public.snap && "
+                                b"echo rust-fossil-snapshot", b"rust-fossil-snapshot")
+                expect_line(shell, b"echo forbidden >/tmp/fossil/version || echo rust-fossil-read-only",
+                            b"rust-fossil-read-only")
+                expect_line(shell, b"test -e /tmp/fossil/crash.snap && cat /tmp/fossil/crash.snap >/dev/null || "
+                            b"echo rust-fossil-private", b"rust-fossil-private")
+            finally:
+                shell.command(b"unmount /tmp/fossil; rm /srv/rustfossil")
+        finally:
+            server.terminate()
+            server.wait(timeout=5)
 
 
 @contextmanager
@@ -1691,54 +2130,479 @@ def native_factotum(binaries, environment, address, key, log):
 
 
 @contextmanager
-def mount_factotum(shell, endpoint, log):
+def mount_factotum(shell, endpoint, log, service=b"nativefactotum", mountpoint=b"/mnt/factotum"):
     with socket.socket() as relay, ThreadPoolExecutor(max_workers=1) as worker:
         port = listen_local(relay)
         future = worker.submit(relay_factotum, relay, endpoint, log)
         try:
-            publish_tcp(shell, port, b"nativefactotum")
-            expect_line(shell, b"mkdir /mnt/factotum; "
-                        b"mount -n nativefactotum /mnt/factotum && echo agent-ready", b"agent-ready")
+            publish_tcp(shell, port, service)
+            expect_line(shell, b"mkdir " + mountpoint + b"; mount -n " + service + b" " + mountpoint
+                        + b" && echo agent-ready", b"agent-ready")
             yield
         finally:
-            shell.command(b"unmount /mnt/factotum; rm /srv/nativefactotum")
+            shell.command(b"unmount " + mountpoint + b"; rm /srv/" + service)
         future.result(timeout=10)
 
 
-def ticket_relay(listener, server_port, enabled, finished, observed, log):
+@contextmanager
+def rust_factotum(binary, directory, domain, password, log, *, user="root", server=False,
+                  ticket_server=None, protocol="p9sk1"):
+    endpoint = directory / ("factotum" if server else "rust-factotum")
+    keys = directory / "rust-factotum.keys"
+    derive = [binary.with_name("authsrv"), "key"]
+    if protocol == "dp9ik":
+        derive.append(protocol)
+    encoded = subprocess.run(derive, input=(password + "\n").encode(),
+                             capture_output=True, check=True, timeout=5).stdout
+    with os.fdopen(os.open(keys, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as output:
+        output.write(user.encode() + b" " + encoded)
+    command = [binary]
+    if server:
+        command.append("--server")
+    command.extend((endpoint, domain, user, keys))
+    if ticket_server is not None:
+        command.append(f"127.0.0.1:{ticket_server}")
+    with subprocess.Popen(command, stdout=log, stderr=log) as agent:
+        try:
+            deadline = time.monotonic() + 5
+            while not endpoint.is_socket():
+                if agent.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("Rust factotum did not publish its socket")
+                time.sleep(0.05)
+            yield endpoint
+        finally:
+            agent.kill()
+            agent.wait(timeout=5)
+
+
+def check_aan_reconnect(shell):
+    def receive(connection):
+        def exact(length):
+            output = bytearray()
+            while len(output) < length:
+                chunk = connection.recv(length - len(output))
+                if not chunk:
+                    raise RuntimeError("AAN closed in the middle of a frame")
+                output.extend(chunk)
+            return output
+
+        length, sequence, ack = struct.unpack("<III", exact(12))
+        return sequence, ack, exact(length)
+
+    def send(connection, sequence, ack, data):
+        connection.sendall(struct.pack("<III", len(data), sequence, ack) + data)
+
+    def peer(listener):
+        connection, _ = listener.accept()
+        with connection:
+            connection.settimeout(15)
+            if receive(connection) != (0, 0, b"aan-outbound"):
+                raise RuntimeError("invalid initial AAN data")
+            send(connection, 0, 0, b"aan-initial\n")
+            if receive(connection) != (0xFFFFFFFF, 1, b""):
+                raise RuntimeError("AAN heartbeat did not acknowledge delivered data")
+        connection, _ = listener.accept()
+        with connection:
+            connection.settimeout(15)
+            if receive(connection) != (0, 1, b"aan-outbound"):
+                raise RuntimeError("AAN failed to replay unacknowledged data")
+            send(connection, 0, 1, b"aan-initial\n")
+            send(connection, 1, 1, b"aan-after-reconnect\n")
+            if receive(connection) != (0xFFFFFFFF, 2, b""):
+                raise RuntimeError("AAN did not acknowledge the post-reconnect frame")
+            send(connection, 2, 1, b"")
+
+    def one_way_peer(listener):
+        connection, _ = listener.accept()
+        with connection:
+            connection.settimeout(5)
+            for start in range(0, 24, 10):
+                sequences = range(start, min(start + 10, 24))
+                for sequence in sequences:
+                    send(connection, sequence, 0, f"aan-window-{sequence}\n".encode())
+                for sequence in sequences:
+                    if receive(connection) != (0xFFFFFFFF, sequence + 1, b""):
+                        raise RuntimeError("AAN did not advance the one-way send window")
+            send(connection, 24, 0, b"")
+
+    with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as worker:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(20)
+        future = worker.submit(peer, listener)
+        command = (b"{ printf aan-outbound; sleep 12 } | aan -c -m 10 tcp!10.0.2.2!"
+                   + str(listener.getsockname()[1]).encode())
+        output = shell.command(command, timeout=36)
+        future.result(timeout=20)
+        if output.partition(b"\n")[2].splitlines() != [b"aan-initial", b"aan-after-reconnect"]:
+            raise RuntimeError(f"AAN lost or duplicated stream data after reconnect: {output!r}")
+
+    with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as worker:
+        port = listen_local(listener)
+        future = worker.submit(one_way_peer, listener)
+        command = (b"sleep 5 | aan -c -m 3 tcp!10.0.2.2!" + str(port).encode()
+                   + b" >/tmp/aan-window.out; cat /tmp/aan-window.out")
+        output = shell.command(command, timeout=25).partition(b"\n")[2]
+        future.result(timeout=10)
+        if output.splitlines() != [f"aan-window-{sequence}".encode() for sequence in range(24)]:
+            raise RuntimeError(f"AAN lost one-way stream data: {output!r}")
+
+
+def check_rcpu_reconnect(shell, port):
+    probe = (b"for(c in /net/tcp/[0-9]*) { "
+             b"echo tcp $c `{cat $c/status} `{cat $c/local} `{cat $c/remote} }")
+
+    def connections():
+        output = shell.command(probe).partition(b"\n")[2]
+        rows = re.findall(rb"(?m)^tcp (/net/tcp/[0-9]+) (\w+) \S+!(\d+) \S+!(\d+)$", output)
+        listeners = {local for _, state, local, _ in rows if state == b"Listen"}
+        return {(local, remote): path for path, state, local, remote in rows if state == b"Established"
+                and local in listeners and local != port}
+
+    baseline = connections()
+    shell.command(b"rm -f /tmp/rcpu-reconnect.out /tmp/rcpu-reconnect.status /tmp/rcpu-reconnect.gate")
+    shell.command(b"{ rcpu -p -t 12 -u glenda -h 'tcp!127.0.0.1!" + port + b"' </tmp/rcpu-stdin "
+                  b"-c 'echo before $pid; while(! test -e /tmp/rcpu-reconnect.gate) sleep 1; "
+                  b"echo after $pid; cat; exit reconnect-remote-status' "
+                  b">/tmp/rcpu-reconnect.out >[2=1]; echo $status >/tmp/rcpu-reconnect.status } &")
+    deadline = time.monotonic() + 15
+    while True:
+        output = shell.command(b"cat /tmp/rcpu-reconnect.out").partition(b"\n")[2]
+        before = re.fullmatch(rb"before ([0-9]+)\n", output)
+        added = {pair: path for pair, path in connections().items() if pair not in baseline}
+        if before and len(added) == 1:
+            (original, conversation), = added.items()
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"persistent rcpu did not start: {output!r}; connections: {added!r}")
+        time.sleep(0.2)
+    expect_line(shell, b"echo -n hangup >" + conversation + b"/ctl && echo transport-cut", b"transport-cut")
+    deadline = time.monotonic() + 14
+    while not any(local == original[0] and remote != original[1] for local, remote in connections()):
+        if time.monotonic() >= deadline:
+            raise RuntimeError("persistent rcpu did not open a new AAN TCP conversation")
+        time.sleep(0.2)
+    shell.command(b"touch /tmp/rcpu-reconnect.gate")
+    deadline = time.monotonic() + 20
+    while True:
+        output = shell.command(b"if(test -e /tmp/rcpu-reconnect.status) "
+                               b"cat /tmp/rcpu-reconnect.out /tmp/rcpu-reconnect.status").partition(b"\n")[2]
+        if output:
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError("persistent rcpu did not complete after reconnection")
+        time.sleep(0.2)
+    expected = [b"before " + before[1], b"after " + before[1], b"cpu-stdin", b"reconnect-remote-status"]
+    if output.splitlines() != expected:
+        raise RuntimeError(f"persistent rcpu lost command state after reconnection: {output!r}")
+
+
+def check_tls_service(shell, binary, log):
+    wait_for_dhcp(shell)
+    expect_line(shell, b"/bin/aux/procsmoke exportfs", b"exportfs-flush-ok")
+    check_aan_reconnect(shell)
+    with tempfile.TemporaryDirectory(prefix="tls-service-") as temp, ExitStack() as stack:
+        directory = Path(temp)
+        for role in ("client", "server", "wrong"):
+            (directory / role).mkdir(mode=0o700)
+        for role, service, mountpoint in (
+                ("client", b"tlsclientagent", b"/mnt/factotum"),
+                ("server", b"tlsserveragent", b"/mnt/tlsserver"),
+                ("wrong", b"tlswrongagent", b"/mnt/tlswrong")):
+            agent = stack.enter_context(rust_factotum(
+                binary, directory / role, "tls.smoke", "wrong key" if role == "wrong" else "session key",
+                log, user="glenda", server=role == "server", protocol="dp9ik"))
+            stack.enter_context(mount_factotum(shell, agent, log, service, mountpoint))
+
+        def listen(port, command):
+            shell.command(b"@ { rfork n; bind /mnt/tlsserver /mnt/factotum && "
+                          b"tlssrv -a -l 'tcp!*!" + port + b"' " + command
+                          + b" >[2]/tmp/tls-smoke-" + port + b" } &")
+            shell.command(b"sleep 1")
+
+        listen(b"17019", b"/bin/rc -c 'whoami; cat; echo last-record'")
+        output = shell.command(b"echo client-data | tlsclient -a 'tcp!127.0.0.1!17019'")
+        lines = output.partition(b"\n")[2].splitlines()
+        if lines != [b"glenda", b"client-data", b"last-record"]:
+            diagnostic = shell.command(b"cat /tmp/tls-smoke-17019; ps")
+            raise RuntimeError(f"TLS authenticated stream failed: {output!r}; server: {diagnostic!r}")
+        listen(b"17020", b"-r")
+        expect_line(shell, b"printf '14\\necho script-ok' | tlsclient -a 'tcp!127.0.0.1!17020'",
+                    b"script-ok")
+        listen(b"17021", b"/bin/echo should-not-run")
+        output = shell.command(b"@ { rfork n; bind /mnt/tlswrong /mnt/factotum && "
+                               b"tlsclient -a 'tcp!127.0.0.1!17021' </dev/null } || echo bad-key-rejected")
+        lines = output.partition(b"\n")[2].splitlines()
+        if b"bad-key-rejected" not in lines or b"should-not-run" in lines:
+            raise RuntimeError(f"TLS bad-key check failed: {output!r}")
+        listen(b"17022", b"/bin/echo server-first")
+        expect_line(shell, b"{ sleep 3 } | tlsclient -a 'tcp!127.0.0.1!17022'", b"server-first")
+        listen(b"17023", b"/bin/cat")
+        output = shell.command(b"tlsclient -a 'tcp!127.0.0.1!17023' /bin/rc -c "
+                               b"'exit local-command-failed' || echo $status")
+        if b"local-command-failed" not in output.partition(b"\n")[2].splitlines():
+            raise RuntimeError(f"TLS local command status was lost: {output!r}")
+        listen(b"17024", b"-r")
+        output = shell.command(b"echo 'echo rconnect-script; cat' >/tmp/rconnect-script; "
+                               b"rconnect -u glenda 'tcp!127.0.0.1!17024' /tmp/rconnect-script "
+                               b"rc -c 'head -n 1 >[1=2]; echo rconnect-data; head -n 1 >[1=2]'")
+        if output.partition(b"\n")[2].splitlines() != [b"rconnect-script", b"rconnect-data"]:
+            raise RuntimeError(f"rconnect script/stream exchange failed: {output!r}")
+        listen(b"17025", b"-r")
+        shell.command(b"echo cpu-stdin >/tmp/rcpu-stdin")
+        output = shell.command(b"rcpu -u glenda -h 'tcp!127.0.0.1!17025' </tmp/rcpu-stdin "
+                               b"-c 'echo cpu-stdout; echo cpu-stderr >[1=2]; cat; exit remote-failure' "
+                               b"|| echo $status")
+        lines = output.partition(b"\n")[2].splitlines()
+        if lines != [b"cpu-stdout", b"cpu-stderr", b"cpu-stdin", b"remote-failure"]:
+            diagnostic = shell.command(b"cat /tmp/tls-smoke-17025; ps")
+            raise RuntimeError(f"rcpu streams or remote exit status failed: {output!r}; server: {diagnostic!r}")
+        listen(b"17026", b"-r")
+        shell.command(b"echo '- ^tmp/rcpu-private$' >/tmp/rcpu-pattern; "
+                      b"echo visible >/tmp/rcpu-public; echo hidden >/tmp/rcpu-private")
+        script = b"/tmp/rcpu-pattern-check"
+        for index, line in enumerate((
+                b"cat /mnt/term/tmp/rcpu-public || exit visible-file",
+                b"ls /mnt/term/tmp >/tmp/rcpu-list || exit directory-read",
+                b"grep rcpu-public /tmp/rcpu-list >/dev/null || exit visible-listing",
+                b"if(grep rcpu-private /tmp/rcpu-list >/dev/null) exit hidden-listing",
+                b"if(cat /mnt/term/tmp/rcpu-private >/dev/null >[2]/dev/null) exit hidden-file",
+                b"echo pattern-ok")):
+            shell.command(b"echo '" + line + b"' " + (b">>" if index else b">") + script)
+        output = shell.command(b"rcpu -u glenda -h 'tcp!127.0.0.1!17026' -P /tmp/rcpu-pattern "
+                               b"-c '. /tmp/rcpu-pattern-check' "
+                               b"|| echo $status")
+        if output.partition(b"\n")[2].splitlines() != [b"visible", b"pattern-ok"]:
+            raise RuntimeError(f"rcpu export pattern failed: {output!r}")
+        listen(b"17027", b"-r")
+        output = shell.command(b"rconnect -p -t 5 -u glenda 'tcp!127.0.0.1!17027' /tmp/rconnect-script "
+                               b"rc -c 'head -n 1 >[1=2]; echo aan-rconnect-data; head -n 1 >[1=2]' "
+                               b"|| echo $status")
+        if output.partition(b"\n")[2].splitlines() != [b"rconnect-script", b"aan-rconnect-data"]:
+            diagnostic = shell.command(b"cat /tmp/tls-smoke-17027; ps")
+            raise RuntimeError(f"persistent rconnect exchange failed: {output!r}; server: {diagnostic!r}")
+        listen(b"17028", b"-r")
+        output = shell.command(b"rcpu -p -t 5 -u glenda -h 'tcp!127.0.0.1!17028' </tmp/rcpu-stdin "
+                               b"-c 'echo aan-cpu-stdout; cat; exit aan-remote-failure' || echo $status")
+        if output.partition(b"\n")[2].splitlines() != [b"aan-cpu-stdout", b"cpu-stdin", b"aan-remote-failure"]:
+            diagnostic = shell.command(b"cat /tmp/tls-smoke-17028; ps")
+            raise RuntimeError(f"persistent rcpu exchange failed: {output!r}; server: {diagnostic!r}")
+        listen(b"17029", b"-r")
+        check_rcpu_reconnect(shell, b"17029")
+
+
+def check_plumber(shell, plan9, rust_plumber, log):
+    with tempfile.TemporaryDirectory(prefix="plan9-plumb-") as temp:
+        directory = Path(temp)
+        endpoint = directory / "plumb"
+        rules_directory = directory / "rules"
+        rules_directory.mkdir()
+        rules = rules_directory / "plumbing"
+        rules.write_text("plumb to inbox\n\ntype is text\nplumb to edit\n")
+        if rust_plumber:
+            includes = rules_directory / "includes"
+            includes.mkdir()
+            (includes / "hot.rules").write_text("include port.rules\n")
+            (includes / "port.rules").write_text("port=runtime\nplumb to $port\n")
+            (directory / "outside.rules").write_text("plumb to outside\n")
+            command = [rust_plumber.resolve(strict=True), endpoint, rules]
+            environment = None
+        else:
+            plan9 = Path(plan9).resolve(strict=True)
+            binaries = plan9 / "bin"
+            environment = dict(os.environ, PLAN9=str(plan9), NAMESPACE=temp,
+                               PATH=f"{binaries}{os.pathsep}{os.defpath}")
+            environment.pop("NOLIBTHREADDAEMONIZE", None)
+            command = [binaries / "plumber", "-f", "-p", rules]
+        with subprocess.Popen(command, env=environment,
+                              stdout=log, stderr=log, start_new_session=True) as plumber:
+            try:
+                deadline = time.monotonic() + 10
+                while not endpoint.is_socket():
+                    if plumber.poll() not in (None, 0) or time.monotonic() >= deadline:
+                        raise RuntimeError("plumber did not publish its socket")
+                    time.sleep(0.05)
+                check_plumber_ports(shell, endpoint, log, bool(rust_plumber))
+            finally:
+                children = subprocess.run(["ps", "-s", str(plumber.pid), "-o", "pid="],
+                                          capture_output=True, timeout=5, check=False)
+                for pid in map(int, children.stdout.split()):
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                plumber.wait(timeout=5)
+
+
+def check_plumber_ports(shell, endpoint, log, rust_plumber):
+    with socket.socket() as relay, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client, \
+            ThreadPoolExecutor(max_workers=1) as worker:
+        port = listen_local(relay)
+        client.settimeout(10)
+        client.connect(str(endpoint))
+        tags = itertools.count(1)
+        with client.makefile("rb") as replies:
+            def request(kind, body, version=False):
+                tag = 0xffff if version else next(tags)
+                client.sendall(struct.pack("<IBH", len(body) + 7, kind, tag) + body)
+                return tag
+
+            def reply_to(kind, tag):
+                size, reply, reply_tag = struct.unpack("<IBH", replies.read(7))
+                if not 7 <= size <= 8192:
+                    raise RuntimeError(f"invalid plumber reply size {size}")
+                payload = replies.read(size - 7)
+                if (reply, reply_tag) != (kind, tag):
+                    raise RuntimeError(f"expected plumber reply {kind}/{tag}, got {reply}/{reply_tag}: {payload!r}")
+                return payload
+
+            def rpc(kind, body, version=False):
+                return reply_to(kind + 1, request(kind, body, version))
+
+            def string(data):
+                return struct.pack("<H", len(data)) + data
+
+            def receive():
+                wire = rpc(116, struct.pack("<IQI", 2, 0, 4096))
+                if len(wire) < 4 or struct.unpack_from("<I", wire)[0] != len(wire) - 4:
+                    raise RuntimeError(f"invalid plumber read reply: {wire!r}")
+                return wire[4:].split(b"\n", 6)
+
+            rpc(100, struct.pack("<I", 8192) + string(b"9P2000"), version=True)
+            rpc(104, struct.pack("<II", 1, 0xffffffff) + string(getuser().encode()) + string(b""))
+            rpc(110, struct.pack("<IIH", 1, 2, 1) + string(b"edit"))
+            rpc(112, struct.pack("<IB", 2, 0))
+            future = worker.submit(relay_factotum, relay, endpoint, log, b"plumb")
+            try:
+                publish_tcp(shell, port, b"nativeplumb")
+                expect_line(shell, b"mkdir /mnt/plumb; mount -n nativeplumb /mnt/plumb && echo plumb-ready", b"plumb-ready")
+                expect_line(shell, b"plumb -a 'label=''plan 9''' -d edit signal && echo plumb-sent", b"plumb-sent")
+                src, dst, _wdir, kind, attrs, size, data = receive()
+                if (src, dst, kind, attrs, size, data) != (b"plumb", b"edit", b"text", b"label='plan 9'", b"6", b"signal"):
+                    raise RuntimeError("plumb changed a message field in transit")
+                expect_line(shell, b"echo second | plumb -i && echo plumb-input-sent", b"plumb-input-sent")
+                *_, attrs, size, data = receive()
+                if (attrs, size, data) != (b"action=showdata", b"7", b"second\n"):
+                    raise RuntimeError("plumb changed standard input in transit")
+                if rust_plumber:
+                    rpc(110, struct.pack("<IIH", 1, 5, 1) + string(b"rules"))
+                    rpc(112, struct.pack("<IB", 5, 1))
+                    for chunk in (b"plumb to add", b"ed\n\nplumb to tail"):
+                        rpc(118, struct.pack("<IQI", 5, 0, len(chunk)) + chunk)
+                    rpc(110, struct.pack("<IIH", 1, 6, 1) + string(b"added"))
+                    rpc(120, struct.pack("<I", 5))
+                    rpc(110, struct.pack("<IIH", 1, 7, 1) + string(b"tail"))
+                    rpc(110, struct.pack("<IIH", 1, 5, 1) + string(b"rules"))
+                    rpc(112, struct.pack("<IB", 5, 1))
+                    for chunk in (b"include includes/", b"hot.rules\n\n"):
+                        rpc(118, struct.pack("<IQI", 5, 0, len(chunk)) + chunk)
+                    rpc(110, struct.pack("<IIH", 1, 10, 1) + string(b"runtime"))
+                    rpc(120, struct.pack("<I", 10))
+                    escaped = b"include ../outside.rules\n\n"
+                    reply_to(107, request(118, struct.pack("<IQI", 5, 0, len(escaped)) + escaped))
+                    rpc(120, struct.pack("<I", 5))
+                    reply_to(107, request(110, struct.pack("<IIH", 1, 10, 1) + string(b"outside")))
+                    rpc(110, struct.pack("<IIH", 1, 5, 1) + string(b"rules"))
+                    rpc(112, struct.pack("<IB", 5, 1))
+                    rules = b"plumb to valid\n\ninvalid rule\n\nplumb to skipped\n\n"
+                    reply_to(107, request(118, struct.pack("<IQI", 5, 0, len(rules)) + rules))
+                    rpc(120, struct.pack("<I", 5))
+                    rpc(110, struct.pack("<IIH", 1, 8, 1) + string(b"valid"))
+                    reply_to(107, request(110, struct.pack("<IIH", 1, 9, 1) + string(b"skipped")))
+                    rpc(110, struct.pack("<IIH", 1, 3, 1) + string(b"edit"))
+                    rpc(112, struct.pack("<IB", 3, 0))
+                    rpc(110, struct.pack("<IIH", 1, 4, 1) + string(b"send"))
+                    rpc(112, struct.pack("<IB", 4, 1))
+                    cancelled = request(116, struct.pack("<IQI", 2, 0, 4096))
+                    held = request(116, struct.pack("<IQI", 3, 0, 12))
+                    rpc(108, struct.pack("<H", cancelled))
+                    message = b"smoke\nedit\n/\ntext\n\n5\nsplit"
+                    rpc(118, struct.pack("<IQI", 4, 0, 8) + message[:8])
+                    remaining = message[8:]
+                    write = request(118, struct.pack("<IQI", 4, 8, len(remaining)) + remaining)
+                    first = reply_to(117, held)[4:]
+                    reply_to(119, write)
+                    second = rpc(116, struct.pack("<IQI", 3, len(first), 4096))[4:]
+                    if len(first) != 12 or first + second != message:
+                        raise RuntimeError("plumber did not stream a split message to a pending reader")
+                    if rpc(116, struct.pack("<IQI", 2, 0, 4096))[4:] != message:
+                        raise RuntimeError("flushing a read changed that reader's message queue")
+                    blocked = request(116, struct.pack("<IQI", 3, 0, 4096))
+                    close = request(120, struct.pack("<I", 3))
+                    reply_to(107, blocked)
+                    reply_to(121, close)
+                    version = rpc(100, struct.pack("<I", 256) + string(b"9P2000"), version=True)
+                    if version != struct.pack("<I", 256) + string(b"9P2000"):
+                        raise RuntimeError("plumber did not renegotiate msize")
+                    reply_to(107, request(124, struct.pack("<I", 1)))
+                    rpc(104, struct.pack("<II", 1, 0xffffffff) + string(b"glenda") + string(b""))
+                    rpc(110, struct.pack("<IIH", 1, 2, 1) + string(b"inbox"))
+                    rpc(120, struct.pack("<I", 2))
+                    rpc(112, struct.pack("<IB", 1, 0))
+                    records = rpc(116, struct.pack("<IQI", 1, 0, 8192))[4:]
+                    offset = 0
+                    while offset < len(records):
+                        offset += 2 + struct.unpack_from("<H", records, offset)[0]
+                    if not 0 < offset == len(records) <= 232:
+                        raise RuntimeError("plumber directory reply split a stat record")
+                else:
+                    rpc(120, struct.pack("<I", 2))
+                rpc(120, struct.pack("<I", 1))
+            finally:
+                shell.command(b"unmount /mnt/plumb; rm /srv/nativeplumb")
+            future.result(timeout=10)
+
+
+def ticket_relay(listener, server_port, protocol, enabled, finished, observed, log,
+                 *, identities=(b"fossilhost", b"root", b"root")):
+    dp9ik = protocol == "dp9ik"
+
+    def receive(stream, size):
+        data = stream.read(size)
+        if len(data) != size:
+            raise RuntimeError(f"incomplete {protocol} ticket exchange")
+        return data
+
+    def respond(client, stream, size):
+        status = receive(stream, 1)
+        if status != b"\x04":
+            raise RuntimeError(f"authsrv rejected {protocol} request: {status!r}")
+        client.sendall(status + receive(stream, size))
+
     listener.settimeout(0.25)
     while not finished.is_set():
         try:
             client, _ = listener.accept()
         except TimeoutError:
             continue
-        with client:
+        with client, client.makefile("rb") as caller:
             client.settimeout(5)
-            with client.makefile("rb") as stream:
-                request = stream.read(P9SK1_TICKET_REQUEST_SIZE)
-            if len(request) != P9SK1_TICKET_REQUEST_SIZE or request[0] != 1:
-                raise RuntimeError("expected a p9sk1 ticket request")
+            request = receive(caller, TICKET_REQUEST_SIZE)
+            if request[0] != (19 if dp9ik else 1):
+                raise RuntimeError(f"expected a {protocol} ticket request")
             identity = tuple(field.rstrip(b"\0") for field in (request[1:29], request[85:113], request[113:141]))
-            if identity != (b"fossilhost", b"root", b"root"):
-                raise RuntimeError(f"unexpected p9sk1 ticket identities: {identity!r}")
+            if identity != identities:
+                raise RuntimeError(f"unexpected {protocol} ticket identities: {identity!r}")
+            publics = receive(caller, PAK_PAIR_SIZE) if dp9ik else b""
             if not enabled.is_set():
                 observed.put("offline")
                 continue
-            with socket.create_connection(("127.0.0.1", server_port), timeout=5) as server:
-                server.sendall(request)
-                with server.makefile("rb") as stream:
-                    status = stream.read(1)
-                    if status != b"\x04":
-                        raise RuntimeError(f"native authsrv did not return AuthOK: {status!r}")
-                    tickets = stream.read(P9SK1_TICKET_PAIR_SIZE)
-                    if len(tickets) != P9SK1_TICKET_PAIR_SIZE:
-                        raise RuntimeError("native authsrv returned incomplete tickets")
-            log.write(b"native authsrv: AuthOK for authid=fossilhost hostid=root uid=root\n")
-            client.sendall(status + tickets)
+            with socket.create_connection(("127.0.0.1", server_port), timeout=5) as server, server.makefile("rb") as issuer:
+                server.sendall(request + publics)
+                if dp9ik:
+                    respond(client, issuer, PAK_PAIR_SIZE)
+                    followup = receive(caller, TICKET_REQUEST_SIZE)
+                    if followup != b"\x01" + request[1:]:
+                        raise RuntimeError("dp9ik ticket request changed after AuthPAK")
+                    server.sendall(followup)
+                respond(client, issuer, TICKET_PAIR_SIZE[protocol])
+            auth_id, host_id, user = (value.decode() for value in identity)
+            log.write(f"{protocol} authsrv: AuthOK for authid={auth_id} hostid={host_id} uid={user}\n".encode())
             observed.put("native-ticket")
 
 
-def check_native_tickets(shell, binaries, environment, directory, disk, ticket_port, log):
+def check_native_tickets(shell, binaries, environment, directory, disk, ticket_port, rust_agent, rust_server, log,
+                         protocol):
     client_password = os.environ.get("PLAN9_TEST_CLIENT_PASSWORD", "")
     server_password = os.environ.get("PLAN9_TEST_SERVER_PASSWORD", "")
     if (not all(re.fullmatch(r"[!-~]{8,27}", password) for password in (client_password, server_password))
@@ -1752,16 +2616,23 @@ def check_native_tickets(shell, binaries, environment, directory, disk, ticket_p
     finished = threading.Event()
     observed = Queue()
     with socket.socket() as relay, ThreadPoolExecutor(max_workers=1) as worker:
-        address = f"tcp!127.0.0.1!{listen_local(relay)}"
-        future = worker.submit(ticket_relay, relay, ticket_port, enabled, finished, observed, log)
+        relay_port = listen_local(relay)
+        address = f"tcp!127.0.0.1!{relay_port}"
+        future = worker.submit(ticket_relay, relay, ticket_port, protocol, enabled, finished, observed, log)
         try:
             key = f"key proto=p9sk1 dom={address}"
-            client_password = client_password.replace("'", "''")
-            server_password = server_password.replace("'", "''")
-            server_key = f"{key} role=server user=fossilhost !password='{server_password}'"
-            client_key = f"{key} user=root !password='{client_password}'"
-            with native_factotum(binaries, server_environment, address, server_key, log), \
-                    native_factotum(binaries, environment, address, client_key, log) as endpoint, \
+            server_password_quoted = server_password.replace("'", "''")
+            client_password_quoted = client_password.replace("'", "''")
+            server_key = f"{key} role=server user=fossilhost !password='{server_password_quoted}'"
+            client_key = f"{key} user=root !password='{client_password_quoted}'"
+            client_agent = (rust_factotum(rust_agent, directory, address, client_password, log,
+                                          ticket_server=relay_port, protocol=protocol)
+                            if rust_agent else native_factotum(binaries, environment, address, client_key, log))
+            server_agent = (rust_factotum(rust_server, server_namespace, address, server_password, log,
+                                          user="fossilhost", server=True, protocol=protocol)
+                            if rust_server else native_factotum(binaries, server_environment, address, server_key, log))
+            with server_agent, \
+                    client_agent as endpoint, \
                     mount_factotum(shell, endpoint, log), \
                     fossil_console(binaries, server_environment, disk, None, log) as (port, _, _):
                 shell.command(b"mkdir /tmp/fossil")
@@ -1769,7 +2640,7 @@ def check_native_tickets(shell, binaries, environment, directory, disk, ticket_p
                 try:
                     expect_line(shell, b"mount -k 'user=root' fossil /tmp/fossil || echo auth-offline", b"auth-offline")
                     enabled.set()
-                    expect_line(shell, b"mount -k 'user=root' fossil /tmp/fossil && "
+                    expect_line(shell, b"mount -ck 'user=root' fossil /tmp/fossil && "
                                 b"echo ticket-authenticated > /tmp/fossil/proof && cat /tmp/fossil/proof",
                                 b"ticket-authenticated")
                 finally:
@@ -1781,7 +2652,8 @@ def check_native_tickets(shell, binaries, environment, directory, disk, ticket_p
         raise RuntimeError("did not observe both the offline request and native ticket exchange")
 
 
-def check_native_9p(shell, plan9, log, ticket_port):
+def check_native_9p(shell, plan9, log, ticket_port, rust_venti, rust_agent, rust_server, protocol,
+                    rust_fossil):
     plan9 = Path(plan9).resolve(strict=True)
     binaries = plan9 / "bin"
     with tempfile.TemporaryDirectory(prefix="plan9-native9p-") as directory, socket.socket() as offline:
@@ -1792,25 +2664,78 @@ def check_native_9p(shell, plan9, log, ticket_port):
                            PATH=f"{binaries}{os.pathsep}{os.defpath}")
         environment.pop("NOLIBTHREADDAEMONIZE", None)
         disk = directory / "fossil.disk"
-        with disk.open("wb") as image:
-            image.truncate(64 * 1024 * 1024)
-        subprocess.run([binaries / "fossil/flfmt", "-y", disk], env=environment,
-                       stdout=log, stderr=log, timeout=20, check=True)
+        if rust_fossil:
+            subprocess.run([rust_fossil, disk, "format", str(64 * 1024 * 1024)],
+                           stdout=log, stderr=log, timeout=20, check=True)
+        else:
+            with disk.open("wb") as image:
+                image.truncate(64 * 1024 * 1024)
+            subprocess.run([binaries / "fossil/flfmt", "-y", disk], env=environment,
+                           stdout=log, stderr=log, timeout=20, check=True)
         if ticket_port is not None:
-            check_native_tickets(shell, binaries, environment, directory, disk, ticket_port, log)
+            check_native_tickets(shell, binaries, environment, directory, disk, ticket_port, rust_agent, rust_server,
+                                 log, protocol)
             return
-        venti_config = format_venti(binaries, environment, directory, log)
-        key = f"key proto=p9sk1 dom={offline_address} user=root !password=disposable-smoke-key"
-        with native_factotum(binaries, environment, offline_address, key, log) as endpoint, \
-                mount_factotum(shell, endpoint, log):
+        if rust_venti:
+            check_venti_arena_migration(binaries, environment, directory, rust_venti, log)
+            arena = directory / "venti.arena"
+
+            def launch_venti(readonly=False):
+                return rust_venti_server(rust_venti, arena, log, readonly=readonly)
+        else:
+            venti_config = format_venti(binaries, environment, directory, log)
+
+            def launch_venti(readonly=False):
+                return venti_server(binaries, environment, venti_config, log, readonly=readonly)
+
+        password = "disposable-smoke-key"
+        key = f"key proto=p9sk1 dom={offline_address} user=root !password={password}"
+        server_environment = environment
+        if rust_server:
+            server_namespace = directory / "fs-agent"
+            server_namespace.mkdir(mode=0o700)
+            server_environment = dict(environment, NAMESPACE=str(server_namespace))
+        with ExitStack() as agents:
+            if rust_agent:
+                endpoint = agents.enter_context(rust_factotum(rust_agent, directory, offline_address, password, log))
+            if not rust_agent or not rust_server:
+                native_endpoint = agents.enter_context(native_factotum(binaries, environment, offline_address, key, log))
+                if not rust_agent:
+                    endpoint = native_endpoint
+            if rust_server:
+                agents.enter_context(rust_factotum(rust_server, server_namespace, offline_address, password, log, server=True))
+            agents.enter_context(mount_factotum(shell, endpoint, log))
             shell.command(b"mkdir /tmp/fossil /tmp/snapshot")
-            with venti_server(binaries, environment, venti_config, log) as (venti_address, http_port):
-                score = check_fossil_recovery(shell, binaries, environment, disk, venti_address, log)
+            with launch_venti() as (venti_address, http_port):
+                if rust_fossil:
+                    check = subprocess.check_output(
+                        [binaries / "fossil/flchk", "-v", "-h", venti_address, disk],
+                        env=environment, stderr=subprocess.STDOUT, timeout=20)
+                    log.write(check)
+                    errors = re.sub(rb"(?m)^error: previously reported error in block [0-9a-f]+ is in $", b"", check)
+                    if (b"lost=0(" not in check or b"error:" in errors or
+                            not {b"/active/", b"/archive/", b"/snapshot/"}.issubset(check.splitlines())):
+                        raise RuntimeError(f"plan9port rejected the Rust-formatted Fossil image: {check!r}")
+                score, snapshot, rust_score = check_fossil_recovery(
+                    shell, binaries, server_environment, disk, venti_address, log, rust_fossil)
                 sync_venti(binaries, environment, venti_address, http_port, log)
             disk.unlink()
-            with venti_server(binaries, environment, venti_config, log, readonly=True) as (venti_address, _):
-                check_venti_restore(shell, binaries, environment, directory / "restored.disk",
-                                    venti_address, score, log)
+            with launch_venti(readonly=True) as (venti_address, _):
+                restored = directory / "restored.disk"
+                if rust_fossil:
+                    native_restore = directory / "native-to-rust.disk"
+                    subprocess.run([rust_fossil, native_restore, "--venti", venti_address, "restore",
+                                    str(64 * 1024 * 1024), score], stdout=log, stderr=log, timeout=25, check=True)
+                    if fossil_read(rust_fossil, native_restore, "/active/crash.snap", log, venti_address) != snapshot:
+                        raise RuntimeError("Rust Fossil did not recover the plan9port archive")
+                    check_rust_fossil_9p(shell, binaries, environment, rust_fossil, native_restore,
+                                         venti_address, snapshot, log, cold=True)
+                    check_venti_restore(shell, binaries, server_environment, restored, venti_address, rust_score, log, None)
+                    if fossil_read(rust_fossil, restored, "/active/crash.snap", log, venti_address) != snapshot:
+                        raise RuntimeError("Rust Fossil could not verify the archive restored by plan9port")
+                    log.write(b"Rust and plan9port restored each other's VAC archives from read-only Venti\n")
+                else:
+                    check_venti_restore(shell, binaries, server_environment, restored, venti_address, score, log, None)
 
 
 def wait_for_dhcp(shell, command=b"ip/ipconfig"):
@@ -2339,20 +3264,32 @@ def check_rootdisk(qemu, log, directory):
     create_image(image, "root", size)
     command = qemu + ["-drive", f"if=none,id=p9root,file={image},format=raw,cache=writeback",
                       "-device", "nvme,drive=p9root,serial=plan9-root"]
-    for phase in range(3):
-        if phase == 2:
-            second_slot = 1 + (size // block - 1) // 2
+    latest_header = (1 + (size // block - 1) // 2) * block
+    original_header = None
+    for phase in ("write", "restart", "torn header", "torn payload", "both slots invalid"):
+        if phase == "torn header":
             with image.open("r+b") as disk:
-                disk.seek((second_slot + 1) * block)
+                disk.seek(latest_header)
+                original_header = disk.read(block)
+                disk.seek(latest_header + 24)
+                disk.write(bytes(16))
+        elif phase == "torn payload":
+            with image.open("r+b") as disk:
+                disk.seek(latest_header)
+                disk.write(original_header)
                 original = disk.read(1)
                 disk.seek(-1, os.SEEK_CUR)
                 disk.write(bytes([original[0] ^ 0xff]))
+        elif phase == "both slots invalid":
+            with image.open("r+b") as disk:
+                disk.seek(block)
+                disk.write(bytes(block))
         with selectors.DefaultSelector() as selector, subprocess.Popen(command, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
             try:
                 shell = SerialShell(process, selector, log)
-                shell.read_prompt(90)
-                if phase == 0:
+                boot = shell.read_prompt(90)
+                if phase == "write":
                     units = [unit for unit in re.findall(rb"/dev/sd/sd\d+", shell.command(b"ls /dev/sd"))]
                     if len(units) != 1:
                         raise RuntimeError(f"expected one local NVMe device, found {units!r}")
@@ -2362,18 +3299,25 @@ def check_rootdisk(qemu, log, directory):
                     expect_line(shell, b"echo current > /usr/root/durable && echo rootsync > " + ctl + b" && echo synced",
                                 b"synced", 90)
                     expect_line(shell, b"echo unsynced > /usr/root/durable && echo volatile > /usr/root/volatile && echo dirty", b"dirty")
+                elif phase == "both slots invalid":
+                    if b"[rootdisk] using boot archive" not in boot:
+                        raise RuntimeError("invalid root checkpoints did not fall back to boot archive")
+                    expect_line(shell, b"! test -e /usr/root/durable && echo archive", b"archive")
+                    expect_line(shell, b"test -e /rc/lib/rcmain && echo boot-root", b"boot-root")
                 else:
-                    expect_line(shell, b"cat /usr/root/durable", b"current" if phase == 1 else b"previous")
-                    expect_line(shell, b"ls -l /usr/root/durable", b"-600 " + (b"8" if phase == 1 else b"9") + b" /usr/root/durable")
+                    current = phase == "restart"
+                    expect_line(shell, b"cat /usr/root/durable", b"current" if current else b"previous")
+                    expect_line(shell, b"ls -l /usr/root/durable", b"-600 " + (b"8" if current else b"9") + b" /usr/root/durable")
                     expect_line(shell, b"! test -e /usr/root/volatile && echo recovered", b"recovered")
             finally:
                 process.kill()
                 process.wait()
 
 
-def check_firmware_boot_info(qmp, path, address, length, ranges, rootfs, machine):
+def check_firmware_boot_info(qmp, path, address, length, ranges, rootfs, machine, seed):
     qmp.call("pmemsave", val=address, size=length, filename=str(path))
     block = path.read_bytes()
+    path.unlink()
     if len(block) != length or struct.unpack_from(">II", block) != (length, 0):
         raise RuntimeError("invalid Open Firmware boot info header")
     offset = 8
@@ -2387,12 +3331,14 @@ def check_firmware_boot_info(qmp, path, address, length, ranges, rootfs, machine
     expected = [6, 3, 3, 4, 2]
     if machine == 43:
         expected.append(0x504c0002)
+    if seed is not None:
+        expected.append(0x504c0003)
     if offset != length or [kind for kind, _ in tags] != expected + [0]:
         raise RuntimeError("invalid Open Firmware boot info tag sequence")
     memory, init, archive, meminfo, loader = (data for _, data in tags[:5])
     end_tag = tags[-1][1]
     if machine == 43:
-        routes = tags[-2][1]
+        routes = tags[5][1]
         if len(routes) % 12 or not 12 <= len(routes) <= 64 * 12:
             raise RuntimeError("invalid Sabre INTx route table size")
         if (0x00fff807, 0x00020001, 0x10) not in struct.iter_unpack(">III", routes):
@@ -2411,6 +3357,17 @@ def check_firmware_boot_info(qmp, path, address, length, ranges, rootfs, machine
     header = path.read_bytes()
     if header[:7] != b"\x7fELF\x02\x02\x01" or struct.unpack_from(">HH", header, 16) != (2, machine):
         raise RuntimeError("Open Firmware init module does not point to the expected ELF image")
+    if seed is None:
+        return None
+    if tags[-2][1] != seed:
+        raise RuntimeError("Open Firmware RNG handoff differs from injected seed")
+    return address + length - 8 - len(seed)
+
+
+def firmware_seed_command(seed):
+    words = [f"h# {word:08x} encode-int" for word, in struct.iter_unpack(">I", seed)]
+    encoded = " ".join(words[:1] + [word + " encode+" for word in words[1:]]) + " "
+    return ["-prom-env", f'boot-command=dev /chosen {encoded}" rng-seed" property device-end boot']
 
 
 def prepare_native_of_image(arch, scratch, qemu, upstream_echo=None):
@@ -2446,7 +3403,7 @@ def prepare_native_of_image(arch, scratch, qemu, upstream_echo=None):
     return qemu[:index] + [str(rootfs)] + qemu[index + 1:]
 
 
-def check_open_firmware(arch, shell, qmp, scratch, native_abi=False, upstream_echo=False):
+def check_open_firmware(arch, shell, qmp, scratch, native_abi=False, upstream_echo=False, seed=None):
     platform = arch.encode("ascii")
     entry = rb"Plan 9 Rust Open Firmware entry \(" + platform + rb"\)\r*\n"
     shell.read_until(re.compile(entry), 45, "Rust Open Firmware entry")
@@ -2487,8 +3444,8 @@ def check_open_firmware(arch, shell, qmp, scratch, native_abi=False, upstream_ec
     shell.read_until(re.compile(clock), 10, "Open Firmware CPU clock discovery and hardware counter")
     direct = rb"open-firmware " + platform + rb": direct console "
     shell.read_until(re.compile(direct + rb"ready\r*\n"), 5, "direct console output")
-    check_firmware_boot_info(qmp, scratch / "boot-info.bin", address, length, ranges,
-                             (module_start, module_end), 43 if arch == "sparc64" else 21)
+    seed_address = check_firmware_boot_info(qmp, scratch / "boot-info.bin", address, length, ranges,
+                                            (module_start, module_end), 43 if arch == "sparc64" else 21, seed)
     shell.process.stdin.write(b"Z")
     shell.process.stdin.flush()
     shell.read_until(re.compile(direct + rb"received 5a\r*\n"), 5, "direct console input")
@@ -2498,6 +3455,13 @@ def check_open_firmware(arch, shell, qmp, scratch, native_abi=False, upstream_ec
     boot = shell.read_prompt(30)
     if b"[kstart] switching to user mode" not in boot:
         raise RuntimeError(f"{arch} did not enter the shared kernel and start init")
+    if seed_address is not None:
+        seed_dump = scratch / "rng-consumed.bin"
+        qmp.call("pmemsave", val=seed_address, size=len(seed), filename=str(seed_dump))
+        cleared = seed_dump.read_bytes() == bytes(len(seed))
+        seed_dump.unlink()
+        if b"[kernel] firmware RNG initialized" not in boot or not cleared:
+            raise RuntimeError("Open Firmware RNG seed was not consumed and cleared by the kernel")
     if arch == "sparc64":
         devices = re.findall(rb"\[pci\] bus=([0-9a-f]+).*?vendor=([0-9a-f]+) device=([0-9a-f]+)", boot)
         if (b"00000000", b"0000108e", b"0000a000") not in devices or not any(
@@ -2559,6 +3523,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--network", action="store_true")
     parser.add_argument("--open-firmware", action="store_true")
+    parser.add_argument("--firmware-seed", action="store_true")
     parser.add_argument("--mount", action="store_true")
     parser.add_argument("--native-abi", action="store_true")
     parser.add_argument("--native-plan9-echo", type=Path)
@@ -2566,12 +3531,22 @@ def main():
     parser.add_argument("--panic", action="store_true")
     parser.add_argument("--dump", action="store_true")
     parser.add_argument("--cpu-service", action="store_true")
+    parser.add_argument("--tls-service", type=Path)
+    parser.add_argument("--passwords", action="store_true")
+    parser.add_argument("--plumber")
+    parser.add_argument("--rust-plumber", type=Path)
     parser.add_argument("--rc-reference")
     parser.add_argument("--acid")
     parser.add_argument("--native-acid-iso", type=Path)
     parser.add_argument("--rootdisk", action="store_true")
+    parser.add_argument("--smp-stress-seconds", type=int)
     parser.add_argument("--plan9port")
+    parser.add_argument("--rust-fossil")
     parser.add_argument("--ticket-port", type=int)
+    parser.add_argument("--ticket-protocol", choices=TICKET_PAIR_SIZE, default="p9sk1")
+    parser.add_argument("--rust-venti", type=Path)
+    parser.add_argument("--rust-factotum", type=Path)
+    parser.add_argument("--rust-factotum-server", type=Path)
     parser.add_argument("arch")
     parser.add_argument("log")
     parser.add_argument("qemu", nargs=argparse.REMAINDER)
@@ -2580,8 +3555,15 @@ def main():
         args.arch = "x86"
     if args.open_firmware and args.arch not in ("sparc64", "power64"):
         parser.error("--open-firmware requires sparc64 or power64")
+    if args.firmware_seed and not (args.open_firmware and args.arch == "sparc64"):
+        parser.error("--firmware-seed requires SPARC64 OpenBIOS")
+    if args.smp_stress_seconds is not None and (
+            args.arch not in ("x86_64", "mips64el") or args.smp_stress_seconds < 1):
+        parser.error("--smp-stress-seconds requires x86_64 or mips64el and a positive duration")
     if args.acid and kernel_arch(args.arch) != "x86_64":
         parser.error("--acid requires the x86_64 guest")
+    if args.passwords and args.arch not in ("x86_64", "aarch64", "power64") and not args.firmware_seed:
+        parser.error("--passwords requires a guest with a secure RNG")
     if args.native_abi and kernel_arch(args.arch) not in ("x86", "x86_64", "aarch64", "riscv64", "mips64el", "power64", "sparc64"):
         parser.error("--native-abi requires an IA32, AMD64, AArch64, RISC-V64, MIPS64EL, POWER64 or SPARC64 guest")
     if args.native_abi and args.arch in ("power64", "sparc64") and not args.open_firmware:
@@ -2595,11 +3577,30 @@ def main():
         parser.error("--native-acid-iso requires --acid")
     if args.ticket_port is not None and (not args.plan9port or not 1 <= args.ticket_port <= 65535):
         parser.error("--ticket-port requires --plan9port and a valid loopback port")
+    if args.rust_fossil and (not args.plan9port or args.ticket_port is not None
+                             or not os.access(args.rust_fossil, os.X_OK)):
+        parser.error("--rust-fossil requires an executable and --plan9port without --ticket-port")
+    if args.ticket_protocol == "dp9ik" and not (args.ticket_port and args.rust_factotum and args.rust_factotum_server):
+        parser.error("dp9ik smoke requires --ticket-port and both Rust factotum roles")
+    if args.rust_venti is not None:
+        if not args.plan9port or args.ticket_port is not None or not os.access(args.rust_venti, os.X_OK):
+            parser.error("--rust-venti requires an executable and --plan9port without --ticket-port")
+        args.rust_venti = args.rust_venti.resolve()
+    for option in ("rust_factotum", "rust_factotum_server"):
+        if (binary := getattr(args, option)) is not None:
+            binary = binary.resolve()
+            if not args.plan9port or not all(os.access(path, os.X_OK) for path in (
+                    binary, binary.with_name("authsrv"))):
+                parser.error(f"--{option.replace('_', '-')} requires --plan9port and the Rust factotum and authsrv executables")
+            setattr(args, option, binary)
     qemu = args.qemu[1:] if args.qemu[:1] == ["--"] else args.qemu
     if not qemu:
         parser.error("expected a QEMU command after --")
     if args.native_abi:
         qemu += ["-rtc", "base=2032-02-29T01:02:03,clock=vm"]
+    args.firmware_seed = os.urandom(32) if args.firmware_seed else None
+    if args.firmware_seed is not None:
+        qemu += firmware_seed_command(args.firmware_seed)
 
     try:
         with tempfile.TemporaryDirectory(prefix="plan9-qmp-") as tmp, \
@@ -2624,7 +3625,8 @@ def main():
                         "-netdev", "user,id=sabre3,net=10.0.5.0/24", "-device",
                         "e1000-82544gc,netdev=sabre3,bus=sabre-exp,addr=4,mac=52:54:00:12:34:59",
                     ]
-                    ata_images = []
+                ata_images = []
+                if args.open_firmware and args.arch == "sparc64" and not args.passwords:
                     for unit, sectors in enumerate(SABRE_ATA_SECTORS):
                         image = Path(tmp) / f"ata{unit}.img"
                         with image.open("xb") as disk:
@@ -2641,7 +3643,7 @@ def main():
                 peer, guest = socket.socketpair()
                 with peer, guest:
                     run_qemu(args, qemu, qmp_path, peer, guest, workers, log, selector, sock)
-                if args.open_firmware and args.arch == "sparc64":
+                if ata_images:
                     for image, sectors in zip(ata_images, SABRE_ATA_SECTORS):
                         with image.open("rb") as disk:
                             for offset, seed in sectors:
@@ -2672,6 +3674,7 @@ def main():
         print(f"{args.arch}: {error}; see {args.log}", file=sys.stderr)
         return 1
     checks = ("IA32 UEFI handoff, paging, PIT, ring 3 syscall return and page protection" if args.arch == "x86-probe" else
+              "local password provisioning, verification and unprivileged change" if args.passwords else
               "Open Firmware boot, project ELF and native Plan 9 a.out" if args.open_firmware and args.native_abi else
               "Open Firmware handoff, shared kernel, init, rc, shell I/O and process regression" if args.open_firmware else
               "DHCP, IPv4/IPv6 ICMP, TCP/UDP echo and listeners, UDP headers, DNS/CS, GRE, RUDP, ESP, ARP, ipmux, capture, dual-stack forwarding and traceroute" if args.network else
@@ -2683,11 +3686,22 @@ def main():
               "rc differential tests" if args.rc_reference else
               "plan9port acid reads crash registers, stack memory and function bounds" if args.acid else
               "local root sync, abrupt shutdown recovery and corrupt checkpoint fallback" if args.rootdisk else
-              "native authsrv tickets with distinct client and server keys" if args.ticket_port else
-              "plan9port factotum, Fossil crash recovery and Venti archive restore" if args.plan9port else
+              "CPU boot and site startup" if args.cpu_service else
+              "dp9ik TLS authentication, bidirectional transfer, script framing and shutdown" if args.tls_service else
+              "native plumb messages through the Rust 9P plumber" if args.rust_plumber else
+              "native plumb messages through the plan9port 9P plumber" if args.plumber else
+              "sustained SMP execution and shared-segment TLB shootdowns" if args.smp_stress_seconds else
+              "authsrv tickets with distinct client and server keys" if args.ticket_port else
+              f"Fossil crash recovery and {'Rust Venti' if args.rust_venti else 'Venti'} archive restore" if args.plan9port else
               "boot and shell, device/process listings, pipes, rc login profiles and environment groups")
-    if args.open_firmware and args.arch == "sparc64":
+    if args.firmware_seed is not None:
+        checks += ", Open Firmware RNG handoff and seed clearing"
+    if args.open_firmware and args.arch == "sparc64" and not args.passwords:
         checks += ", Sabre ATA persistence, and E1000 and VirtIO INTx, DVMA, DHCP and ICMP"
+    if args.plan9port:
+        client = "Rust" if args.rust_factotum else "plan9port"
+        server = "Rust" if args.rust_factotum_server else "plan9port"
+        checks += f" with {client} factotum client and {server} factotum server"
     print(f"{args.arch}: {checks} passed")
     return 0
 
@@ -2713,11 +3727,13 @@ def run_qemu(args, qemu, qmp_path, peer, guest, workers, log, selector, sock):
             connect_qmp(sock, qmp_path, process)
             qmp = Qmp(sock)
             with qmp.stream:
-                if args.open_firmware:
+                if args.open_firmware and not args.passwords:
                     check_open_firmware(args.arch, shell, qmp, qmp_path.parent, args.native_abi,
-                                        args.native_plan9_echo is not None)
+                                        args.native_plan9_echo is not None, args.firmware_seed)
                 elif args.arch == "x86-probe":
                     check_ia32_entry(shell)
+                elif args.smp_stress_seconds:
+                    check_smp_stress(shell, qmp, args.arch, args.smp_stress_seconds)
                 elif args.network:
                     shell.read_prompt(90)
                     udp_port = check_network(shell, qmp)
@@ -2735,6 +3751,76 @@ def run_qemu(args, qemu, qmp_path, peer, guest, workers, log, selector, sock):
                     expect_line(shell, b"/bin/aux/procsmoke clock", b"clock-smoke-ok")
                 elif args.panic or args.dump:
                     check_panic(shell, qmp, args.arch, args.cpu_service, args.dump)
+                elif args.tls_service:
+                    shell.read_prompt(90)
+                    with open(Path(args.log).with_name("tls-service-host.log"), "wb", buffering=0) as host_log:
+                        check_tls_service(shell, args.tls_service.resolve(strict=True), host_log)
+                elif args.cpu_service:
+                    shell.read_until(re.compile(MENU_MARKER), 90, "UEFI boot menu")
+                    if args.arch == "mips64el":
+                        shell.send(b"3")
+                    else:
+                        qmp.key("down")
+                        qmp.key("down")
+                        qmp.key("ret")
+                    shell.read_prompt(45)
+                    expect_line(shell, b"echo $service $sysname", b"cpu plan9")
+                    shell.command(b"echo 'cpurcsmoke=site' > /rc/bin/cpurc.local")
+                    expect_line(shell, b"rc -l -c 'echo $cpurcsmoke'", b"site")
+                elif args.passwords:
+                    boot = shell.read_prompt(90)
+                    if args.firmware_seed is not None and b"[kernel] firmware RNG initialized" not in boot:
+                        raise RuntimeError("SPARC64 did not initialize its RNG from Open Firmware")
+                    expect_line(shell, b"passwd glenda < /dev/null", b"passwd: invalid or incomplete password input")
+                    expect_line(shell, b"useradd -M authbefore", b"useradd: created authbefore")
+                    for user in (b"glenda", b"authbefore"):
+                        shell.send(b"passwd " + user)
+                        shell.read_until(re.compile(b"New password: "), 15, "new password prompt")
+                        shell.send(b"demo-old")
+                        shell.read_until(re.compile(b"Retype new password: "), 15, "password confirmation prompt")
+                        shell.send(b"demo-old")
+                        if b"passwd: password updated" not in shell.read_prompt(60):
+                            raise RuntimeError(f"could not set the local password for {user!r}")
+                    expect_line(shell, b"usermod -l root authbefore || echo duplicate-rejected", b"duplicate-rejected")
+                    expect_line(shell, b"useradd -M -u 4294967296 overflow || echo invalid-uid", b"invalid-uid")
+                    expect_line(shell, b"usermod authbefore -g || echo missing-group", b"missing-group")
+                    expect_line(shell, b"useradd -d /etc/passwd/child badhome || echo home-rejected", b"home-rejected")
+                    expect_line(shell, b"useradd -M badhome", b"useradd: created badhome")
+                    expect_line(shell, b"useradd -d /usr/account-test/home hometest && cat /usr/account-test/home/lib/profile",
+                                b"path=(. /bin)")
+                    expect_line(shell, b"group add -g 4096 shared", b"group: created shared")
+                    expect_line(shell, b"usermod -aG shared authbefore", b"usermod: added authbefore to shared")
+                    expect_line(shell, b"usermod -l authafter authbefore", b"usermod: updated authbefore")
+                    expect_line(shell, b"group", b"shared:x:4096:authafter")
+                    expect_line(shell, b"group del no-such-group || echo invalid-group", b"invalid-group")
+                    expect_line(shell, b"group del authafter || echo primary-group-in-use", b"primary-group-in-use")
+                    expect_line(shell, b"usermod -rG shared authafter && group", b"shared:x:4096:")
+                    expect_line(shell, b"group del shared", b"group: deleted shared")
+                    expect_line(shell, b"useradd -M authbefore", b"useradd: created authbefore")
+                    expect_line(shell, b"echo wrong-password | auth/login glenda || echo bad-password-rejected",
+                                b"bad-password-rejected")
+                    expect_line(shell, b"mkdir /tmp/login-overlay && touch /tmp/login-marker && echo login-test-ready",
+                                b"login-test-ready")
+                    output = shell.command(
+                        b"@ { login_marker=parent; bind /tmp /tmp/login-overlay && "
+                        b"{ for(line in demo-old 'whoami' 'pwd' 'echo $service' "
+                        b"'test -e /tmp/login-overlay/login-marker || echo namespace-isolated' "
+                        b"'test -e /env/login_marker || echo environment-isolated' "
+                        b"'echo wrong-password | auth/login glenda || echo same-user-password-rejected' "
+                        b"'exit') echo $line } | auth/login glenda }").partition(b"\n")[2].splitlines()
+                    output = [line for line in output if not line.startswith(b"[fs] ")]
+                    if output != [b"Password: ", b"glenda", b"/usr/glenda", b"con", b"namespace-isolated",
+                                  b"environment-isolated", b"Password: ", b"login: incorrect login",
+                                  b"same-user-password-rejected"]:
+                        raise RuntimeError(f"local login did not isolate credentials and session: {output!r}")
+                    expect_line(shell, b"{ for(line in demo-old 'pwd' 'exit') echo $line } | auth/login authafter", b"/")
+                    expect_line(shell, b"whoami", b"root")
+                    expect_line(shell, b"/bin/aux/procsmoke passwords", b"password-smoke-ok", 120)
+                elif args.plumber or args.rust_plumber:
+                    shell.read_prompt(90)
+                    wait_for_dhcp(shell)
+                    with open(Path(args.log).with_name("plumb-host.log"), "wb", buffering=0) as host_log:
+                        check_plumber(shell, args.plumber, args.rust_plumber, host_log)
                 elif args.rc_reference:
                     shell.read_prompt(90)
                     check_rc_reference(shell, args.rc_reference)
@@ -2746,7 +3832,9 @@ def run_qemu(args, qemu, qmp_path, peer, guest, workers, log, selector, sock):
                     shell.read_prompt(90)
                     wait_for_dhcp(shell)
                     with open(Path(args.log).with_name("native-9p-host.log"), "wb", buffering=0) as host_log:
-                        check_native_9p(shell, args.plan9port, host_log, args.ticket_port)
+                        check_native_9p(shell, args.plan9port, host_log, args.ticket_port, args.rust_venti,
+                                        args.rust_factotum, args.rust_factotum_server, args.ticket_protocol,
+                                        args.rust_fossil)
                 else:
                     check_boot(args.arch, shell, qmp, Path(args.log).resolve().parent)
         finally:

@@ -180,10 +180,13 @@
     call descriptor_device
     leaq open_mode_phase(%rip), %rbx
     call open_modes
+    leaq orclose_local_phase(%rip), %rbx
     leaq local_orclose(%rip), %rdi
     call remove_on_close
+    leaq orclose_remote_phase(%rip), %rbx
     leaq remote_orclose(%rip), %rdi
     call remove_on_close
+    leaq orclose_env_phase(%rip), %rbx
     leaq env_orclose(%rip), %rdi
     call remove_on_close
     call env_group_close
@@ -1647,7 +1650,13 @@ pipe_phase:
 fd_phase:
     .asciz "native AMD64 descriptor device failed\n"
 open_mode_phase:
-    .asciz "native AMD64 open mode or remove-on-close failed\n"
+    .asciz "native AMD64 open mode failed\n"
+orclose_local_phase:
+    .asciz "native AMD64 RAM file remove-on-close failed\n"
+orclose_remote_phase:
+    .asciz "native AMD64 9P file remove-on-close failed\n"
+orclose_env_phase:
+    .asciz "native AMD64 environment file remove-on-close failed\n"
 env_metadata_phase:
     .asciz "native AMD64 environment metadata or quota failed\n"
 local_io_phase:
