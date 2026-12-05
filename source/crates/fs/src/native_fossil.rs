@@ -9,8 +9,12 @@ use plan9_libventi::{blocktype, Score, VentiConn};
 mod archive;
 #[cfg(feature = "std")]
 mod format;
+#[cfg(all(feature = "std", unix))]
+mod edit;
 #[cfg(feature = "std")]
 pub mod server;
+#[cfg(all(feature = "std", unix))]
+pub use edit::{edit_image, FossilEdit};
 #[cfg(feature = "std")]
 pub use format::{format_image, restore_image};
 
@@ -299,12 +303,28 @@ impl<'a> FossilReader<'a> {
     }
 
     fn find(&mut self, node: &FossilNode, name: &[u8]) -> Result<FossilNode> {
+        self.find_matching(node, |record| Ok(record.name == name))
+    }
+
+    #[cfg(feature = "std")]
+    fn find_qid(&mut self, node: &FossilNode, qid: u64) -> Result<FossilNode> {
+        self.find_matching(node, |record| {
+            let absolute = node.qid_offset.checked_add(record.qid_space.map_or(0, |(base, _)| base))
+                .and_then(|offset| record.qid.checked_add(offset))
+                .ok_or(Error::Eio)?;
+            Ok(absolute == qid)
+        })
+    }
+
+    fn find_matching(
+        &mut self, node: &FossilNode, matches: impl Fn(&DirectoryRecord<'_>) -> Result<bool>,
+    ) -> Result<FossilNode> {
         let metadata = node.metadata.ok_or(Error::Enotdir)?;
         for index in 0..metadata.size.div_ceil(metadata.data_size as u64) {
             let block = self.stream_block(metadata, index)?;
             for record in meta_records(&block)? {
                 let record = DirectoryRecord::parse(record)?;
-                if record.name == name {
+                if matches(&record)? {
                     let child = self.node(node.data, node.qid_offset, record)?;
                     self.check_epoch(child.data)?;
                     if let Some(metadata) = child.metadata {

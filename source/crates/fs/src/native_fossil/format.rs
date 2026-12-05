@@ -288,7 +288,8 @@ fn record(name: &[u8], source: u32, qid: u64, now: u32) -> Vec<u8> {
     for _ in 0..3 {
         bytes.extend_from_slice(b"\0\x03adm");
     }
-    for field in [now, 0, now, now, DIR_MODE | 0o555] {
+    let permissions = if name == b"active" { 0o755 } else { 0o555 };
+    for field in [now, 0, now, now, DIR_MODE | permissions] {
         bytes.extend_from_slice(&field.to_be_bytes());
     }
     bytes
