@@ -101,7 +101,7 @@ pub struct ProcSegment {
     pub(crate) attachment: Option<crate::usersegment::Attachment>,
     /// Page table for this segment (indices for 4KB pages)
     /// Each entry is the PTE value or 0 if not present
-    page_table: [u64; 512],
+    page_table: Arc<Spinlock<[u64; 512]>>,
     /// Profile data for this segment (if profiling enabled)
     pub profile: Option<ProfileData>,
     /// Reference count for shared segments
@@ -121,11 +121,30 @@ impl ProcSegment {
             flen: 0,
             mmap: false,
             attachment: None,
-            page_table: [0; 512],
+            page_table: Arc::new(Spinlock::new([0; 512])),
             profile: None,
             refcount: 1,
             lock: Spinlock::new(()),
         }
+    }
+
+    pub(crate) fn fork_shared(&self) -> Option<Self> {
+        Some(Self {
+            segtype: self.segtype,
+            base: self.base,
+            top: self.top,
+            fstart: self.fstart,
+            flen: self.flen,
+            mmap: self.mmap,
+            attachment: match &self.attachment {
+                Some(attachment) => Some(attachment.fork(true)?),
+                None => None,
+            },
+            page_table: Arc::clone(&self.page_table),
+            profile: None,
+            refcount: self.refcount,
+            lock: Spinlock::new(()),
+        })
     }
 
     /// Get segment size in bytes
@@ -136,7 +155,7 @@ impl ProcSegment {
     /// Get the page table entry for a given page index
     pub fn get_pte(&self, page_idx: usize) -> u64 {
         if page_idx < 512 {
-            self.page_table[page_idx]
+            self.page_table.lock()[page_idx]
         } else {
             0
         }
@@ -145,7 +164,7 @@ impl ProcSegment {
     /// Set the page table entry for a given page index
     pub fn set_pte(&mut self, page_idx: usize, entry: u64) {
         if page_idx < 512 {
-            self.page_table[page_idx] = entry;
+            self.page_table.lock()[page_idx] = entry;
         }
     }
 
@@ -624,6 +643,7 @@ impl SavedUserFrame {
         self.pc = value;
         self.gpr[25] = value;
     }
+    pub fn set_arg(&mut self, value: u64) { self.gpr[4] = value; }
     pub fn set_stack(&mut self, value: u64) { self.gpr[29] = value; }
     pub fn set_ret(&mut self, value: u64) { self.gpr[2] = value; }
     pub fn set_note_args(&mut self, registers: u64, message: u64) {
@@ -660,6 +680,7 @@ impl SavedUserFrame {
         self.pc = value;
         self.gpr[12] = value;
     }
+    pub fn set_arg(&mut self, value: u64) { self.gpr[3] = value; }
     pub fn set_stack(&mut self, value: u64) { self.gpr[1] = value; }
     pub fn set_ret(&mut self, value: u64) { self.gpr[3] = value; }
     pub fn set_note_args(&mut self, registers: u64, message: u64) {
@@ -702,6 +723,10 @@ impl SavedUserFrame {
     pub fn set_entry(&mut self, value: u64) {
         self.pc = value;
         self.npc = value.wrapping_add(4);
+    }
+    pub fn set_arg(&mut self, value: u64) {
+        if self.status & Self::NATIVE_ABI != 0 { self.globals[1] = value; }
+        else { self.out[0] = value; }
     }
     pub fn set_stack(&mut self, value: u64) {
         if self.status & Self::NATIVE_ABI != 0 { self.globals[1] = value; }
@@ -765,6 +790,19 @@ impl SavedUserFrame {
         { self.rip = v; }
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
         { self.pc = v; }
+    }
+
+    pub fn set_arg(&mut self, value: u64) {
+        #[cfg(target_arch = "x86_64")]
+        { self.rdi = value; }
+        #[cfg(target_arch = "aarch64")]
+        { self.x[0] = value; }
+        #[cfg(target_arch = "riscv64")]
+        { self.x[10] = value; }
+        #[cfg(target_arch = "loongarch64")]
+        { self.x[3] = value; }
+        #[cfg(target_arch = "x86")]
+        { self.rdi = value & u64::from(u32::MAX); }
     }
 
     /// Set the user stack pointer.
@@ -1875,6 +1913,12 @@ pub struct Proc {
     pub seg: Vec<Option<ProcSegment>>,
     /// Page directory physical address
     pub mmupdb: PhysAddr,
+    pub thread_group: Pid,
+    pub thread_stack: Option<(u64, u64)>,
+    /// Thread this process is currently joining.
+    pub waiting_thread: Option<Pid>,
+    /// Thread-group member currently joining this process.
+    pub thread_joiner: Option<Pid>,
 
     // === Hierarchy ===
     /// Parent process
@@ -2057,6 +2101,10 @@ impl Proc {
             kstack_size: 0,
             seg: (0..NSEG).map(|_| None).collect(),
             mmupdb: PhysAddr::new(0),
+            thread_group: 0,
+            thread_stack: None,
+            waiting_thread: None,
+            thread_joiner: None,
             parent: None,
             nchild: 0,
             nwait: 0,
@@ -2582,7 +2630,10 @@ impl ProcTable {
 
             // Check if PID is in use
             let index = (pid % NPROC as Pid) as usize;
-            if self.processes[index].is_none() {
+            if self.processes[index].is_none()
+                && !self.iter().any(|proc| proc.thread_group == pid)
+                && !crate::syscall::thread_tid_reserved(pid)
+            {
                 return Some(pid);
             }
 

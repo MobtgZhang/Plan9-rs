@@ -384,10 +384,20 @@ pub fn load_init(boot: &BootInfo) -> Option<InitImage> {
 static ADDRESS_SPACES: Spinlock<alloc::collections::BTreeMap<u64, OwnedMappings>> =
     Spinlock::new(alloc::collections::BTreeMap::new());
 
-#[derive(Default)]
 struct OwnedMappings {
     tables: Vec<PhysAddr>,
     pages: alloc::collections::BTreeMap<(u64, usize), MappedPage>,
+    references: usize,
+}
+
+impl Default for OwnedMappings {
+    fn default() -> Self {
+        Self {
+            tables: Vec::new(),
+            pages: alloc::collections::BTreeMap::new(),
+            references: 1,
+        }
+    }
 }
 
 enum MappedPage {
@@ -491,7 +501,15 @@ pub(crate) fn release_user_root(root: PhysAddr) {
     if root.as_u64() == 0 {
         return;
     }
-    let mappings = ADDRESS_SPACES.lock().remove(&root.as_u64());
+    let mappings = {
+        let mut spaces = ADDRESS_SPACES.lock();
+        let Some(mappings) = spaces.get_mut(&root.as_u64()) else { return };
+        if mappings.references > 1 {
+            mappings.references -= 1;
+            return;
+        }
+        spaces.remove(&root.as_u64())
+    };
     if let Some(mappings) = mappings {
         for page in mappings.pages.into_values() {
             page.release();
@@ -501,6 +519,16 @@ pub(crate) fn release_user_root(root: PhysAddr) {
         }
     }
     let _ = crate::vm::free_frame(root);
+}
+
+pub(crate) fn retain_user_root(root: PhysAddr) -> bool {
+    if root.as_u64() == 0 {
+        return false;
+    }
+    let mut spaces = ADDRESS_SPACES.lock();
+    let Some(mappings) = spaces.get_mut(&root.as_u64()) else { return false };
+    mappings.references = mappings.references.saturating_add(1);
+    true
 }
 
 pub unsafe fn map_user_page(root: PhysAddr, vaddr: u64, paddr: u64, flags: u64) -> Option<()> {

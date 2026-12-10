@@ -82,6 +82,9 @@ pub const SYS_UPDATE_GROUP: usize = 80;
 pub const SYS_PIPE_SHUTDOWN_WRITE: usize = 81;
 pub const SYS_OPEN_INTO: usize = 82;
 pub const SYS_CREATE_INTO: usize = 83;
+pub const SYS_THREADCREATE: usize = 84;
+pub const SYS_THREADEXIT: usize = 85;
+pub const SYS_THREADWAIT: usize = 86;
 pub const ENOENT: i64 = -12;
 pub const EINTR: i64 = -13;
 pub const EAGAIN: i64 = -14;
@@ -607,6 +610,23 @@ pub fn yield_cpu() -> i64 {
 /// Sleep for `ms` milliseconds.
 pub fn sleep_ms(ms: u64) -> i64 {
     unsafe { syscall1(SYS_SLEEP, ms) }
+}
+
+/// Create a kernel-scheduled thread with a caller-mapped writable stack.
+pub fn threadcreate(entry: extern "C" fn(usize), argument: usize, stack: &mut [u8]) -> i64 {
+    unsafe { syscall4(SYS_THREADCREATE, entry as usize as u64, argument as u64,
+        stack.as_mut_ptr() as u64, stack.len() as u64) }
+}
+
+/// Terminate the calling thread and publish its join status.
+pub fn threadexit(status: i32) -> ! {
+    unsafe { syscall1(SYS_THREADEXIT, status as u64); }
+    loop { core::hint::spin_loop(); }
+}
+
+/// Join one thread in the calling process's thread group.
+pub fn threadwait(tid: i64) -> i64 {
+    unsafe { syscall1(SYS_THREADWAIT, tid as u64) }
 }
 
 /// Read directory names: newline-separated stream into `buf`.

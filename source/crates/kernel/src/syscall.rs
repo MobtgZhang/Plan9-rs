@@ -7,6 +7,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::collections::VecDeque;
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -92,11 +93,11 @@ pub mod nr {
     /// wakeup - wake sleeping process
     pub const WAKEUP: usize = 30;
     /// threadcreate - create thread
-    pub const THREADCREATE: usize = 31;
+    pub const THREADCREATE: usize = 84;
     /// threadexit - terminate thread
-    pub const THREADEXIT: usize = 32;
+    pub const THREADEXIT: usize = 85;
     /// threadwait - wait for thread
-    pub const THREADWAIT: usize = 32;
+    pub const THREADWAIT: usize = 86;
     /// yield - yield processor
     pub const YIELD: usize = 33;
     /// alarm - alarm clock
@@ -200,7 +201,7 @@ pub mod nr {
     pub const PIPE_SHUTDOWN_WRITE: usize = 81;
     pub const OPEN_INTO: usize = 82;
     pub const CREATE_INTO: usize = 83;
-    pub const NUM: usize = CREATE_INTO + 1;
+    pub const NUM: usize = THREADWAIT + 1;
 }
 
 /// Plan 9 rfork ABI flags supported by this kernel.
@@ -240,6 +241,7 @@ pub enum Error {
     Eisdir,      // Is a directory
     Einval,     // Invalid argument
     Ebadf,      // Bad file descriptor
+    Enotsup,    // Operation not supported
     Enoent,     // No such file or directory
     Eintr,      // Interrupted
     Eagain,     // Try again
@@ -279,6 +281,7 @@ impl Error {
             Self::Enomem => b"out of memory",
             Self::Eio => b"i/o error",
             Self::Ebadfd | Self::Ebadf => b"fd out of range or not open",
+            Self::Enotsup => b"operation not supported",
             Self::Ebadusefd => b"inappropriate use of fd",
             Self::Enofd => b"no free file descriptors",
             Self::Eismtpt => b"is a mount point",
@@ -333,6 +336,7 @@ impl Error {
             Self::Eisdir => -9,
             Self::Einval => -10,
             Self::Ebadf => -11,
+            Self::Enotsup => -38,
             Self::Enoent => -12,
             Self::Eintr => -13,
             Self::Eagain => -14,
@@ -410,7 +414,7 @@ impl From<crate::vfs::VfsError> for Error {
             crate::vfs::VfsError::Enotdir => Error::Enotdir,
             crate::vfs::VfsError::Eexists => Error::Eexists,
             crate::vfs::VfsError::Enametoolong => Error::Einval,
-            crate::vfs::VfsError::Enotsup => Error::Failed,
+            crate::vfs::VfsError::Enotsup => Error::Enotsup,
             crate::vfs::VfsError::Unknown => Error::Failed,
             crate::vfs::VfsError::Remote(error) => Error::Remote(error),
         }
@@ -438,7 +442,7 @@ impl From<crate::dev::Error> for Error {
             crate::dev::Error::Eagain => Error::Eagain,
             crate::dev::Error::Eintr => Error::Eintr,
             crate::dev::Error::Einval => Error::Einval,
-            crate::dev::Error::Enotsup => Error::Failed,
+            crate::dev::Error::Enotsup => Error::Enotsup,
             crate::dev::Error::Eclosed => Error::Ebadfd,
             crate::dev::Error::Unknown => Error::Failed,
             crate::dev::Error::Remote(error) => Error::Remote(error),
@@ -922,22 +926,18 @@ fn sys_internalwait(frame: &SyscallFrame) -> Result<usize> {
         }
         cursor = &mut cursor.as_mut().unwrap().next;
     }
-    let child_pid = if pid > 0 {
-        pid as u32
-    } else {
-        scheduler().procs.iter()
-            .find(|child| child.parent == Some(parent.pid))
-            .map(|child| child.pid).ok_or(Error::Enochild)?
-    };
-    let child = crate::proc::find_proc(child_pid).ok_or(Error::Enochild)?;
-    if child.parent != Some(parent.pid) {
+    let child_pid = pid.max(0) as Pid;
+    if !scheduler().procs.iter().any(|child| {
+        child.parent == Some(parent.pid) && child.state != State::Broken
+            && (child_pid == 0 || process_id(child) == child_pid)
+    }) {
         return Err(Error::Enochild);
     }
     if parent.has_pending_signals() {
         return Err(Error::Eintr);
     }
     block_user(parent);
-    parent.waiting_child = Some((if pid > 0 { child_pid } else { 0 }, output));
+    parent.waiting_child = Some((child_pid, output));
     resume_next(ready_user(parent.pid))
 }
 
@@ -952,9 +952,21 @@ pub(crate) fn interrupt_user_wait(proc: &mut Proc) {
         | proc.waiting_stop.take().is_some()
         | proc.sleep_deadline.take().is_some()
         | proc.semaphore_wait.take().is_some();
-    if interrupted {
+    if cancel_thread_join(proc) || interrupted {
         wake_child_wait(proc, Err(Error::Eintr));
     }
+}
+
+fn cancel_thread_join(proc: &mut Proc) -> bool {
+    if let Some(tid) = proc.waiting_thread.take() {
+        if let Some(target) = crate::proc::find_proc(tid) {
+            if target.thread_joiner == Some(proc.pid) {
+                target.thread_joiner = None;
+            }
+        }
+        return true;
+    }
+    false
 }
 
 pub(crate) fn wake_stop_waiters(pid: crate::proc::Pid, stopped: bool) {
@@ -1000,7 +1012,29 @@ fn block_user(proc: &mut Proc) {
 
 static RETIRED_ROOTS: Spinlock<Vec<crate::plan9_common::types::PhysAddr>> = Spinlock::new(Vec::new());
 static BROKEN_PROCS: Spinlock<VecDeque<Pid>> = Spinlock::new(VecDeque::new());
+static THREAD_EXIT_STATUS: Spinlock<BTreeMap<(Pid, Pid), i32>> = Spinlock::new(BTreeMap::new());
 const MAX_BROKEN_PROCS: usize = 4;
+const MAX_GROUP_THREADS: usize = 128;
+
+pub(crate) fn thread_tid_reserved(tid: Pid) -> bool {
+    THREAD_EXIT_STATUS.lock().keys().any(|&(_, exited)| exited == tid)
+}
+
+fn process_id(proc: &Proc) -> Pid {
+    if proc.thread_group == 0 { proc.pid } else { proc.thread_group }
+}
+
+fn has_thread_peer(proc: &Proc) -> bool {
+    proc.thread_group != 0 && scheduler().procs.iter()
+        .any(|peer| peer.pid != proc.pid && peer.thread_group == proc.thread_group)
+}
+
+fn check_thread_vm_change(proc: &Proc) -> Result<()> {
+    if has_thread_peer(proc) {
+        return Err(Error::Ebusy);
+    }
+    Ok(())
+}
 
 pub(crate) fn resume_user(proc: &'static mut Proc) -> ! {
     if !proc.wired.can_run_on(crate::smp::current_cpu()) {
@@ -1127,6 +1161,7 @@ pub(crate) fn finish_user(pid: crate::proc::Pid, status: i32) -> Option<crate::p
 pub(crate) fn finish_user_with_status(pid: Pid, status: i32, message: Option<alloc::string::String>) -> Option<Pid> {
     let mut proc = scheduler().procs.remove(pid)?;
     proc.cancel_rendezvous();
+    cancel_thread_join(&mut proc);
     drop(proc.semaphore_wait.take());
     drop(proc.mount_io.take());
     drop(proc.pipe_io.take());
@@ -1142,22 +1177,50 @@ pub(crate) fn finish_user_with_status(pid: Pid, status: i32, message: Option<all
     } else {
         crate::init_loader::release_user_root(proc.mmupdb);
     }
-    let next = if broken { None } else { report_user_exit(&mut proc, status, message) };
+    let group = process_id(&proc);
+    let next = if broken {
+        None
+    } else if has_thread_peer(&proc) {
+        finish_user_relationships(&proc, pid, false);
+        let join_status = if status < 0 { 1 } else { status };
+        let joiner = proc.thread_joiner.and_then(crate::proc::find_proc)
+            .filter(|waiter| waiter.thread_group == group && waiter.waiting_thread == Some(pid));
+        if let Some(waiter) = joiner {
+            waiter.waiting_thread = None;
+            wake_child_wait(waiter, Ok(join_status as usize));
+            (waiter.state == State::Ready).then_some(waiter.pid)
+        } else {
+            THREAD_EXIT_STATUS.lock().insert((group, pid), join_status);
+            None
+        }
+    } else {
+        THREAD_EXIT_STATUS.lock().retain(|(owner, _), _| *owner != group);
+        report_user_exit(&mut proc, status, message, group)
+    };
     drop(proc.fgrp.take());
     next
 }
 
-fn report_user_exit(proc: &mut Proc, status: i32, message: Option<alloc::string::String>) -> Option<Pid> {
-    let pid = proc.pid;
+fn finish_user_relationships(proc: &Proc, pid: Pid, group_exit: bool) {
     record_trace(proc, TraceEvent::Dead);
-    for child in scheduler().procs.iter_mut().filter(|child| child.parent == Some(pid)) {
+    for child in scheduler().procs.iter_mut().filter(|child| child.parent == Some(proc.pid)) {
         child.parent = None;
     }
-    wake_stop_waiters(pid, proc.state == State::Broken);
-    if let Some(reader) = proc_wait_reader(pid).and_then(crate::proc::find_proc) {
+    wake_stop_waiters(proc.pid, proc.state == State::Broken);
+    if let Some(reader) = proc_wait_reader(proc.pid).and_then(crate::proc::find_proc) {
         reader.reading_proc_wait = None;
         wake_child_wait(reader, Err(Error::Ebadpid));
     }
+    if group_exit && pid != proc.pid {
+        if let Some(reader) = proc_wait_reader(pid).and_then(crate::proc::find_proc) {
+            reader.reading_proc_wait = None;
+            wake_child_wait(reader, Err(Error::Ebadpid));
+        }
+    }
+}
+
+fn report_user_exit(proc: &mut Proc, status: i32, message: Option<alloc::string::String>, pid: Pid) -> Option<Pid> {
+    finish_user_relationships(proc, pid, true);
     let mut next = None;
     if let Some(parent) = proc.parent.take().and_then(crate::proc::find_proc) {
         parent.nchild = parent.nchild.saturating_sub(1);
@@ -1594,6 +1657,9 @@ fn sys_internalexec(frame: &SyscallFrame) -> Result<usize> {
 }
 
 fn install_exec(image: ExecImage, proc: &mut Proc) -> Result<()> {
+    if has_thread_peer(proc) {
+        return Err(Error::Ebusy);
+    }
     let ExecImage { chan, mut data, path, args, envp } = image;
     let elf = crate::userelf::Image::parse(data.as_slice(), USER_ELF_BIAS,
         USER_BASE..crate::init_loader::USER_STACK_FLOOR);
@@ -1673,6 +1739,11 @@ fn install_exec(image: ExecImage, proc: &mut Proc) -> Result<()> {
         }
     }
     proc.mmupdb = root;
+    proc.thread_stack = None;
+    if proc.thread_group != 0 {
+        THREAD_EXIT_STATUS.lock().retain(|(owner, _), _| *owner != proc.thread_group);
+        proc.thread_group = 0;
+    }
     proc.native_plan9 = native_plan9;
     #[cfg(plan9_aout)]
     { proc.native_image = native_plan9.then(|| alloc::sync::Arc::new(data)); }
@@ -2664,6 +2735,7 @@ fn sys_internalremove(frame: &SyscallFrame) -> Result<usize> {
 fn sys_internalbrk(frame: &SyscallFrame) -> Result<usize> {
     let new_addr = frame.arg(0);
     let proc = curproc_mut().ok_or(Error::Eperm)?;
+    check_thread_vm_change(proc)?;
     #[cfg(plan9_aout)]
     if proc.native_plan9 {
         return crate::plan9native::resize_bss(proc, None, new_addr);
@@ -3326,7 +3398,7 @@ fn sys_internalsysnoted(frame: &SyscallFrame) -> Result<usize> {
         restored
     };
     if !proc.find_segment(restored.entry()).is_some_and(|segment| segment.segtype == SegType::Text)
-        || !proc.find_segment(restored.stack()).is_some_and(|segment| segment.segtype == SegType::Stack)
+        || !user_stack_contains(proc, restored.stack(), restored.stack())
     {
         return Err(Error::Efault);
     }
@@ -3352,7 +3424,7 @@ fn note_exit_message(proc: &Proc) -> Option<alloc::string::String> {
 fn terminate_note(proc: &mut Proc) -> ! {
     let pid = proc.pid;
     let message = note_exit_message(proc);
-    if !proc.last_note.is_some_and(|note| note.flag == DEBUG_NOTE) {
+    if proc.thread_group != 0 || !proc.last_note.is_some_and(|note| note.flag == DEBUG_NOTE) {
         resume_next(finish_user_with_status(pid, 1, message).or_else(|| ready_user(pid)));
     }
     let reason = message.as_deref().unwrap_or("sys: trap");
@@ -3373,7 +3445,7 @@ fn terminate_note(proc: &mut Proc) -> ! {
     proc.stop_on_return = false;
     proc.stop_on_syscall = false;
     proc.alarm.cancel();
-    let next = report_user_exit(proc, 1, message);
+    let next = report_user_exit(proc, 1, message, pid);
     drop(proc.fgrp.take());
     drop(proc.dot.take());
     drop(proc.egrp.take());
@@ -3393,10 +3465,17 @@ fn terminate_note(proc: &mut Proc) -> ! {
 
 pub(crate) fn put_note_bytes(proc: &Proc, address: u64, bytes: &[u8]) -> Result<()> {
     let end = address.checked_add(bytes.len() as u64).ok_or(Error::Efault)?;
-    if !proc.find_segment(address).is_some_and(|seg| seg.segtype == crate::proc::SegType::Stack && end <= seg.top) {
+    if !user_stack_contains(proc, address, end) {
         return Err(Error::Efault);
     }
     put_user_bytes(proc, address, bytes)
+}
+
+fn user_stack_contains(proc: &Proc, address: u64, end: u64) -> bool {
+    if let Some((low, high)) = proc.thread_stack {
+        return (low..high).contains(&address) && end <= high;
+    }
+    proc.find_segment(address).is_some_and(|segment| segment.segtype == SegType::Stack && end <= segment.top)
 }
 
 pub(crate) fn put_user_bytes(proc: &Proc, mut address: u64, mut bytes: &[u8]) -> Result<()> {
@@ -4184,58 +4263,127 @@ impl ThreadGroup {
 /// Creates a new thread within the current process.
 /// The thread shares the process's address space but has its own stack.
 fn sys_internalthreadcreate(frame: &SyscallFrame) -> Result<usize> {
-    let func = frame.arg(0);  // Thread function
-    let arg = frame.arg(1);    // Argument to function
-    let stack_size = frame.arg(2);  // Stack size
-
-    let _proc = curproc_mut().ok_or(Error::Eperm)?;
-
-    // In a full implementation, this would:
-    // 1. Allocate a new kernel stack
-    // 2. Set up the thread's context (sched label)
-    // 3. Create the thread structure
-    // 4. Add to process's thread list
-    // 5. Return the TID
-
-    // For now, return error as thread support is stub
-    let _ = func;
-    let _ = arg;
-    let _ = stack_size;
-    Err(Error::Ebadf)
+    if !cfg!(target_arch = "x86_64") {
+        return Err(Error::Enotsup);
+    }
+    let entry = frame.arg(0);
+    let argument = frame.arg(1);
+    let stack = frame.arg(2);
+    let stack_size = usize::try_from(frame.arg(3)).map_err(|_| Error::Einval)?;
+    if entry == 0 || stack_size < 256 || stack_size > 8 * 1024 * 1024 {
+        return Err(Error::Einval);
+    }
+    let stack_end = stack.checked_add(stack_size as u64).ok_or(Error::Efault)?;
+    let caller = curproc_mut().ok_or(Error::Eperm)?;
+    if caller.native_plan9 {
+        return Err(Error::Enotsup);
+    }
+    if !caller.find_segment(entry).is_some_and(|segment| segment.segtype == SegType::Text) {
+        return Err(Error::Efault);
+    }
+    let group = process_id(caller);
+    let mut members = 0;
+    for peer in scheduler().procs.iter().filter(|peer| process_id(peer) == group) {
+        members += 1;
+        if peer.thread_stack.is_some_and(|(low, high)| stack < high && low < stack_end)
+            || peer.thread_stack.is_none() && peer.user_frame
+                .is_some_and(|active| stack <= active.stack() && active.stack() < stack_end)
+        {
+            return Err(Error::Einval);
+        }
+    }
+    let exited = THREAD_EXIT_STATUS.lock().range((group, 0)..=(group, Pid::MAX)).count();
+    if members + exited >= MAX_GROUP_THREADS {
+        return Err(Error::Eagain);
+    }
+    user_buffer(caller, stack, stack_size, true)?;
+    let mut child = Box::new(Proc::new());
+    let child_pid = scheduler().procs.alloc_pid().ok_or(Error::Eagain)?;
+    child.pid = child_pid;
+    child.thread_group = group;
+    child.thread_stack = Some((stack, stack_end));
+    child.state = State::Ready;
+    child.parent = caller.parent;
+    child.pri = caller.pri;
+    child.basepri = caller.basepri;
+    child.user = caller.user;
+    child.text = caller.text;
+    child.uid = caller.uid;
+    child.gid = caller.gid;
+    child.groups.clone_from(&caller.groups);
+    child.uname = caller.uname;
+    child.note_group = caller.note_group;
+    child.notify = caller.notify;
+    child.rgrp = alloc::sync::Arc::clone(&caller.rgrp);
+    child.fork_groups(Some(caller), crate::proc::rfork::FLAGFDG);
+    for (index, segment) in caller.seg.iter().enumerate() {
+        if let Some(segment) = segment {
+            child.seg[index] = Some(segment.fork_shared().ok_or(Error::Enomem)?);
+        }
+    }
+    let caller_frame = caller.user_frame.ok_or(Error::Eperm)?;
+    let mut initial = crate::proc::SavedUserFrame::default();
+    initial.set_entry(entry);
+    initial.set_arg(argument);
+    let initial_stack = (stack_end & !15) - 8;
+    put_user_bytes(caller, initial_stack, &[0; 8])?;
+    initial.set_stack(initial_stack);
+    initial.restore_mode_from(&caller_frame);
+    child.user_frame = Some(initial);
+    child.wtime = plan9_arch::hal::timer::ms_since_boot();
+    if !crate::init_loader::retain_user_root(caller.mmupdb) {
+        return Err(Error::Eagain);
+    }
+    child.mmupdb = caller.mmupdb;
+    if scheduler().procs.add(child).is_none() {
+        crate::init_loader::release_user_root(caller.mmupdb);
+        return Err(Error::Eagain);
+    }
+    caller.thread_group = group;
+    Ok(child_pid as usize)
 }
 
 /// THREADEXIT - terminate thread
 ///
 /// Terminates the current thread. If it's the last thread in the process,
 /// the entire process exits.
-fn sys_internalthreadexit(_frame: &SyscallFrame) -> Result<usize> {
-    // Get current process
-    let _proc = curproc_mut().ok_or(Error::Eperm)?;
-
-    // In a full implementation:
-    // 1. Free the thread's stack
-    // 2. Remove thread from process's thread list
-    // 3. If last thread, call scheduler().exit()
-    // 4. Otherwise, call scheduler().yield_()
-
-    // For now, just exit the process
-    scheduler().exit(0);
-    Ok(0)
+fn sys_internalthreadexit(frame: &SyscallFrame) -> Result<usize> {
+    let status = i32::try_from(frame.arg(0)).map_err(|_| Error::Einval)?;
+    exit_current(status)
 }
 
 /// THREADWAIT - wait for thread to exit
 ///
-/// Waits for a specific thread or any thread to exit.
+/// Waits for a specific thread in the calling thread group.
 fn sys_internalthreadwait(frame: &SyscallFrame) -> Result<usize> {
-    let _tid_ptr = frame.arg(0);  // Pointer to store TID
-    let _status_ptr = frame.arg(1);  // Pointer to store exit status
-
-    // In a full implementation, this would:
-    // 1. Add process to wait queue for thread exits
-    // 2. Call scheduler to sleep
-    // 3. Return when a thread exits
-
-    Err(Error::Ebadf)
+    let tid = Pid::try_from(frame.arg(0)).map_err(|_| Error::Enochild)?;
+    let waiter = curproc_mut().ok_or(Error::Eperm)?;
+    if tid == 0 || tid == waiter.pid {
+        return Err(Error::Einval);
+    }
+    let group = process_id(waiter);
+    if let Some(status) = THREAD_EXIT_STATUS.lock().remove(&(group, tid)) {
+        return Ok(status as usize);
+    }
+    let mut dependency = tid;
+    loop {
+        if dependency == waiter.pid {
+            return Err(Error::Einval);
+        }
+        let thread = crate::proc::find_proc(dependency).ok_or(Error::Enochild)?;
+        if process_id(thread) != group || (dependency == tid && thread.thread_joiner.is_some()) {
+            return Err(Error::Enochild);
+        }
+        let Some(next) = thread.waiting_thread else { break };
+        dependency = next;
+    }
+    if waiter.has_pending_signals() {
+        return Err(Error::Eintr);
+    }
+    crate::proc::find_proc(tid).ok_or(Error::Enochild)?.thread_joiner = Some(waiter.pid);
+    waiter.waiting_thread = Some(tid);
+    block_user(waiter);
+    resume_next(ready_user(waiter.pid))
 }
 
 /// YIELD - yield processor.
@@ -4261,12 +4409,29 @@ fn sys_internalyield(_frame: &SyscallFrame) -> Result<usize> {
     Ok(0)
 }
 
+#[cfg(test)]
+mod syscall_number_tests {
+    use super::nr;
+
+    #[test]
+    fn thread_syscalls_have_distinct_slots_outside_existing_abi() {
+        let thread_calls = [nr::THREADCREATE, nr::THREADEXIT, nr::THREADWAIT];
+        assert_ne!(thread_calls[0], thread_calls[1]);
+        assert_ne!(thread_calls[0], thread_calls[2]);
+        assert_ne!(thread_calls[1], thread_calls[2]);
+        assert!(thread_calls.iter().all(|number| *number >= nr::CREATE_INTO + 1));
+        assert_eq!(nr::NUM, nr::THREADWAIT + 1);
+    }
+}
+
 fn sys_internalsegbrk(frame: &SyscallFrame) -> Result<usize> {
     let proc = curproc_mut().ok_or(Error::Eperm)?;
+    check_thread_vm_change(proc)?;
     crate::usersegment::resize(proc, frame.arg(0), frame.arg(1))
 }
 
 fn sys_internalsegattach(frame: &SyscallFrame) -> Result<usize> {
+    check_thread_vm_change(curproc().ok_or(Error::Eperm)?)?;
     #[cfg(plan9_aout)]
     if curproc().is_some_and(|proc| proc.native_plan9) {
         let name = copy_cstring_from_user(frame.arg(1))?;
@@ -4279,11 +4444,13 @@ fn sys_internalsegattach(frame: &SyscallFrame) -> Result<usize> {
 
 fn sys_internalsegdetach(frame: &SyscallFrame) -> Result<usize> {
     let proc = curproc_mut().ok_or(Error::Eperm)?;
+    check_thread_vm_change(proc)?;
     crate::usersegment::detach(proc, frame.arg(0))
 }
 
 fn sys_internalsegfree(frame: &SyscallFrame) -> Result<usize> {
     let proc = curproc().ok_or(Error::Eperm)?;
+    check_thread_vm_change(proc)?;
     crate::usersegment::free(proc, frame.arg(0), frame.arg(1))
 }
 
@@ -4363,7 +4530,7 @@ fn sys_internalflock(frame: &SyscallFrame) -> Result<usize> {
 fn sys_internalsymlink(frame: &SyscallFrame) -> Result<usize> {
     let target = copy_cstring_from_user(frame.arg(0))?;
     let link = copy_cstring_from_user(frame.arg(1))?;
-    crate::vfs::symlink(&target, &link).map(|()| 0).map_err(|_| Error::Einval)
+    crate::vfs::symlink(&target, &link).map(|()| 0).map_err(Error::from)
 }
 
 /// READLINK - read symbolic link
@@ -4382,9 +4549,10 @@ fn sys_internalreadlink(frame: &SyscallFrame) -> Result<usize> {
     let bufsize = frame.arg(2) as usize;
     let proc = curproc().ok_or(Error::Eperm)?;
     user_buffer(proc, address, bufsize, true)?;
-    let mut buf = [0; 256];
-    let length = buf.len().min(bufsize);
-    let count = crate::vfs::readlink(&path, &mut buf[..length]).map_err(|_| Error::Einval)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(bufsize).map_err(|_| Error::Enomem)?;
+    buf.resize(bufsize, 0);
+    let count = crate::vfs::readlink(&path, &mut buf).map_err(Error::from)?;
     put_user_bytes(proc, address, &buf[..count])?;
     Ok(count)
 }

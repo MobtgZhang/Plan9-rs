@@ -97,7 +97,7 @@ fn counter(proc: &Proc, address: u64) -> Result<(Key, &AtomicI32)> {
     if segment.top - address < WIDTH {
         return Err(Error::Efault);
     }
-    let owner = Segment::Private(proc.pid);
+    let owner = Segment::Private(if proc.thread_group == 0 { proc.pid } else { proc.thread_group });
     #[cfg(plan9_aout)]
     let owner = segment.attachment.as_ref().map_or(owner, |backing| Segment::Attached(backing.identity()));
     let pointer = crate::syscall::writable_user_pointer(proc, address, WIDTH as usize)?;
