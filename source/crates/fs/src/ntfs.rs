@@ -147,26 +147,7 @@ impl NtfsFilesystem {
         //   parent (8), times (32), allocated (8), data size (8),
         //   attributes (4), reparse (4), name_len (1), namespace (1),
         //   UTF-16LE name.
-        let data = a.data_start;
-        if data + 66 > rec.len() {
-            return Vec::new();
-        }
-        let name_len = rec[data + 64] as usize;
-        let mut out = Vec::new();
-        for i in 0..name_len {
-            let off = data + 66 + i * 2;
-            if off + 2 > rec.len() {
-                break;
-            }
-            let cu = u16::from_le_bytes([rec[off], rec[off + 1]]);
-            if cu < 0x80 {
-                out.push(cu as u8);
-            } else {
-                // Approximate non-ASCII code units as their low byte.
-                out.push((cu & 0xFF) as u8);
-            }
-        }
-        out
+        decode_file_name(rec, a)
     }
 
     fn parent_of(&self, rec: &[u8], a: &Attr) -> u64 {
@@ -229,6 +210,23 @@ impl NtfsFilesystem {
         }
         Ok(out)
     }
+}
+
+fn decode_file_name(rec: &[u8], attr: &Attr) -> Vec<u8> {
+    let Some(header_end) = attr.data_start.checked_add(66) else { return Vec::new() };
+    if header_end > rec.len() {
+        return Vec::new();
+    }
+    let name_len = rec[attr.data_start + 64] as usize;
+    let Some(byte_len) = name_len.checked_mul(2) else { return Vec::new() };
+    let Some(end) = header_end.checked_add(byte_len) else { return Vec::new() };
+    if end > rec.len() {
+        return Vec::new();
+    }
+    let units = rec[header_end..end]
+        .chunks_exact(2)
+        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]));
+    alloc::string::String::from_utf16_lossy(&units.collect::<Vec<_>>()).into_bytes()
 }
 
 impl Filesystem for NtfsFilesystem {
@@ -393,4 +391,42 @@ fn decode_runlist(bytes: &[u8]) -> Result<Vec<Run>> {
         vcn += length;
     }
     Ok(runs)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use super::{decode_file_name, Attr};
+
+    fn record_for_name(units: &[u16]) -> (Vec<u8>, Attr) {
+        let mut record = vec![0; 66 + units.len() * 2];
+        record[64] = units.len() as u8;
+        for (index, unit) in units.iter().enumerate() {
+            record[66 + index * 2..68 + index * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        let attr = Attr {
+            typ: 0x30,
+            non_resident: false,
+            data_size: 0,
+            data_start: 0,
+            mapping_start: 0,
+            mapping_end: 0,
+            name_len: 0,
+        };
+        (record, attr)
+    }
+
+    #[test]
+    fn decodes_bmp_and_surrogate_pair_as_utf8() {
+        let (record, attr) = record_for_name(&[0x4e2d, 0xd83d, 0xde00]);
+        assert_eq!(decode_file_name(&record, &attr), "中😀".as_bytes());
+    }
+
+    #[test]
+    fn replaces_unpaired_surrogates_and_rejects_truncated_name() {
+        let (record, attr) = record_for_name(&[0xd800]);
+        assert_eq!(decode_file_name(&record, &attr), "�".as_bytes());
+        assert!(decode_file_name(&record[..67], &attr).is_empty());
+    }
 }
