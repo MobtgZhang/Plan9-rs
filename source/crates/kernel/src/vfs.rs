@@ -553,6 +553,8 @@ pub(crate) struct PathLookup {
     must_be_directory: bool,
     follow_final_mount: bool,
     final_mounts: Option<Vec<MountEntry>>,
+    follow_symlinks: bool,
+    followed_symlinks: usize,
 }
 
 impl PathLookup {
@@ -566,7 +568,13 @@ impl PathLookup {
         let components = rest.map(parse_path).unwrap_or_default().into_iter().map(<[u8]>::to_vec).collect();
         Ok(Self { components, path, current: Some(current), component: None, pending: None,
             for_create: false, create_parent: None, missing_name: None, walk_error: None, must_be_directory,
-            follow_final_mount: true, final_mounts: None })
+            follow_final_mount: true, final_mounts: None, follow_symlinks: true, followed_symlinks: 0 })
+    }
+
+    fn no_follow(path: &[u8]) -> Result<Self, VfsError> {
+        let mut lookup = Self::new(path)?;
+        lookup.follow_symlinks = false;
+        Ok(lookup)
     }
 
     fn mount_target(path: &[u8]) -> Result<Self, VfsError> {
@@ -625,7 +633,36 @@ impl PathLookup {
                     self.pending = Some((candidate, walk));
                     continue;
                 }
+                let parent = candidate.dup();
                 match candidate.walk_to(name) {
+                    Ok(Some(qid)) if qid.type_ & dev::qidtype::LINK != 0
+                        && (self.follow_symlinks || !self.components.is_empty()) =>
+                    {
+                        self.followed_symlinks += 1;
+                        if self.followed_symlinks > 40 {
+                            return Err(VfsError::Einval);
+                        }
+                        let length = candidate.stat()?.length;
+                        let length = usize::try_from(length).map_err(|_| VfsError::Enametoolong)?;
+                        if length > 4096 {
+                            return Err(VfsError::Enametoolong);
+                        }
+                        let mut target = vec![0; length];
+                        let read = candidate.readlink(&mut target)?;
+                        target.truncate(read);
+                        let base = if target.starts_with(b"/") { namespace_root()? } else { parent };
+                        let mut target_components: VecDeque<Vec<u8>> = parse_path(&target)
+                            .into_iter()
+                            .map(<[u8]>::to_vec)
+                            .collect();
+                        target_components.append(&mut self.components);
+                        self.components = target_components;
+                        self.current = Some(base);
+                        self.component = None;
+                        self.pending = None;
+                        self.path = None;
+                        self.walk_error = None;
+                    }
                     Ok(Some(_)) => {
                         self.current = Some(candidate);
                         self.component = None;
@@ -751,6 +788,16 @@ impl Chan {
     pub fn create(&mut self, name: &str, mode: u8, perm: u32) -> Result<(), VfsError> {
         let dev = devs_mut().get_mut(self.dev).ok_or(VfsError::Enoent)?;
         dev.create(self, name, mode, perm).map_err(VfsError::from_dev_error)
+    }
+
+    pub fn symlink(&mut self, name: &str, target: &[u8]) -> Result<(), VfsError> {
+        let device = devs_mut().get_mut(self.dev).ok_or(VfsError::Enoent)?;
+        device.symlink(self, name, target).map_err(VfsError::from_dev_error)
+    }
+
+    pub fn readlink(&mut self, buf: &mut [u8]) -> Result<usize, VfsError> {
+        let device = devs_mut().get_mut(self.dev).ok_or(VfsError::Enoent)?;
+        device.readlink(self, buf).map_err(VfsError::from_dev_error)
     }
 
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, VfsError> {
@@ -1747,12 +1794,21 @@ pub fn sys_flock(_fd: i32, _operation: i32) -> Result<(), VfsError> {
     Err(VfsError::Enotsup)
 }
 
-pub fn symlink(_target: &[u8], _link: &[u8]) -> Result<(), VfsError> {
-    Err(VfsError::Enotsup)
+pub fn symlink(target: &[u8], link: &[u8]) -> Result<(), VfsError> {
+    let split = link.iter().rposition(|byte| *byte == b'/');
+    let (parent, name) = split.map_or((&b""[..], link), |index| (&link[..index], &link[index + 1..]));
+    let name = core::str::from_utf8(name).map_err(|_| VfsError::Einval)?;
+    let parent = if parent.is_empty() { b"/".as_slice() } else { parent };
+    let mut directory = namec(parent, NamecMode::Open(0), 0, 0)?;
+    directory.symlink(name, target)
 }
 
-pub fn readlink(_path: &[u8], _buf: &mut [u8]) -> Result<usize, VfsError> {
-    Err(VfsError::Enotsup)
+pub fn readlink(path: &[u8], buf: &mut [u8]) -> Result<usize, VfsError> {
+    let mut channel = PathLookup::no_follow(path)?.progress(false, false)?.ok_or(VfsError::Eio)?;
+    if channel.qid.type_ & dev::qidtype::LINK == 0 {
+        return Err(VfsError::Einval);
+    }
+    channel.readlink(buf)
 }
 
 // ============================================================================

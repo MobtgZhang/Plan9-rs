@@ -291,6 +291,14 @@ pub trait Dev: Send + Sync {
         let _ = (ch, name, mode, perm);
         Err(Error::Eperm)
     }
+
+    fn symlink(&mut self, _parent: &mut Chan, _name: &str, _target: &[u8]) -> Result<(), Error> {
+        Err(Error::Enotsup)
+    }
+
+    fn readlink(&mut self, _ch: &mut Chan, _buf: &mut [u8]) -> Result<usize, Error> {
+        Err(Error::Enotsup)
+    }
     
     /// Close channel
     fn close(&mut self, _ch: &mut Chan) {}

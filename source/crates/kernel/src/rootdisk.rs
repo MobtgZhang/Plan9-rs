@@ -272,7 +272,8 @@ fn decode(stream: &mut Stream<'_>) -> Result<Vec<RamNode>> {
             acl.push(AclEntry { uid: entry_uid, bits });
         }
         let data = stream.get_bytes(size)?;
-        nodes.push(RamNode { id, name, parent, is_dir, perm, uid, gid, atime, mtime, acl, data });
+        let is_symlink = !is_dir && perm & 0o170000 == 0o120000;
+        nodes.push(RamNode { id, name, parent, is_dir, is_symlink, perm, uid, gid, atime, mtime, acl, data });
     }
     let mut ids = BTreeSet::new();
     let mut directories = BTreeSet::new();

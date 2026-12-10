@@ -41,6 +41,8 @@ pub struct RamNode {
     pub parent: Option<u64>,
     /// Directory flag.
     pub is_dir: bool,
+    /// Symbolic link flag. The target is stored in `data` as raw path bytes.
+    pub is_symlink: bool,
     /// Permission bits (Plan 9 style).
     pub perm: u32,
     /// Owning user id.
@@ -145,6 +147,7 @@ impl RootFsDev {
             name: "/".to_string(),
             parent: None,
             is_dir: true,
+            is_symlink: false,
             perm: 0o755 | 0o40000,
             uid: 0,
             gid: 0,
@@ -340,6 +343,7 @@ impl RootFsDev {
             name: name.to_string(),
             parent: Some(parent),
             is_dir,
+            is_symlink: false,
             perm,
             uid: owner.uid,
             gid: owner.gid,
@@ -506,7 +510,9 @@ impl RootFsDev {
         let mode = if node.is_dir { node.perm | 0x4000_0000 } else { node.perm };
         DirEntry {
             dev: devtype::ROOT,
-            qid: crate::chan::Qid::new(node.id, 0, if node.is_dir {
+            qid: crate::chan::Qid::new(node.id, 0, if node.is_symlink {
+                qidtype::LINK
+            } else if node.is_dir {
                 qidtype::DIR
             } else {
                 qidtype::FILE
@@ -519,6 +525,38 @@ impl RootFsDev {
             uid: node.uid,
             gid: node.gid,
         }
+    }
+
+    pub(crate) fn create_symlink(&self, parent_id: u64, name: &str, target: &[u8]) -> Result<(), DevError> {
+        if name.is_empty() || name.contains(['/', '\0', '\n']) || target.contains(&0) {
+            return Err(DevError::Einval);
+        }
+        let who = Caller::current();
+        let mut nodes = self.nodes.lock();
+        let parent = nodes.iter().find(|node| node.id == parent_id).ok_or(DevError::Enoent)?;
+        if !parent.is_dir {
+            return Err(DevError::Enotdir);
+        }
+        if !permitted(parent, &who, want::WRITE | want::EXEC) {
+            return Err(DevError::Eperm);
+        }
+        if nodes.iter().any(|node| node.parent == Some(parent_id) && node.name == name) {
+            return Err(DevError::Eexists);
+        }
+        let mut link = self.new_node(parent_id, name, false, 0o120777, target.to_vec(), &who);
+        link.is_symlink = true;
+        nodes.push(link);
+        Ok(())
+    }
+
+    pub(crate) fn read_symlink(&self, id: u64, output: &mut [u8]) -> Result<usize, DevError> {
+        let node = self.node(id).ok_or(DevError::Enoent)?;
+        if !node.is_symlink {
+            return Err(DevError::Einval);
+        }
+        let count = output.len().min(node.data.len());
+        output[..count].copy_from_slice(&node.data[..count]);
+        Ok(count)
     }
 
     /// Populate the root from a newc cpio archive.
@@ -584,7 +622,9 @@ impl Dev for RootFsDev {
             Some(c) => c,
             None => return Ok(None),
         };
-        ch.qid = crate::chan::Qid::new(child.id, 0, if child.is_dir {
+        ch.qid = crate::chan::Qid::new(child.id, 0, if child.is_symlink {
+            qidtype::LINK
+        } else if child.is_dir {
             qidtype::DIR
         } else {
             qidtype::FILE
@@ -658,6 +698,14 @@ impl Dev for RootFsDev {
         ch.qid = crate::chan::Qid::new(child.id, 0, if is_dir { qidtype::DIR } else { qidtype::FILE });
         nodes.push(child);
         Ok(())
+    }
+
+    fn symlink(&mut self, parent: &mut Chan, name: &str, target: &[u8]) -> Result<(), DevError> {
+        self.create_symlink(parent.qid.path, name, target)
+    }
+
+    fn readlink(&mut self, ch: &mut Chan, buf: &mut [u8]) -> Result<usize, DevError> {
+        self.read_symlink(ch.qid.path, buf)
     }
 
     fn read(&mut self, ch: &mut Chan, buf: &mut [u8], offset: u64) -> Result<usize, DevError> {
@@ -825,5 +873,24 @@ impl Dev for RootFsDev {
 
     fn as_any_mut(&mut self) -> Option<&mut dyn core::any::Any> {
         Some(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RootFsDev;
+    use crate::dev::Dev;
+
+    #[test]
+    fn symlink_stores_and_reads_the_exact_target() {
+        let mut root = RootFsDev::new();
+        let mut parent = root.attach(None).unwrap();
+        root.symlink(&mut parent, "link", b"../target file").unwrap();
+        let mut link = parent.dup();
+        assert!(root.walk(&mut link, "link").unwrap().is_some());
+        assert_eq!(link.qid.type_ & crate::dev::qidtype::LINK, crate::dev::qidtype::LINK);
+        let mut target = [0; 32];
+        let count = root.readlink(&mut link, &mut target).unwrap();
+        assert_eq!(&target[..count], b"../target file");
     }
 }
