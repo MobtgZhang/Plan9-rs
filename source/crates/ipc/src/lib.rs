@@ -22,32 +22,15 @@ pub mod proc;
 pub mod stack;
 
 // Re-export channel types from channel module
-pub use channel_impl::{
-    // Channel
-    Channel, chancreate, chaninit, chanclose, chanisclosed,
-
-    // Operations
-    send, recv, nbsend, nbrecv,
-
-    // Typed operations
-    sendul, recvul, nbsendul, nbrecvul,
-    sendp, recvp,
-
-    // ALT
-    alt, AltEntry, AltOpType, ChanState,
-
-    // Builder
-    ChanBuilder,
-
-    // Type-safe channel
-    chan,
+pub use channel::{
+    alt, chan, chanclose, chancreate, chaninit, chanisclosed, nbrecv, nbrecvul, nbsend,
+    nbsendul, recv, recvp, recvul, select, send, sendp, sendul, AltEntry, AltOpType, ChanState, Channel,
+    ChannelError,
 };
 
 // Re-export rendezvous functions
 pub use rendez::{
-    _threadrendezvous, _threadflagrendez, _threadbreakrendez,
-    _nextthreadid, _rendezvous_count,
-    RThread,
+    _threadrendezvous, exchange, install_kernel_backend, KernelBackend, Rendez, RendezvousError,
 };
 
 // Re-export pipe

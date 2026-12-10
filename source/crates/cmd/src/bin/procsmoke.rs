@@ -4,6 +4,22 @@
 
 use cmd::syscall::{self, EINTR, RFCFDG, RFFDG, RFMEM, RFNOWAIT, RFPROC};
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+#[cfg(target_arch = "x86_64")]
+use core::sync::atomic::AtomicUsize;
+
+#[cfg(target_arch = "x86_64")]
+#[path = "../ipc.rs"]
+mod ipc;
+
+#[cfg(target_arch = "x86_64")]
+#[global_allocator]
+static IPC_ALLOCATOR: linked_list_allocator::LockedHeap = linked_list_allocator::LockedHeap::empty();
+#[cfg(target_arch = "x86_64")]
+static mut IPC_HEAP: [u8; 4096] = [0; 4096];
+#[cfg(target_arch = "x86_64")]
+static IPC_CHANNEL: plan9_ipc::Channel<usize> = plan9_ipc::Channel::with_capacity(1);
+#[cfg(target_arch = "x86_64")]
+static IPC_DIRECT: plan9_ipc::Channel<usize> = plan9_ipc::Channel::with_capacity(0);
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 const NOTE_PC: usize = 15;
@@ -1450,6 +1466,204 @@ fn check_rendezvous() -> ! {
     check(rendezvous(TAG, 31) == 37, "exchange a second pair of values");
     check(syscall::wait(child as i32) == 0, "reap rendezvous partner");
     cmd::outln("rendezvous-smoke-ok");
+    syscall::exit(0);
+}
+
+#[cfg(target_arch = "x86_64")]
+static THREAD_ARGUMENT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "x86_64")]
+static THREAD_PEER_TID: AtomicI32 = AtomicI32::new(0);
+#[cfg(target_arch = "x86_64")]
+static THREAD_GATE: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(target_arch = "x86_64")]
+static IPC_PARK: ipc::Rendez = ipc::Rendez::new();
+#[cfg(target_arch = "x86_64")]
+const IPC_TAG: usize = 0x7ab5;
+
+#[cfg(target_arch = "x86_64")]
+#[repr(align(16))]
+struct SmokeThreadStack([u8; 4096]);
+
+#[cfg(target_arch = "x86_64")]
+static mut SMOKE_THREAD_STACK: SmokeThreadStack = SmokeThreadStack([0; 4096]);
+#[cfg(target_arch = "x86_64")]
+static mut SMOKE_THREAD_STACK_TWO: SmokeThreadStack = SmokeThreadStack([0; 4096]);
+
+#[cfg(target_arch = "x86_64")]
+extern "C" fn smoke_thread_entry(argument: usize) {
+    THREAD_ARGUMENT.store(argument, Ordering::Release);
+    syscall::threadexit(37);
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "C" fn smoke_joining_thread(_: usize) {
+    syscall::semrelease(&THREAD_GATE, 1);
+    let tid = THREAD_PEER_TID.load(Ordering::Acquire) as i64;
+    let status = syscall::threadwait(tid);
+    syscall::threadexit(if status == 37 { 38 } else { 99 });
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "C" fn smoke_gated_thread(_: usize) {
+    check(syscall::semacquire(&THREAD_GATE, true) == 1, "block peer until joiner is waiting");
+    syscall::threadexit(37);
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "C" fn smoke_delayed_thread(_: usize) {
+    syscall::sleep_ms(30);
+    syscall::threadexit(13);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn check_threads() -> ! {
+    THREAD_ARGUMENT.store(0, Ordering::Relaxed);
+    let stack = unsafe { &mut (*core::ptr::addr_of_mut!(SMOKE_THREAD_STACK)).0 };
+    let tid = syscall::threadcreate(smoke_thread_entry, 0x9a73, stack);
+    check(tid > 0, "create thread in shared address space");
+    check(syscall::threadwait(tid) == 37, "join thread and receive exit status");
+    check(THREAD_ARGUMENT.load(Ordering::Acquire) == 0x9a73, "pass thread argument and share memory");
+    check(syscall::threadwait(tid) < 0, "reject duplicate thread join");
+
+    check(syscall::notify(Some(note_handler)) == 0, "register thread join note handler");
+    THREAD_GATE.store(0, Ordering::Relaxed);
+    let gated_stack = unsafe { &mut (*core::ptr::addr_of_mut!(SMOKE_THREAD_STACK_TWO)).0 };
+    let gated_tid = syscall::threadcreate(smoke_gated_thread, 0, gated_stack);
+    check(gated_tid > 0, "create thread for interrupted join retry");
+    syscall::alarm(30);
+    check(syscall::threadwait(gated_tid) == EINTR, "interrupt blocked join with alarm note");
+    check(syscall::semrelease(&THREAD_GATE, 1) == 1, "release thread after interrupted join");
+    check(syscall::threadwait(gated_tid) == 37, "retry join after interruption");
+    check(syscall::notify(None) == 0, "unregister thread join note handler");
+
+    THREAD_GATE.store(0, Ordering::Relaxed);
+    let peer_stack = unsafe { &mut (*core::ptr::addr_of_mut!(SMOKE_THREAD_STACK_TWO)).0 };
+    let peer_tid = syscall::threadcreate(smoke_gated_thread, 0, peer_stack);
+    if peer_tid <= 0 {
+        syscall::write_all(2, b"threadcreate failed: ");
+        if peer_tid < 0 {
+            syscall::write_all(2, b"-");
+        }
+        let mut digits = [0; 20];
+        let rendered = cmd::utoa(peer_tid.unsigned_abs(), &mut digits);
+        syscall::write_all(2, rendered.as_bytes());
+        syscall::write_all(2, b"\n");
+    }
+    check(peer_tid > 0, "create gated peer thread");
+    THREAD_PEER_TID.store(peer_tid as i32, Ordering::Release);
+    let joining_stack = unsafe { &mut (*core::ptr::addr_of_mut!(SMOKE_THREAD_STACK)).0 };
+    let joining_tid = syscall::threadcreate(smoke_joining_thread, 0, joining_stack);
+    check(joining_tid > 0, "create thread that joins a peer");
+    check(syscall::threadwait(joining_tid) == 38, "join a thread blocked in its own join");
+    check(syscall::threadwait(peer_tid) < 0, "reject second join after peer was joined");
+
+    let child = syscall::fork();
+    check(child >= 0, "fork leader-exit wait test");
+    if child == 0 {
+        let stack = unsafe { &mut (*core::ptr::addr_of_mut!(SMOKE_THREAD_STACK)).0 };
+        check(syscall::threadcreate(smoke_delayed_thread, 0, stack) > 0,
+            "create surviving thread before leader exit");
+        syscall::threadexit(7);
+    }
+    check(syscall::wait(child as i32) == 13, "wait for process after thread-group leader exits first");
+    cmd::outln("thread-smoke-ok");
+    syscall::exit(0);
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "C" fn ipc_peer(_: usize) {
+    check(ipc::exchange(IPC_TAG, 47) == Ok(31), "exchange blocked caller value");
+    check(ipc::thread_sleep_ms(80).is_ok(), "delay the park wakeup");
+    check(IPC_PARK.wake().is_ok() && IPC_PARK.wake().is_ok(), "wake registered waiter only once");
+    syscall::threadexit(0);
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "C" fn ipc_channel_sender(value: usize) {
+    syscall::sleep_ms(30);
+    syscall::threadexit(if IPC_CHANNEL.send(value).is_ok() { 0 } else { 91 });
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "C" fn ipc_channel_receiver(_: usize) {
+    syscall::semrelease(&THREAD_GATE, 1);
+    syscall::threadexit(if IPC_CHANNEL.recv() == Err(plan9_ipc::ChannelError::Closed) { 0 } else { 92 });
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "C" fn ipc_direct_sender(value: usize) {
+    syscall::sleep_ms(30);
+    syscall::threadexit(if IPC_DIRECT.send(value).is_ok() { 0 } else { 93 });
+}
+
+#[cfg(target_arch = "x86_64")]
+fn check_ipc_runtime() -> ! {
+    use ipc::RendezvousError::{Interrupted, Timeout};
+    use plan9_ipc::{alt, AltEntry, ChannelError};
+
+    unsafe { IPC_ALLOCATOR.lock().init(core::ptr::addr_of_mut!(IPC_HEAP).cast(), 4096) };
+    ipc::init();
+    let spare = plan9_ipc::Channel::with_capacity(0);
+    let channel_stack = unsafe { &mut (*core::ptr::addr_of_mut!(SMOKE_THREAD_STACK)).0 };
+    let sender = syscall::threadcreate(ipc_channel_sender, 71, channel_stack);
+    check(sender > 0, "create sender for blocking channel receive");
+    check(IPC_CHANNEL.recv() == Ok(71), "block receiver until channel sender publishes");
+    check(syscall::threadwait(sender) == 0, "join blocking channel sender");
+    check(IPC_CHANNEL.try_send(81).is_ok(), "fill single-element channel buffer");
+    let blocked_sender = syscall::threadcreate(ipc_channel_sender, 82, channel_stack);
+    check(blocked_sender > 0, "create sender for full channel");
+    syscall::sleep_ms(40);
+    check(IPC_CHANNEL.recv() == Ok(81), "receive buffered value and release blocked sender");
+    check(syscall::threadwait(blocked_sender) == 0, "join sender after channel space becomes available");
+    check(IPC_CHANNEL.recv() == Ok(82), "receive value from unblocked sender");
+
+    let direct_sender = syscall::threadcreate(ipc_direct_sender, 83, channel_stack);
+    check(direct_sender > 0, "create unbuffered channel sender");
+    let mut unselected = None;
+    let mut selected = None;
+    check(alt(&mut [AltEntry::Recv(&spare, &mut unselected), AltEntry::Recv(&IPC_DIRECT, &mut selected)]) == Ok(1),
+        "blocking ALT selects the ready unbuffered channel");
+    check(selected == Some(83) && unselected.is_none(), "ALT commits exactly one receive");
+    check(syscall::threadwait(direct_sender) == 0, "join unbuffered channel sender");
+    check(spare.try_send(84) == Err(ChannelError::WouldBlock), "ALT removes unmatched registration");
+
+    THREAD_GATE.store(0, Ordering::Relaxed);
+    let waiting_receiver = syscall::threadcreate(ipc_channel_receiver, 0, channel_stack);
+    check(waiting_receiver > 0 && syscall::semacquire(&THREAD_GATE, true) == 1,
+        "wait until channel receiver starts");
+    syscall::sleep_ms(20);
+    IPC_CHANNEL.close();
+    check(syscall::threadwait(waiting_receiver) == 0, "wake blocked receiver on channel close");
+
+    let stack = unsafe { &mut (*core::ptr::addr_of_mut!(SMOKE_THREAD_STACK)).0 };
+    let peer = syscall::threadcreate(ipc_peer, 0, stack);
+    check(peer > 0, "create IPC peer");
+    check(ipc::exchange(IPC_TAG, 31) == Ok(47), "receive peer IPC value");
+    check(IPC_PARK.sleep(1000).is_ok(), "park until peer wakes caller");
+    check(syscall::threadwait(peer) == 0, "reap IPC peer");
+    check(IPC_PARK.wake().is_ok(), "idle wake is harmless");
+    let start = syscall::time(1);
+    check(IPC_PARK.sleep(40) == Err(Timeout), "idle and duplicate wakes do not leak across waits");
+    check(syscall::time(1) - start >= 40, "park respects monotonic deadline");
+    let start = syscall::time(1);
+    check(ipc::thread_sleep_ms(40).is_ok() && syscall::time(1) - start >= 40, "runtime sleep waits for deadline");
+    check(ipc::thread_sleep_ms(0).is_ok(), "zero-duration runtime sleep yields");
+    check(syscall::notify(Some(note_handler)) == 0, "register IPC alarm handler");
+    syscall::alarm(40);
+    check(alt(&mut [AltEntry::Send(&IPC_DIRECT, 85), AltEntry::Recv(&spare, &mut unselected)])
+        == Err(ChannelError::Runtime(Interrupted)), "note cancels every ALT registration");
+    check(IPC_DIRECT.try_recv() == Err(ChannelError::WouldBlock)
+        && spare.try_send(86) == Err(ChannelError::WouldBlock), "interrupted ALT transfers no values");
+    syscall::alarm(40);
+    check(IPC_PARK.sleep(0) == Err(Interrupted), "note cancels indefinite park");
+    check(IPC_PARK.sleep(25) == Err(Timeout), "cancelled park can be reused");
+    syscall::alarm(40);
+    check(ipc::exchange(IPC_TAG, 43) == Err(Interrupted), "note cancels unmatched exchange");
+    syscall::alarm(40);
+    check(ipc::thread_sleep_ms(500) == Err(Interrupted), "note cancels runtime sleep");
+    check(syscall::notify(None) == 0, "unregister IPC alarm handler");
+    cmd::outln("ipc-runtime-smoke-ok");
     syscall::exit(0);
 }
 
@@ -3381,6 +3595,10 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
             syscall::exit(0);
         }
         Some("rendezvous") => check_rendezvous(),
+        #[cfg(target_arch = "x86_64")]
+        Some("threads") => check_threads(),
+        #[cfg(target_arch = "x86_64")]
+        Some("ipc-runtime") => check_ipc_runtime(),
         Some("semaphore") => check_semaphore(),
         Some("bad-exec") if argc == 3 => check_bad_exec(unsafe { *(argv as *const *const u8).add(2) }),
         Some("pipe") => check_pipes(),

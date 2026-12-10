@@ -4,11 +4,7 @@
 //! Based on Plan 9's libthread/pipe.c
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, Ordering};
-
-use crate::channel_impl::{
-    Channel, chancreate, nbsend, nbrecv,
-};
+use crate::Channel;
 
 /// A bidirectional pipe
 /// 
@@ -16,30 +12,22 @@ use crate::channel_impl::{
 /// a simple buffered pipe that can be used for IPC.
 pub struct Pipe {
     /// The channel for data
-    channel: Channel,
-    /// Flag indicating pipe is closed
-    closed: AtomicBool,
+    channel: Channel<u8>,
 }
 
 impl Pipe {
     /// Create a new pipe with the given buffer size
     pub fn new(capacity: usize) -> Option<Self> {
-        let channel = chancreate(1, capacity)?;
         Some(Self {
-            channel,
-            closed: AtomicBool::new(false),
+            channel: Channel::with_capacity(capacity),
         })
     }
     
     /// Write data to the pipe
     /// Returns true if data was written
     pub fn write(&self, data: &[u8]) -> bool {
-        if self.closed.load(Ordering::Acquire) {
-            return false;
-        }
-        
         for &byte in data {
-            if !nbsend(&self.channel, &byte) {
+            if self.channel.try_send(byte).is_err() {
                 return false;
             }
         }
@@ -49,15 +37,12 @@ impl Pipe {
     /// Read data from the pipe
     /// Returns the number of bytes read
     pub fn read(&self, buf: &mut [u8]) -> usize {
-        if self.closed.load(Ordering::Acquire) && self.channel.len() == 0 {
-            return 0;
-        }
-        
         let mut count = 0;
         for byte in buf.iter_mut() {
-            if !nbrecv(&self.channel, byte) {
+            let Ok(value) = self.channel.try_recv() else {
                 break;
-            }
+            };
+            *byte = value;
             count += 1;
         }
         count
@@ -65,12 +50,12 @@ impl Pipe {
     
     /// Check if pipe is closed
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.channel.is_closed()
     }
     
     /// Close the pipe
     pub fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        self.channel.close();
     }
 }
 
@@ -84,7 +69,6 @@ impl Default for Pipe {
 /// 
 /// Returns (read_pipe, write_pipe)
 pub fn pipe() -> Option<(Arc<Pipe>, Arc<Pipe>)> {
-    let write_pipe = Arc::new(Pipe::new(64)?);
-    let read_pipe = Arc::new(Pipe::new(64)?);
-    Some((read_pipe, write_pipe))
+    let pipe = Arc::new(Pipe::new(64)?);
+    Some((Arc::clone(&pipe), pipe))
 }

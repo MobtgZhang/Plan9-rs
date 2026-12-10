@@ -493,6 +493,7 @@ name = "plan9-cmd"
 version = "0.1.0"
 dependencies = [
  "linked_list_allocator",
+ "plan9-ipc",
  "plan9-security",
  "plan9-servers",
  "plan9_libplumb",

@@ -208,6 +208,9 @@ def check_boot(arch, shell, qmp, output_dir):
     check_system_files(shell, kernel_arch(arch))
     check_descriptor_device(shell)
     expect_line(shell, b"/bin/aux/procsmoke clock", b"clock-smoke-ok")
+    if kernel_arch(arch) == "x86_64":
+        expect_line(shell, b"/bin/aux/procsmoke threads", b"thread-smoke-ok")
+        expect_line(shell, b"/bin/aux/procsmoke ipc-runtime", b"ipc-runtime-smoke-ok")
     expect_line(shell, b"/bin/aux/procsmoke rendezvous", b"rendezvous-smoke-ok")
     expect_line(shell, b"/bin/aux/procsmoke semaphore", b"semaphore-smoke-ok")
     expect_line(shell, b"/bin/aux/procsmoke segments", b"segments-smoke-ok")

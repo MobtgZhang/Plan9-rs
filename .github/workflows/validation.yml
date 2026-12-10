@@ -63,7 +63,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential ca-certificates git curl python3 \
-            cpio xorriso dosfstools mtools bzip2 openssl $ARCH_PACKAGES
+            cpio xorriso dosfstools mtools bzip2 openssl ipxe-qemu seabios $ARCH_PACKAGES
           curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
@@ -96,7 +96,8 @@ jobs:
         env:
           PLAN9_ARCH: ${{ matrix.arch }}
         run: |
-          cargo build --locked -p plan9-userspace --bin authsrv --bin rust-factotum
+          (cd source && cargo build --locked --manifest-path ../Cargo.toml \
+            -p plan9-userspace --bin authsrv --bin rust-factotum)
           case "$PLAN9_ARCH" in
             sparc64) make -o ofboot ARCH="$PLAN9_ARCH" QEMU_NIC=e1000 tls-smoke ;;
             power64) make -o ofboot ARCH="$PLAN9_ARCH" QEMU_NIC=e1000e tls-smoke ;;
@@ -183,7 +184,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential ca-certificates git curl python3 \
-            cpio xorriso dosfstools mtools qemu-system-x86 ovmf
+            cpio xorriso dosfstools mtools qemu-system-x86 ovmf ipxe-qemu seabios
           curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v4

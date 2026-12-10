@@ -56,7 +56,7 @@ pub struct Thread {
     /// Stack size
     stack_size: usize,
     /// Rendezvous point for sleep/wakeup
-    rendez: Rendez,
+    rendez: Arc<Rendez>,
     /// Exit status
     exit_status: Option<i32>,
     /// Parent thread ID
@@ -71,7 +71,7 @@ impl Thread {
             name: String::from(name),
             state: ThreadState::Ready,
             stack_size,
-            rendez: Rendez::new(),
+            rendez: Arc::new(Rendez::new()),
             exit_status: None,
             parent_id: None,
         }
@@ -112,17 +112,18 @@ impl Thread {
         self.state != ThreadState::Dead
     }
 
-    /// Sleep until awakened or timeout
-    pub fn sleep(&mut self, timeout_ms: u64) -> Result<(), RendezvousError> {
-        self.state = ThreadState::Rendezvous;
+    /// Clone this thread's park point before releasing a thread-handle lock.
+    pub fn park_point(&self) -> Arc<Rendez> {
+        Arc::clone(&self.rendez)
+    }
+
+    /// Park the caller; do not hold a thread-handle lock while blocking.
+    pub fn sleep(&self, timeout_ms: u64) -> Result<(), RendezvousError> {
         self.rendez.sleep(timeout_ms)
     }
 
-    /// Wake this thread
-    pub fn wake(&mut self) -> Result<(), RendezvousError> {
-        self.rendez.wake();
-        self.state = ThreadState::Ready;
-        Ok(())
+    pub fn wake(&self) -> Result<(), RendezvousError> {
+        self.rendez.wake()
     }
 }
 
@@ -303,6 +304,22 @@ pub fn thread_exit(status: i32) {
 }
 
 /// Sleep for specified milliseconds
-pub fn thread_sleep_ms(_ms: u32) {
-    // Would implement actual sleeping with scheduler
+pub fn thread_sleep_ms(ms: u32) -> Result<(), RendezvousError> {
+    (crate::rendez::kernel_backend()?.sleep)(u64::from(ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Thread, ThreadState, thread_sleep_ms};
+    use crate::rendez::RendezvousError;
+
+    #[test]
+    fn unavailable_sleep_and_wake_fail_without_faking_state_changes() {
+        let thread = Thread::new("test", 4096);
+        assert_eq!(thread.sleep(1), Err(RendezvousError::Unsupported));
+        assert_eq!(thread.state(), ThreadState::Ready);
+        assert_eq!(thread.wake(), Err(RendezvousError::Unsupported));
+        assert_eq!(thread.state(), ThreadState::Ready);
+        assert_eq!(thread_sleep_ms(1), Err(RendezvousError::Unsupported));
+    }
 }
