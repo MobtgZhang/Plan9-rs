@@ -1,6 +1,16 @@
 # Plan 9 Rust
 
-A reimplementation of the Plan 9 operating system in Rust.
+A Rust operating system for modern hardware built around Plan 9's per-process namespaces, file services, and distributed computing model. AMD64 and AArch64 are the initial targets for physical hardware bring-up.
+
+## Architecture
+
+Each process uses a namespace group. Processes can share the group or copy it with `rfork`. `bind` rearranges names, and `mount` attaches a 9P file tree to the namespace. User programs access local files, devices, and services through the same file operations. `exportfs` serves a namespace over a local pipe or a network connection. Processes receive asynchronous Notes through the existing `notify`, `noted`, and `/proc` interfaces.
+
+The kernel owns scheduling, address spaces, Note delivery, local IPC, device access, and namespace resolution. The current kernel also contains the RAM boot root, hardware drivers, and network stack. User processes run the `ramfs`, `exportfs`, and `rcpu` services. `ramfs` owns both file data and metadata in user space and communicates with clients using 9P over a local pipe. It exercises the same namespace interface used by remote file services.
+
+All eight architectures share the kernel's scheduling, process groups, namespace, IPC, Note delivery, and 9P implementation. Platform code adapts the firmware handoff, page tables and TLB, traps, calling conventions, timers, and hardware drivers. The Plan9-rs ELF ABI is the application and service development interface. It uses common syscall numbers and semantics with the target's native calling convention. The regression suite retains 9P interoperability and selected 9front binaries. A complete legacy application environment is an optional compatibility project.
+
+The project's ELF loader assigns each mapped page to one loadable segment. Linkers must lay out nonempty `PT_LOAD` segments so their virtual page ranges are disjoint at the target page size. This keeps segment contents and permissions intact when loading an image or changing its mappings.
 
 ## Supported Architectures
 
@@ -53,7 +63,7 @@ make check-all
 
 Each ISO is written to `build/<arch>/plan9.iso`. The MIPS64EL build also leaves the bootable FAT32 ESP at `build/mips64el/esp.img`. `make check-all` checks the kernel, init, and user commands for all eight system targets, plus the IA32 UEFI loader. `ofboot-smoke` builds and runs the corresponding Open Firmware loader.
 
-The cross-check separately checks the kernel, init, ordinary commands, and TLS/exportfs commands to match their independent build configurations. Host Venti and plumber services enable the server crate's default `std` feature; freestanding `exportfs` uses its protocol core without `std`.
+The cross-check separately checks the kernel, init, ordinary commands, and the TLS and file service commands. Host Venti and plumber services use the server crate's default `std` feature. Freestanding `ramfs` and `exportfs` use its protocol core without `std`.
 
 ### Boot in QEMU
 
@@ -98,17 +108,46 @@ Plan 9 environment variables are files in `/env`. `rc` stores lists as NUL-termi
 
 The `#d` device lists a data entry and a `ctl` entry for each open descriptor. Opening a data entry shares the original channel and file offset. Reading a `ctl` entry reports the current descriptor's access mode, device, Qid, I/O unit, offset and path. For example, `cat '#d/7ctl' <[7]/dev/cons` inspects the descriptor created by the redirection. The read-only `/proc/<pid>/fd` file reports the target process's working directory followed by its open descriptors in the same format. Both UEFI and Open Firmware boot tests exercise these interfaces, including reading a process's own report.
 
+### Private user-space filesystem
+
+Run these commands in `rc` to start a fresh memory filesystem in a private namespace.
+
+```rc
+rfork n
+mkdir /tmp/session
+ramfs /tmp/session
+echo hello > /tmp/session/message
+cat /tmp/session/message
+unmount /tmp/session
+rmdir /tmp/session
+```
+
+Each instance allows 64 files and directories below the root, 32 KiB per file, 120 bytes per name, and 48 simultaneous 9P fids. The server runs as the launching user and applies that identity to attaches on its private pipe. A supervisor can start `ramfs -s` with standard input and output connected to a private bidirectional transport. Access to the transport grants access under the server identity. The server exits when the last client reference closes, and a new instance starts empty.
+
 ## QEMU Smoke Tests
 
 ```bash
+make ARCH=x86_64 kernel-test
+make ARCH=aarch64 kernel-test
+```
+
+`kernel-test` builds a separate UEFI image with the pinned Rust toolchain and runs the freestanding kernel test cases inside the guest. Missing results, a panic, or a timeout fail the target. The test image and serial log are under `build/<arch>/kernel-test/`. CI runs this target for both architectures.
+
+```bash
 for arch in x86 x86_64 aarch64 riscv64 loongarch64 mips64el; do
-    make ARCH="$arch" boot-smoke mount-smoke || break
+    make ARCH="$arch" boot-smoke || break
 done
+make ARCH=x86_64 mount-smoke
+make ARCH=aarch64 mount-smoke
 ```
 
 The test uses QEMU Machine Protocol (QMP) to inspect the GOP boot menu and run `uname` and `help` using the kernel's graphical keyboard. It selects the verbose boot entry over serial on MIPS64EL and with the firmware keyboard on the other targets. It checks the architecture string, the complete help listing, argument handling in `echo`, and the restart of `rc` after `exit`.
 
 The serial log is written to `build/<arch>/smoke-serial.log`. The four framebuffer captures are `smoke-menu.ppm`, `smoke-shell.ppm`, `smoke-uname.ppm`, and `smoke-help.ppm` in the same directory. The README images come from the `smoke-uname.ppm` captures.
+
+`boot-smoke` and `ofboot-smoke` run the same ELF thread, CPU affinity, debugger stop during a blocking syscall, retired `/proc` descriptor, Note group, Channel/ALT, rendezvous, and semaphore regressions. In both suites a child uses `rfork(RFNAMEG)` to isolate its namespace, mounts user-space `exportfs` over a pipe, binds it at a second path, and checks file creation, read/write, isolation from the parent, and teardown. See the [validation matrix](plan9_problems-v2.md#73-架构验证表).
+
+ELF threads share the process's page-table root, start on separate caller-provided stacks, and publish one consumable exit status to `threadwait`. The `/proc` `private` control applies to every member and is inherited by new threads. While a peer shares the address space, `exec`, segment mutation, and changes of credentials return `Ebusy`, and `/proc/<pid>/mem` rejects debugger writes. `rfork(RFMEM)` creates a distinct process with its own page-table root and stack and shares the designated data and segments.
 
 `boot-smoke` also exercises `rc` expansion, functions, here-documents, redirection, pipeline scope, exit strings and executable `#!` scripts. Its process checks cover `/proc/<pid>/ctl` debugger stops, reads of the executable image, writes to stopped processes' private text, floating-point register inheritance and isolation, `hang`, `NSAVE` and `NRSTR`, `alarm`, and note-group delivery after the group leader exits. It checks shared exit records, orphan and `RFNOWAIT` cleanup, descriptor groups, and `ORCLOSE` cleanup of `/srv`. The single-CPU EDF tests cover admission, budget exhaustion, release, deadline ordering, `extra` and `deadlinenotes` at 10 ms resolution.
 
@@ -232,7 +271,7 @@ python3 scripts/disk_image.py create dump dump.img 1024
 make ARCH=x86_64 run-console QEMU_STORAGE='-drive if=none,id=p9root,file=root.img,format=raw -device nvme,drive=p9root,serial=plan9-root -drive if=none,id=p9dump,file=dump.img,format=raw -device nvme,drive=p9dump,serial=plan9-dump'
 ```
 
-The root runs in RAM. To make its current contents durable, write `rootsync` to the root disk's `/dev/sd/sdN/ctl` as root. The kernel flushes the new checkpoint to NVMe and boots from the newest valid generation, with fallback to the previous checkpoint or boot archive. `make ARCH=<arch> rootdisk-smoke` checks NVMe I/O on 512-byte and 4 KiB logical sectors, recovery after forced QEMU termination, and fallback after deliberate checkpoint corruption. `make ARCH=x86_64 ahci-smoke` exercises three temporary SATA disks on two virtual AHCI controllers, checking independently persisted writes, non-aligned byte access, and partition boundaries. These tests use disposable QEMU disk images, not physical hardware.
+The root runs in RAM. To make its current contents durable, write `rootsync` to the root disk's `/dev/sd/sdN/ctl` as root. Success means the payload and its checkpoint header have each completed an NVMe flush. Boot selects the newest valid generation and can fall back to the previous checkpoint. When no checkpoint can be recovered, the system loads the boot archive. In that case `rootsync` can initialize a marked disk whose slot headers and first payload blocks are all zero. On a disk with evidence of existing checkpoints or an unreadable slot header, `rootsync` fails and preserves the disk for recovery. `make ARCH=x86_64 rootdisk-smoke` checks 512-byte and 4 KiB NVMe I/O, forced QEMU termination, checkpoint corruption, and disk preservation. `make ARCH=x86_64 ahci-smoke` exercises three temporary SATA disks on two virtual AHCI controllers, checking independently persisted writes, non-aligned byte access, and partition boundaries. These tests use disposable QEMU disk images.
 
 The kernel arms a blank dump disk at boot when capacity suffices. A kernel panic saves firmware-described RAM as physical-address ELF load segments before halt or reboot. A `Plan9rs` ELF note records the panic diagnostic and backtrace. Use `python3 scripts/disk_image.py extract dump.img panic.core` on the host after stopping QEMU. A completed dump is preserved across reboots. Use a fresh dump image for the next capture. The core includes guest memory contents and should be handled as sensitive data.
 
@@ -327,7 +366,7 @@ RISC-V64 also loads the 9legacy `jc`/`jl` `Y_MAGIC` format. It uses `x8` for the
 
 LoongArch64 remains ELF-only. No native LoongArch64 ABI has been identified in the reference trees. The UEFI boot tests cover rendezvous groups, semaphore wakeups, segment attachment, fork, `RFMEM` and close-on-exec. The LoongArch64 test also checks non-executable segment faults on QEMU 11 or newer. Older QEMU releases can loop while delivering the page-not-executable exception.
 
-AMD64 schedules user processes on application processors. AMD64 and MIPS64EL invalidate changed user mappings on other CPUs before reusing frames. The AMD64 boot and native ABI tests default to four virtual CPUs and check CPU affinity, per-CPU user execution, and TLB invalidation. The native ABI test also covers a native child running on another CPU. Set `SMP=1` for a single-CPU run.
+AMD64 and MIPS64EL schedule user processes on application processors and invalidate changed user mappings on other CPUs before reusing frames. The other six ports currently run on one CPU. The AMD64 boot and native ABI tests default to four virtual CPUs and check CPU affinity, per-CPU user execution, and TLB invalidation. The native ABI test also covers a native child running on another CPU. Set `SMP=1` for a single-CPU run.
 
 The AMD64 native fixture also checks descriptor exhaustion, including local and 9P opens, atomic pipe allocation and cleanup of a failed remove-on-close create. Native `wstat` and `fwstat` reject malformed stat records before resolving the path or descriptor. Native `remove`, `wstat` and `fwstat` protect mount points from deletion and renaming while allowing those operations on ordinary children of mounted directories.
 

@@ -1,4 +1,56 @@
-# Rust Plan 9 P1/P2 问题修复记录
+# Rust Plan 9 跨架构审计与历史修复记录
+
+## 2026-12-11 跨架构审计
+
+**优先修复：** 统一调度器和进程表的所有权，保证 `rfork` 完整初始化后再发布进程；然后统一用户 ELF 的加载和页权限契约。八个架构都有构建或测试入口，但 CPU、固件、原生 ABI 和真机覆盖并不等价。
+
+- **Rust 基线：** `7ca317153d9be414f30be514bc55cd712190fb92`。审计时工作树已有 `source/crates/libventi/src/conn.rs` 改动和未跟踪的 `push.sh`；本轮不评估、不修改这两处。本轮只改本文档。
+- **9front 基线：** 用户指定仓库的默认分支 `master`，[`f08d63460bb34d656b2b695f61800888b1849b88`](https://github.com/rdbyk/9front/commit/f08d63460bb34d656b2b695f61800888b1849b88)，提交日期 2021-11-11。不是 9front 当前主线，也不是下文历史记录或本仓库 README 提到的发布镜像。
+- **审计范围与证据：** 对照两边的构建目标、启动交接、每核状态、MMU/TLB、异常和用户态 ABI、`rfork` 与测试入口。P1 表示进程生命周期或核心正确性，P2 表示显著的兼容性或移植缺口。源码可见的限制、需动态验证的风险和已执行验证分别列出；不是对所有驱动或全量 Plan 9 用户态库的等价性认证。
+
+### 9front 能作为哪些架构的直接对照
+
+| Rust 目标 | 指定 9front 快照中的可比代码 | 不能据此推断的结论 |
+| --- | --- | --- |
+| `i386` / `x86` | [`pc` 构建](https://github.com/rdbyk/9front/blob/f08d63460bb34d656b2b695f61800888b1849b88/sys/src/9/pc/mkfile#L1-L8)、[进程 MMU 切换](https://github.com/rdbyk/9front/blob/f08d63460bb34d656b2b695f61800888b1849b88/sys/src/9/pc/mmu.c#L286)、[`INT 0x40` 系统调用入口](https://github.com/rdbyk/9front/blob/f08d63460bb34d656b2b695f61800888b1849b88/sys/src/9/pc/l.s#L1062-L1064) | 当前 Rust 启动覆盖所有历史 PC 或提供原生 i386 硬件兼容。 |
+| `x86_64` | [`pc64` 构建](https://github.com/rdbyk/9front/blob/f08d63460bb34d656b2b695f61800888b1849b88/sys/src/9/pc64/mkfile#L1-L10)、[MMU 切换与回收](https://github.com/rdbyk/9front/blob/f08d63460bb34d656b2b695f61800888b1849b88/sys/src/9/pc64/mmu.c#L459-L496)、[系统调用入口和返回](https://github.com/rdbyk/9front/blob/f08d63460bb34d656b2b695f61800888b1849b88/sys/src/9/pc64/l.s#L903-L932) | 复用部分原生 ABI 等于 `pc64` 整体兼容。 |
+| `aarch64` | [`bcm64` 的 Pi 3/Pi 4 构建](https://github.com/rdbyk/9front/blob/f08d63460bb34d656b2b695f61800888b1849b88/sys/src/9/bcm64/mkfile#L1-L7)、[次核启动](https://github.com/rdbyk/9front/blob/f08d63460bb34d656b2b695f61800888b1849b88/sys/src/9/bcm64/main.c#L134-L199)、[用户页表切换](https://github.com/rdbyk/9front/blob/f08d63460bb34d656b2b695f61800888b1849b88/sys/src/9/bcm64/mmu.c#L489)、[SVC 处理](https://github.com/rdbyk/9front/blob/f08d63460bb34d656b2b695f61800888b1849b88/sys/src/9/bcm64/trap.c#L182) | `bcm64` 有独立构建但未列入该快照 `sys/src/9/mkfile` 的聚合目标；Pi 平台也不是 Rust CI 的 QEMU `virt`。 |
+| `riscv64`、`loongarch64` | 在该树的 [`sys/src/9`](https://github.com/rdbyk/9front/tree/f08d63460bb34d656b2b695f61800888b1849b88/sys/src/9) 无对应内核端口；只能对照 `port` 公共语义 | 不能用这份树证明两者的启动、页表或原生 ABI 兼容。 |
+| `sparc64` | 存在 [`sparc64` 用户态目录](https://github.com/rdbyk/9front/tree/f08d63460bb34d656b2b695f61800888b1849b88/sparc64)，无对应内核目标 | 用户态目录不证明该树有 `sun4u` 内核。 |
+| `mips64` | [`sgi` 的 Indy 配置，`objtype=mips`](https://github.com/rdbyk/9front/blob/f08d63460bb34d656b2b695f61800888b1849b88/sys/src/9/sgi/mkfile#L1-L9) | 不是 Rust 的 MIPS64 小端 Loongson 平台。 |
+| `power64` | [`ppc`](https://github.com/rdbyk/9front/blob/f08d63460bb34d656b2b695f61800888b1849b88/sys/src/9/ppc/mkfile#L1-L8) 与 [`mtx`](https://github.com/rdbyk/9front/blob/f08d63460bb34d656b2b695f61800888b1849b88/sys/src/9/mtx/mkfile#L1-L7) 均为 `objtype=power` | [`power64` 用户态目录](https://github.com/rdbyk/9front/tree/f08d63460bb34d656b2b695f61800888b1849b88/power64) 不证明存在 pSeries/PAPR 内核。 |
+
+所有目标均可对照 9front 的公共代码：[`userinit`](https://github.com/rdbyk/9front/blob/f08d63460bb34d656b2b695f61800888b1849b88/sys/src/9/port/userinit.c#L47-L77) 建立首进程及栈，[`fault`](https://github.com/rdbyk/9front/blob/f08d63460bb34d656b2b695f61800888b1849b88/sys/src/9/port/fault.c#L143-L230) 处理段缺页并交给架构 `putmmu`，[`sysrfork`](https://github.com/rdbyk/9front/blob/f08d63460bb34d656b2b695f61800888b1849b88/sys/src/9/port/sysproc.c#L143-L229) 在 `ready(p)` 前设置完段、各类组和父子关系。对照的是这些接口的行为，而不是要求 Rust 复刻 C 的内部数据结构。
+
+### 共性问题
+
+1. **P1 · 进程表与调度器没有在 Rust 接口上约束可变借用。** [`scheduler()`](source/crates/kernel/src/sched.rs#L1285) 从同一个全局指针返回 `&'static mut Scheduler`，[`find_proc()` 与 `proctable_mut()`](source/crates/kernel/src/proc.rs#L4451) 又暴露长期的可变引用。[`Scheduler::fork`](source/crates/kernel/src/sched.rs#L874) 接收表内父进程的共享引用，又在同一调用中经表取得其可变引用；[`Box::leak` 后重新构造 `Box` 并继续持有引用](source/crates/kernel/src/sched.rs#L994) 也没有表达表项与队列引用之间的所有权边界。AMD64/MIPS64EL 的 [ticket gate](source/crates/kernel/src/smp.rs#L41) 确实串行化相关内核入口，但不能保证同一 CPU 内借用唯一，也不能让 API 强制引用不越过释放 gate 或回收表项的边界。未观察到运行时崩溃，不能据此断言存在可触发的跨核数据竞争。**建议：** 让表项、运行队列、退出与回收遵循同一锁和句柄协议；用受 guard 约束的借用，回收前检查 CPU/队列引用，不返回 `&'static mut`。
+2. **P1 · `rfork` 在完成后续配置前就插入 `Ready` 子进程。** [`Scheduler::fork`](source/crates/kernel/src/sched.rs#L957) 设置 `Ready`、插入表并增加父进程 `nchild`；[`sys_internalrfork`](source/crates/kernel/src/syscall.rs#L799) 随后才处理 `RFCFDG`、名字空间、`RFREND`、`RFNOWAIT` 和 `RFNOTEG`。用户态调度直接扫描进程表中的 `Ready` 项，[并不依赖这里只为内核任务调用的 `ready()`](source/crates/kernel/src/syscall.rs#L1145)。若后置配置出错，没有同事务的回滚；当前 gate 可以防止受同一 gate 保护的路径在配置中途调度，故不能把早发布等同于已证实的跨核竞态。9front 将 `ready(p)` 放在初始化末尾。**建议：** 使用未发布的子进程对象，处理完所有可失败的步骤后一次提交表项、父计数和状态；覆盖失败时的引用与资源回收。
+3. **P1 · ELF 装载器没有统一处理同页的 `PT_LOAD`。** [`Image::parse`](source/crates/kernel/src/userelf.rs#L74) 检查文件范围、虚址范围和入口所在的可执行段，但不核对页粒度重叠；[`map_elf_segments`](source/crates/kernel/src/init_loader.rs#L1278) 按段逐页重新分配并映射。不同段共用一个虚页时，按段重建页不能保留已装入的另一段内容和期望权限。当前仓库固定链接布局不代表外部 ELF 的布局都如此。**建议：** 先建立逐页加载计划，明确可合并与必须拒绝的情况，核对内容和最终权限后再安装页表。本轮未运行构造镜像或复现该行为。
+4. **P2 · `threadcreate` 不等于 Plan 9 原生线程运行时。** [`sys_internalthreadcreate`](source/crates/kernel/src/syscall.rs#L4265) 在非 AMD64 目标和 AMD64 原生 Plan 9 进程上返回 `Enotsup`。AMD64 ELF 中同组多成员也仍有本文历史章节所述的 `Ebusy` 限制。**建议：** 将这个 Rust 扩展与 9front `rfork`/用户态线程库分别列出支持矩阵，先稳定共享地址空间的生命周期，再选择是否为其他目标实现该扩展。
+
+### 八个目标逐项检查
+
+| 目标 | 启动、页表和用户态审计结论 | 验收重点 |
+| --- | --- | --- |
+| **i386 / IA32** | `i386` 是构建别名，CI 使用 IA32 UEFI + QEMU `q35/qemu32`；`x86-compat` 则走 AMD64 内核，不可拿来替代 IA32。当前是两级、32 位非 PAE 页表；[`PteFlags::NX` 为零](source/crates/arch/src/i386/paging.rs#L39)，[用户映射写入 32 位页表项](source/crates/kernel/src/init_loader.rs#L749)。**P2：** 可以测用户/内核及只读边界，不应承诺硬件 NX；PIT 经 8259，未实现该目标的 SMP bring-up。 | 分开记录只读、用户/内核隔离、地址上界和原生 ELF32/a.out；保持 NX 为不支持，除非明确提供 PAE+NX 平台变体。 |
+| **x86-64 / AMD64** | CI 有原生 ABI、设备和四核压力入口；源码已有 AP bring-up、TLB IPI 与确认等待。**P1：** 先处理上表进程表、`rfork` 和加载器；[`invalidate_page`](source/crates/kernel/src/smp.rs#L554) 在远端确认超时时断言结束内核，是故障恢复/诊断边界，不代表当前已观察到超时。 | 区分单核功能测试和四核并发回归；覆盖切换地址空间、远端确认、可安全回收页框的时机。原生和项目 ELF 分开验证。 |
+| **AArch64** | 当前已知路径为 QEMU `virt`/UEFI；[`trap::gic`](source/crates/kernel/src/trap.rs#L665) 使用固定的 GICv2 地址，[PL011 驱动](source/crates/arch/src/aarch64/uart.rs#L11) 也使用平台固定基址。用户 PTE 会[转换为 UXN](source/crates/kernel/src/init_loader.rs#L173)，不是缺 NX。**P2：** 不能拿 `bcm64` 的 Pi 3/4 与次核启动给 Rust 背书；缺板级发现、非该 GICv2 配置和 SMP 的证据。 | 对支持的平台验证 EL/异常入口、IRQ 路由、用户页权限；决定支持 GICv3/额外板卡后，再引入固件描述和 PSCI/每核资源验证。 |
+| **RISC-V64** | QEMU `virt`、S 模式、Sv39，主用户装载路径[显式设置或清除 X 位](source/crates/kernel/src/init_loader.rs#L192)，不能根据另一套分页辅助接口的 `NX=0` 判定用户 NX 缺失。**P2：** [`set_timebase`](source/crates/arch/src/riscv64/timer.rs#L19) 没有启动调用点，[`init_timer()`](source/crates/arch/src/riscv64/timer.rs#L34) 仍设定 10 MHz，非该频率平台的定时换算不正确；保存 hart ID 但公共调度器固定为 CPU 0。原生 a.out 是 9legacy `Y_MAGIC` 约定，不是该 9front 树的内核端口。 | 从实际固件传递路径取得 `/cpus/timebase-frequency`，验证非 10 MHz 下的 tick/休眠；另外验证 Sv39 页权限、`sfence.vma` 与 a.out 参数/返回帧。 |
+| **LoongArch64** | `virt/la464`，直接映射窗口用于启动，用户页走独立页表；[加载器确实设置硬件 NX 位](source/crates/kernel/src/init_loader.rs#L214)。**P2：** [`plan9_aout` 未启用](source/crates/kernel/build.rs#L33)，只承诺 ELF；[测试对 QEMU 11 之前跳过 PNX 检查](scripts/boot-smoke.py#L217)，跳过不能记作权限验证通过。调度仍为单 CPU。 | 在能正确投递 PNX 的模拟器或目标硬件上把 NX 纳入必测；覆盖写保护、TLB refill 与从用户异常恢复；不要把无上游依据的原生 ABI 作为缺陷修复硬凑。 |
+| **SPARC64** | 目标是 Open Firmware/`sun4u`，8 KiB 用户页；[汇编实现 IMMU/DMMU refill 及寄存器窗口 spill/fill](source/crates/kernel/src/arch/sparc64/boot.S#L177)，[用户根和陷阱暂存帧为单份全局对象](source/crates/kernel/src/arch/sparc64/boot.S#L493)。**P2：** 依赖单 CPU 假设；[native a.out 用 32 位 `Word`](source/crates/kernel/src/plan9native.rs#L56)，不同于该端口的 64 位 ELF。汇编与 OF smoke 不能证明任意原生用户程序兼容。 | 保留大端 ELF 与原生 a.out 的独立用例；覆盖 8 KiB 边界、寄存器窗口跨页、嵌套 user note、Sabre 中断及 DMA 路由。不应仅打开 `-smp` 就宣布多核支持。 |
+| **MIPS64** | 本仓库实际目标是 [`mips64el-plan9`](source/build_tool/src/main.rs#L165)，QEMU `loongson3-virt` / `Loongson-3A4000`，不含大端 MIPS64。已有 SMP、[TLB refill 的读写和 XI 位设置](source/crates/arch/src/mips64/mmu.rs#L90)；[远端失效通过 generation 和轮询确认](source/crates/kernel/src/smp.rs#L130)，不是 AMD64 的 IPI 模型。**P2：** [CP0 Count 固定按 400 MHz 换算](source/crates/arch/src/mips64/timer.rs#L5)，超时设计绑定该平台；`N_MAGIC` 原生文件还依赖 [`.mips64` 后缀](source/crates/kernel/src/plan9native.rs#L230)，重命名会改变识别。 | 将 MIPS64EL 与未经支持的大端目标分开命名；验证计数回绕、实际 tick/超时、跨核自修改代码的 I-cache 同步和远端失效。原生位宽歧义在 ABI 说明中保留。 |
+| **POWER64** | 实际是大端 `powerpc64-plan9` + OF/pSeries；[MMU 通过 `H_ENTER` 填充哈希页表](source/crates/arch/src/power64/mmu.rs#L77)，设备发现依赖 [pSeries OF/RTAS 属性](source/ofboot/src/pseries.rs#L12)。**P2：** 只支持该虚拟平台契约，不等于小端 `ppc64le`、裸机 PowerNV 或 Radix MMU；[用户根为全局对象](source/crates/arch/src/power64/mmu.rs#L50)，CPU ID 为 0。原生 a.out 目前以 fixture 为主要证据。 | 先验证 pSeries 哈希桶碰撞、切换/回收、RTAS/TCE DMA 与大端 ABI；若要增加其它 POWER 平台，应单独立项，不复用当前“已支持”声明。 |
+
+### 验证优先级与边界
+
+- **修复顺序：** 先修进程的所有权、发布与回收，并做 AMD64/MIPS64EL 并发回归；再覆盖 ELF 共页、IA32 页权限边界、RISC-V 时基与 LoongArch PNX；最后扩大固件、原生工具和真机矩阵。新增多核目标前，先实现其 CPU 标识、每核陷阱栈、抢占与页表失效协议。
+- **CI 证据：** [矩阵定义](.github/workflows/validation.yml#L22) 有八个目标；[持续四核压力](.github/workflows/validation.yml#L106) 只有 AMD64 和 MIPS64EL。README [分别说明原生程序与汇编 fixture 的证据](README.md#L143)，不能用 fixture 推断全套 native 用户态兼容。每个目标建议独立记录构建、到达用户态、异常/页权限、原生 ABI、SMP、物理机器六项结果，不以 `boot-smoke` 一个绿灯代替。
+- **本轮实测：** `cargo check --locked --target <triple> -p plan9-kernel --lib` 在 `x86_64-unknown-none`、`aarch64-unknown-none`、`riscv64imac-unknown-none-elf` 和 `loongarch64-unknown-none` 四个目标通过；i386、SPARC64、MIPS64EL 和 POWER64 本轮只做源码与构建配置审查。未重建或启动八架构镜像，未做真机测试。下方历史测试结果不可算作当前提交的新结果。
+
+---
+
+## 历史 P1/P2 修复记录（2026-12-10）
 
 更新日期：2026-12-10  
 检查基线：`b139187`，并包含本次工作树改动。  
