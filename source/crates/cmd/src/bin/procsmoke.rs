@@ -4,21 +4,15 @@
 
 use cmd::syscall::{self, EINTR, RFCFDG, RFFDG, RFMEM, RFNOWAIT, RFPROC};
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-#[cfg(target_arch = "x86_64")]
 use core::sync::atomic::AtomicUsize;
 
-#[cfg(target_arch = "x86_64")]
 #[path = "../ipc.rs"]
 mod ipc;
 
-#[cfg(target_arch = "x86_64")]
 #[global_allocator]
 static IPC_ALLOCATOR: linked_list_allocator::LockedHeap = linked_list_allocator::LockedHeap::empty();
-#[cfg(target_arch = "x86_64")]
 static mut IPC_HEAP: [u8; 4096] = [0; 4096];
-#[cfg(target_arch = "x86_64")]
 static IPC_CHANNEL: plan9_ipc::Channel<usize> = plan9_ipc::Channel::with_capacity(1);
-#[cfg(target_arch = "x86_64")]
 static IPC_DIRECT: plan9_ipc::Channel<usize> = plan9_ipc::Channel::with_capacity(0);
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -397,6 +391,154 @@ fn start_exportfs(root: &core::ffi::CStr) -> (i64, i64) {
     }
     syscall::close(server);
     (pid, client)
+}
+
+fn check_private_exportfs_mount() -> ! {
+    let source = c"/tmp/exportfs-private-source";
+    let target = c"/tmp/exportfs-private-target";
+    let alias = c"/tmp/exportfs-private-alias";
+    let source_file = c"/tmp/exportfs-private-source/payload";
+    let mounted_file = c"/tmp/exportfs-private-alias/payload";
+    let content = b"local 9P over a pipe";
+
+    for path in [source, target, alias] {
+        let fd = syscall::create3(path.as_ptr().cast(), syscall::OREAD, syscall::DMDIR | 0o700);
+        check(fd >= 0 && syscall::close(fd) == 0, "create private exportfs test directory");
+    }
+
+    let worker = syscall::rfork(RFPROC | RFFDG | syscall::RFNAMEG);
+    check(worker >= 0, "fork a client with a private namespace");
+    if worker == 0 {
+        syscall::alarm(15_000);
+        let (server, transport) = start_exportfs(source);
+        check(syscall::mount(transport, -1, target.as_ptr().cast(), syscall::MCREATE, core::ptr::null()) == 0,
+            "mount user-space exportfs over a pipe");
+        check(syscall::close(transport) == 0, "the mount retains the 9P transport");
+        check(syscall::bind(target.as_ptr().cast(), alias.as_ptr().cast(), syscall::MCREATE) == 0,
+            "bind the mounted 9P root at a second path");
+
+        let fd = syscall::create3(mounted_file.as_ptr().cast(), syscall::OWRITE, 0o600);
+        check(fd >= 0, "create a file through the bound 9P mount");
+        check(syscall::write(fd, content.as_ptr(), content.len()) == content.len() as i64,
+            "write a file through the bound 9P mount");
+        check(syscall::close(fd) == 0, "clunk the written file");
+        let fd = syscall::open(mounted_file.as_ptr().cast(), syscall::OREAD);
+        let mut output = [0; 64];
+        check(fd >= 0 && syscall::read(fd, output.as_mut_ptr(), output.len()) == content.len() as i64
+            && &output[..content.len()] == content, "read back the file through 9P");
+        check(syscall::close(fd) == 0, "clunk the read file");
+
+        check(syscall::rendezvous(0x9f50, 1) == 2, "report the active private mount");
+        check(syscall::rendezvous(0x9f51, 1) == 2, "keep the mount active during the isolation check");
+        check(syscall::unmount(core::ptr::null(), alias.as_ptr().cast()) == 0
+            && syscall::unmount(core::ptr::null(), target.as_ptr().cast()) == 0,
+            "remove the bind and the private mount");
+        check(syscall::open(mounted_file.as_ptr().cast(), syscall::OREAD) == syscall::ENOENT,
+            "restore the local directory after unmount");
+        check(syscall::wait(server as i32) == 0, "exportfs exits after the last mount reference closes");
+        syscall::exit(0);
+    }
+
+    syscall::alarm(20_000);
+    check(syscall::rendezvous(0x9f50, 2) == 1, "wait for the private mount");
+    for path in [mounted_file, c"/tmp/exportfs-private-target/payload"] {
+        check(syscall::open(path.as_ptr().cast(), syscall::OREAD) == syscall::ENOENT,
+            "the parent cannot resolve the child's private mount");
+    }
+    check(syscall::rendezvous(0x9f51, 2) == 1, "release the client after checking isolation");
+    check(syscall::wait(worker as i32) == 0, "reap the private namespace client");
+    for path in [source_file, source, target, alias] {
+        check(syscall::remove(path.as_ptr().cast()) == 0, "remove private exportfs test files");
+    }
+    cmd::outln("private-exportfs-mount-ok");
+    syscall::exit(0)
+}
+
+fn mount_ramfs(target: &core::ffi::CStr) -> i64 {
+    let mut transport = [-1; 2];
+    check(syscall::pipe(&mut transport) == 0, "open ramfs transport");
+    let [client, server] = transport;
+    let pid = syscall::rfork(RFPROC | RFFDG);
+    check(pid >= 0, "fork ramfs server");
+    if pid == 0 {
+        syscall::close(client);
+        check(syscall::dup2(server, 0) == 0 && syscall::dup2(server, 1) == 1, "redirect ramfs transport");
+        syscall::close(server);
+        let argv = [c"ramfs".as_ptr().cast(), c"-s".as_ptr().cast(), core::ptr::null()];
+        syscall::exec(c"/bin/ramfs".as_ptr().cast(), argv.as_ptr());
+        syscall::exits("cannot execute ramfs");
+    }
+    syscall::close(server);
+    check(syscall::mount(client, -1, target.as_ptr().cast(), syscall::MCREATE, core::ptr::null()) == 0,
+        "mount the user-space ramfs server");
+    check(syscall::close(client) == 0, "retain ramfs only through the mount");
+    pid
+}
+
+fn check_ramfs_mount() -> ! {
+    const PAYLOAD: &[u8] = b"private user-space file data";
+    let target = c"/tmp/ramfs-private";
+    let original = c"/tmp/ramfs-private/original";
+    let renamed = c"/tmp/ramfs-private/renamed";
+    let fd = syscall::create3(target.as_ptr().cast(), syscall::OREAD, syscall::DMDIR | 0o700);
+    check(fd >= 0 && syscall::close(fd) == 0, "create ramfs mountpoint");
+
+    let worker = syscall::rfork(RFPROC | RFFDG | syscall::RFNAMEG);
+    check(worker >= 0, "fork private ramfs client");
+    if worker == 0 {
+        syscall::alarm(15_000);
+        let server = mount_ramfs(target);
+        let fd = syscall::create3(original.as_ptr().cast(), syscall::ORDWR, 0o600);
+        check(fd >= 0 && syscall::write(fd, PAYLOAD.as_ptr(), PAYLOAD.len()) == PAYLOAD.len() as i64,
+            "create and write server-owned file");
+        check(syscall::pwrite(fd, b"x", 32 * 1024) < 0, "reject writes beyond the ramfs file limit");
+
+        let mut rename = [0xff; 49 + 7];
+        rename[..2].copy_from_slice(&54u16.to_le_bytes());
+        rename[41..43].copy_from_slice(&7u16.to_le_bytes());
+        rename[43..50].copy_from_slice(b"renamed");
+        rename[50..].fill(0);
+        check(syscall::fwstat(fd, &rename) == rename.len() as i64, "rename a 9P file with its fid open");
+        check(syscall::open(original.as_ptr().cast(), syscall::OREAD) == syscall::ENOENT,
+            "remove the original ramfs name");
+        let new_fd = syscall::open(renamed.as_ptr().cast(), syscall::OREAD);
+        check(new_fd >= 0, "open the renamed ramfs file");
+        let (mut before, mut after) = ([0; 128], [0; 128]);
+        check(syscall::fstat(fd, &mut before) > 21 && syscall::fstat(new_fd, &mut after) > 21
+            && before[13..21] == after[13..21], "retain the file qid after rename");
+        let mut output = [0; 64];
+        for open_fd in [fd, new_fd] {
+            check(syscall::pread(open_fd, &mut output, 0) == PAYLOAD.len() as i64
+                && &output[..PAYLOAD.len()] == PAYLOAD, "read the unchanged data through both fids");
+        }
+
+        check(syscall::rendezvous(0x9f60, 1) == 2 && syscall::rendezvous(0x9f61, 1) == 2,
+            "keep ramfs mounted during namespace isolation check");
+        check(syscall::unmount(core::ptr::null(), target.as_ptr().cast()) == 0,
+            "detach ramfs with open descriptors");
+        check(syscall::pread(fd, &mut output, 0) == PAYLOAD.len() as i64
+            && &output[..PAYLOAD.len()] == PAYLOAD, "use an open fid after unmount");
+        check(syscall::close(fd) == 0 && syscall::close(new_fd) == 0,
+            "close the final ramfs references");
+        check(syscall::wait(server as i32) == 0, "reap ramfs after transport EOF");
+
+        let server = mount_ramfs(target);
+        check(syscall::open(renamed.as_ptr().cast(), syscall::OREAD) == syscall::ENOENT,
+            "start a new ramfs instance with an empty tree");
+        check(syscall::unmount(core::ptr::null(), target.as_ptr().cast()) == 0
+            && syscall::wait(server as i32) == 0, "detach and reap the replacement ramfs");
+        syscall::exit(0);
+    }
+
+    syscall::alarm(20_000);
+    check(syscall::rendezvous(0x9f60, 2) == 1, "wait for the private ramfs mount");
+    check(syscall::open(renamed.as_ptr().cast(), syscall::OREAD) == syscall::ENOENT,
+        "hide the private ramfs file from the parent namespace");
+    check(syscall::rendezvous(0x9f61, 2) == 1 && syscall::wait(worker as i32) == 0,
+        "release and reap the ramfs client");
+    check(syscall::remove(target.as_ptr().cast()) == 0, "remove the ramfs mountpoint");
+    cmd::outln("ramfs-mount-ok");
+    syscall::exit(0)
 }
 
 fn check_exportfs_create() {
@@ -1469,34 +1611,24 @@ fn check_rendezvous() -> ! {
     syscall::exit(0);
 }
 
-#[cfg(target_arch = "x86_64")]
 static THREAD_ARGUMENT: AtomicUsize = AtomicUsize::new(0);
-#[cfg(target_arch = "x86_64")]
 static THREAD_PEER_TID: AtomicI32 = AtomicI32::new(0);
-#[cfg(target_arch = "x86_64")]
 static THREAD_GATE: AtomicI32 = AtomicI32::new(0);
 
-#[cfg(target_arch = "x86_64")]
 static IPC_PARK: ipc::Rendez = ipc::Rendez::new();
-#[cfg(target_arch = "x86_64")]
 const IPC_TAG: usize = 0x7ab5;
 
-#[cfg(target_arch = "x86_64")]
 #[repr(align(16))]
 struct SmokeThreadStack([u8; 4096]);
 
-#[cfg(target_arch = "x86_64")]
 static mut SMOKE_THREAD_STACK: SmokeThreadStack = SmokeThreadStack([0; 4096]);
-#[cfg(target_arch = "x86_64")]
 static mut SMOKE_THREAD_STACK_TWO: SmokeThreadStack = SmokeThreadStack([0; 4096]);
 
-#[cfg(target_arch = "x86_64")]
 extern "C" fn smoke_thread_entry(argument: usize) {
     THREAD_ARGUMENT.store(argument, Ordering::Release);
     syscall::threadexit(37);
 }
 
-#[cfg(target_arch = "x86_64")]
 extern "C" fn smoke_joining_thread(_: usize) {
     syscall::semrelease(&THREAD_GATE, 1);
     let tid = THREAD_PEER_TID.load(Ordering::Acquire) as i64;
@@ -1504,19 +1636,87 @@ extern "C" fn smoke_joining_thread(_: usize) {
     syscall::threadexit(if status == 37 { 38 } else { 99 });
 }
 
-#[cfg(target_arch = "x86_64")]
 extern "C" fn smoke_gated_thread(_: usize) {
     check(syscall::semacquire(&THREAD_GATE, true) == 1, "block peer until joiner is waiting");
     syscall::threadexit(37);
 }
 
-#[cfg(target_arch = "x86_64")]
 extern "C" fn smoke_delayed_thread(_: usize) {
     syscall::sleep_ms(30);
     syscall::threadexit(13);
 }
 
-#[cfg(target_arch = "x86_64")]
+fn check_blocking_stop() {
+    const TAG: usize = 0x9f56;
+    let child = syscall::fork();
+    check(child >= 0, "fork debugger stop test");
+    if child == 0 {
+        syscall::alarm(10_000);
+        let fd = open_proc(syscall::getpid(), b"/ctl", syscall::OWRITE);
+        check(fd >= 0 && syscall::write(fd, b"stop".as_ptr(), 4) == 4,
+            "stop before entering a blocking syscall");
+        check(syscall::rendezvous(TAG, 1) == 2, "preserve the stopped rendezvous");
+        syscall::close(fd);
+        syscall::exit(0);
+    }
+    syscall::alarm(15_000);
+    check(ctl(child, b"waitstop"), "wait for the child to stop itself");
+    check(ctl(child, b"startstop"), "stop the child when its next syscall blocks");
+    check(syscall::rendezvous(TAG, 2) == 1, "complete the stopped child's rendezvous");
+    check(ctl(child, b"start"), "resume the child after completing its wait");
+    check(syscall::wait(child as i32) == 0, "reap the resumed child");
+    syscall::alarm(0);
+}
+
+fn check_thread_isolation() {
+    let child = syscall::fork();
+    check(child >= 0, "fork thread isolation test");
+    if child != 0 {
+        check(syscall::wait(child as i32) == 0, "reap thread isolation test");
+        return;
+    }
+
+    let current = syscall::getpid();
+    let stack = unsafe { &mut (*core::ptr::addr_of_mut!(SMOKE_THREAD_STACK)).0 };
+    THREAD_GATE.store(0, Ordering::Relaxed);
+    let peer = syscall::threadcreate(smoke_gated_thread, 0, stack);
+    check(peer > 0, "create thread for address space checks");
+    check(syscall::setuid(1000, 1000, c"glenda".as_ptr().cast()) == syscall::EBUSY && syscall::getuid() == 0,
+        "reject changing credentials while a thread shares the address space");
+    check(syscall::login(c"glenda".as_ptr().cast(), core::ptr::null()) == syscall::EBUSY && syscall::getuid() == 0,
+        "reject login while a thread shares the address space");
+
+    check(ctl(peer, b"stop"), "stop a member of a shared address space");
+    let memory = open_proc(peer, b"/mem", syscall::ORDWR);
+    let address = core::ptr::addr_of!(THREAD_ARGUMENT) as i64;
+    let mut byte = 0;
+    check(memory >= 0 && syscall::seek(memory, address, 0) == address
+        && syscall::read(memory, &mut byte, 1) == 1,
+        "read a shared address through the stopped thread");
+    check(syscall::seek(memory, address, 0) == address && syscall::write(memory, &byte, 1) < 0,
+        "deny debug writes with only one thread stopped");
+    check(ctl(peer, b"start"), "resume the stopped thread");
+    let control = open_proc(peer, b"/ctl", syscall::OWRITE);
+    check(control >= 0 && ctl(current, b"private"), "make the shared address space private");
+    check(syscall::read(memory, &mut byte, 1) < 0
+        && syscall::write(control, b"stop".as_ptr(), 4) < 0
+        && open_proc(peer, b"/mem", syscall::OREAD) < 0,
+        "apply privacy to peer and existing debugger descriptors");
+    syscall::close(memory);
+    syscall::close(control);
+    check(syscall::semrelease(&THREAD_GATE, 1) == 1 && syscall::threadwait(peer) == 37,
+        "reap the peer of a private thread");
+
+    let peer = syscall::threadcreate(smoke_gated_thread, 0, stack);
+    check(peer > 0 && open_proc(peer, b"/mem", syscall::OREAD) < 0,
+        "new thread inherits shared address space privacy");
+    check(syscall::semrelease(&THREAD_GATE, 1) == 1 && syscall::threadwait(peer) == 37,
+        "reap the thread that inherited privacy");
+    check(syscall::setuid(1000, 1000, c"glenda".as_ptr().cast()) == 0 && syscall::getuid() == 1000,
+        "allow credential changes after the last peer exits");
+    syscall::exit(0);
+}
+
 fn check_threads() -> ! {
     THREAD_ARGUMENT.store(0, Ordering::Relaxed);
     let stack = unsafe { &mut (*core::ptr::addr_of_mut!(SMOKE_THREAD_STACK)).0 };
@@ -1567,11 +1767,12 @@ fn check_threads() -> ! {
         syscall::threadexit(7);
     }
     check(syscall::wait(child as i32) == 13, "wait for process after thread-group leader exits first");
+    check_thread_isolation();
+    check_blocking_stop();
     cmd::outln("thread-smoke-ok");
     syscall::exit(0);
 }
 
-#[cfg(target_arch = "x86_64")]
 extern "C" fn ipc_peer(_: usize) {
     check(ipc::exchange(IPC_TAG, 47) == Ok(31), "exchange blocked caller value");
     check(ipc::thread_sleep_ms(80).is_ok(), "delay the park wakeup");
@@ -1579,25 +1780,21 @@ extern "C" fn ipc_peer(_: usize) {
     syscall::threadexit(0);
 }
 
-#[cfg(target_arch = "x86_64")]
 extern "C" fn ipc_channel_sender(value: usize) {
     syscall::sleep_ms(30);
     syscall::threadexit(if IPC_CHANNEL.send(value).is_ok() { 0 } else { 91 });
 }
 
-#[cfg(target_arch = "x86_64")]
 extern "C" fn ipc_channel_receiver(_: usize) {
     syscall::semrelease(&THREAD_GATE, 1);
     syscall::threadexit(if IPC_CHANNEL.recv() == Err(plan9_ipc::ChannelError::Closed) { 0 } else { 92 });
 }
 
-#[cfg(target_arch = "x86_64")]
 extern "C" fn ipc_direct_sender(value: usize) {
     syscall::sleep_ms(30);
     syscall::threadexit(if IPC_DIRECT.send(value).is_ok() { 0 } else { 93 });
 }
 
-#[cfg(target_arch = "x86_64")]
 fn check_ipc_runtime() -> ! {
     use ipc::RendezvousError::{Interrupted, Timeout};
     use plan9_ipc::{alt, AltEntry, ChannelError};
@@ -2139,19 +2336,27 @@ fn check_local_directories() {
 
 fn check_note_groups() {
     use cmd::syscall::RFNOTEG;
+    const RECIPIENT_READY: usize = 0x9f52;
+    const LEADER_WAIT: usize = 0x9f53;
+    const RECIPIENT_WAIT: usize = 0x9f54;
 
     let sender = syscall::rfork(RFPROC | RFFDG | RFNOTEG);
     check(sender >= 0, "fork note group leader");
     if sender == 0 {
-        syscall::sleep_ms(3000);
-        syscall::exits("note group leader was not stopped");
+        syscall::alarm(10_000);
+        syscall::rendezvous(LEADER_WAIT, 0);
+        syscall::exits("note group leader returned from its wait");
     }
     let recipient = syscall::rfork(RFPROC | RFFDG | RFNOTEG);
     check(recipient >= 0, "fork note group recipient");
     if recipient == 0 {
-        syscall::sleep_ms(3000);
-        syscall::exits("group note not received");
+        syscall::alarm(10_000);
+        check(syscall::rendezvous(RECIPIENT_READY, 1) == 2, "announce the note recipient");
+        syscall::rendezvous(RECIPIENT_WAIT, 0);
+        syscall::exits("note group recipient returned from its wait");
     }
+    syscall::alarm(15_000);
+    check(syscall::rendezvous(RECIPIENT_READY, 2) == 1, "wait for the note recipient");
     let group_file = open_proc(sender, b"/notepg", syscall::OWRITE);
     check(group_file >= 0, "open group note channel");
     let noteid = open_proc(recipient, b"/noteid", syscall::OWRITE);
@@ -2162,13 +2367,40 @@ fn check_note_groups() {
     syscall::close(noteid);
     check(ctl(sender, b"stop") && ctl(sender, b"kill"), "stop and kill note group leader");
     let mut status = [0; 64];
-    check(syscall::wait_status(sender as i32, &mut status) > 0, "reap killed note group leader");
+    check(syscall::wait_status(sender as i32, &mut status) == 6 && &status[..6] == b"killed",
+        "reap killed note group leader");
     let message = b"group-note";
     check(syscall::write(group_file, message.as_ptr(), message.len()) == message.len() as i64,
         "post group note after leader exits");
     syscall::close(group_file);
-    check(syscall::wait_status(recipient as i32, &mut status) == message.len() as i64
-        && &status[..message.len()] == message, "note group member exits on group note");
+    let count = syscall::wait_status(recipient as i32, &mut status);
+    if count > 0 && count as usize <= status.len() && &status[..count as usize] != message {
+        cmd::outln(core::str::from_utf8(&status[..count as usize]).unwrap_or("invalid note status"));
+    }
+    check(count == message.len() as i64 && &status[..message.len()] == message,
+        "note group member exits on group note");
+    syscall::alarm(0);
+}
+
+fn check_retired_proc_files() {
+    let pid = syscall::fork();
+    check(pid >= 0, "fork for retained proc files");
+    if pid == 0 {
+        syscall::alarm(10_000);
+        syscall::rendezvous(0x9f55, 0);
+        syscall::exit(1);
+    }
+    let status = open_proc(pid, b"/status", syscall::OREAD);
+    let descriptors = open_proc(pid, b"/fd", syscall::OREAD);
+    let wait = open_proc(pid, b"/wait", syscall::OREAD);
+    check(status >= 0 && descriptors >= 0 && wait >= 0, "open files for the live process");
+    check(ctl(pid, b"kill"), "terminate process with open proc files");
+    check(syscall::wait(pid as i32) == 1, "reap process with open proc files");
+    for fd in [status, descriptors, wait] {
+        let mut output = [0; 192];
+        check(syscall::read(fd, output.as_mut_ptr(), output.len()) < 0, "reject read from retired process");
+        syscall::close(fd);
+    }
 }
 
 fn check_waitstop_note() {
@@ -3595,9 +3827,15 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
             syscall::exit(0);
         }
         Some("rendezvous") => check_rendezvous(),
-        #[cfg(target_arch = "x86_64")]
         Some("threads") => check_threads(),
-        #[cfg(target_arch = "x86_64")]
+        Some("affinity") => {
+            let pid = syscall::getpid();
+            check(ctl(pid, b"wired 0"), "bind to the boot CPU");
+            check(!ctl(pid, b"wired 2147483647"), "reject an out-of-range CPU");
+            check(ctl(pid, b"wired -1"), "clear the CPU binding");
+            cmd::outln("affinity-smoke-ok");
+            syscall::exit(0);
+        }
         Some("ipc-runtime") => check_ipc_runtime(),
         Some("semaphore") => check_semaphore(),
         Some("bad-exec") if argc == 3 => check_bad_exec(unsafe { *(argv as *const *const u8).add(2) }),
@@ -3605,6 +3843,29 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
         Some("pipe-mount") => check_pipe_mount(),
         Some("exportfs") => check_exportfs(),
         Some("exportfs-mount") => check_exportfs_mount(),
+        Some("private-exportfs-mount") => check_private_exportfs_mount(),
+        Some("ramfs-mount") => check_ramfs_mount(),
+        Some("note-groups") => {
+            check_note_groups();
+            cmd::outln("note-groups-ok");
+            syscall::exit(0);
+        }
+        Some("retired-proc-files") => {
+            check_retired_proc_files();
+            cmd::outln("retired-proc-files-ok");
+            syscall::exit(0);
+        }
+        Some("readlink") if argc == 4 => {
+            let argv = argv as *const *const u8;
+            let path = unsafe { *argv.add(2) };
+            let expected = cmd::arg(argc as usize, argv, 3).unwrap().as_bytes();
+            let mut target = [0; 128];
+            let count = syscall::readlink(path, &mut target);
+            check(count >= 0 && target.get(..count as usize) == Some(expected),
+                "read back the exact symlink target");
+            cmd::outln("readlink-smoke-ok");
+            syscall::exit(0);
+        }
         Some("private-exec") => {
             check(ctl(syscall::getpid(), b"nohang"), "open own ctl after exec");
             syscall::exit(0);

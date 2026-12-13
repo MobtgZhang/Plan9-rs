@@ -27,12 +27,12 @@ jobs:
           - arch: x86_64
             packages: qemu-system-x86 ovmf
             targets: x86_64-unknown-none x86_64-unknown-uefi
-            checks: boot-smoke native-abi-smoke rootdisk-smoke ahci-smoke xhci-smoke password-smoke aan-smoke net-smoke mount-smoke
+            checks: kernel-test boot-smoke native-abi-smoke rootdisk-smoke ahci-smoke xhci-smoke password-smoke aan-smoke net-smoke mount-smoke
             nics: e1000e virtio-net-pci,disable-legacy=on
           - arch: aarch64
             packages: gcc-aarch64-linux-gnu qemu-system-arm qemu-efi-aarch64
             targets: aarch64-unknown-none aarch64-unknown-uefi
-            checks: boot-smoke native-abi-smoke xhci-smoke password-smoke aan-smoke
+            checks: kernel-test boot-smoke native-abi-smoke xhci-smoke password-smoke aan-smoke mount-smoke
             nics: e1000e virtio-net-pci,disable-legacy=on
           - arch: riscv64
             packages: gcc-riscv64-linux-gnu qemu-system-riscv qemu-efi-riscv64
@@ -135,7 +135,9 @@ jobs:
         if: always()
         with:
           name: serial-${{ matrix.arch }}
-          path: build/${{ matrix.arch }}/*.log
+          path: |
+            build/${{ matrix.arch }}/*.log
+            build/${{ matrix.arch }}/kernel-test/serial.log
 
   host:
     name: Host tests and network fuzzing
@@ -145,7 +147,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Host tests
         run: |
-          cargo test --locked -p plan9-net -p plan9-common -p plan9_drivers
+          cargo test --locked -p plan9-net -p plan9-common -p plan9_drivers -p plan9-ipc
           cargo test --locked -p plan9-servers -p plan9-fs --features plan9-fs/std
           cargo test --locked -p plan9-security
           cargo test --locked -p plan9-userspace --bin authsrv --bin rust-factotum

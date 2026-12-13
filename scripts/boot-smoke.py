@@ -4,7 +4,7 @@
 import argparse
 from contextlib import ExitStack, contextmanager
 from getpass import getuser
-from hashlib import sha1, sha256
+from hashlib import file_digest, sha1, sha256
 from http.client import HTTPConnection
 import itertools
 import json
@@ -59,12 +59,12 @@ class SerialShell:
     def read_prompt(self, timeout):
         return self.read_until(PROMPT, timeout, "serial shell prompt")
 
-    def read_until(self, pattern, timeout, description):
+    def read_until(self, pattern, timeout, description, include_match=False):
         deadline = time.monotonic() + timeout
         while True:
             match = pattern.search(self.pending)
             if match:
-                output = self.pending[:match.start()]
+                output = self.pending[:match.end() if include_match else match.start()]
                 self.pending = self.pending[match.end():]
                 return output.replace(b"\r\n", b"\n")
             remaining = deadline - time.monotonic()
@@ -82,7 +82,10 @@ class SerialShell:
 
     def command(self, command, timeout=25):
         self.send(command)
-        return self.read_prompt(timeout)
+        try:
+            return self.read_prompt(timeout)
+        except TimeoutError as error:
+            raise TimeoutError(f"{error} after {command!r}") from error
 
 
 class Qmp:
@@ -208,11 +211,7 @@ def check_boot(arch, shell, qmp, output_dir):
     check_system_files(shell, kernel_arch(arch))
     check_descriptor_device(shell)
     expect_line(shell, b"/bin/aux/procsmoke clock", b"clock-smoke-ok")
-    if kernel_arch(arch) == "x86_64":
-        expect_line(shell, b"/bin/aux/procsmoke threads", b"thread-smoke-ok")
-        expect_line(shell, b"/bin/aux/procsmoke ipc-runtime", b"ipc-runtime-smoke-ok")
-    expect_line(shell, b"/bin/aux/procsmoke rendezvous", b"rendezvous-smoke-ok")
-    expect_line(shell, b"/bin/aux/procsmoke semaphore", b"semaphore-smoke-ok")
+    check_plan9_process_services(shell)
     expect_line(shell, b"/bin/aux/procsmoke segments", b"segments-smoke-ok")
     if arch == "loongarch64":
         version = qmp.call("query-version")["qemu"]
@@ -228,6 +227,20 @@ def check_boot(arch, shell, qmp, output_dir):
         expect_line(shell, f"/bin/aux/procsmoke smp {cpus}".encode(), b"smp-smoke-ok")
         if cpus > 1:
             expect_line(shell, b"/bin/aux/procsmoke segments-smp", b"segments-smp-smoke-ok")
+
+
+def check_plan9_process_services(shell):
+    expect_line(shell, b"/bin/aux/procsmoke affinity", b"affinity-smoke-ok")
+    expect_line(shell, b"/bin/aux/procsmoke threads", b"thread-smoke-ok")
+    expect_line(shell, b"/bin/aux/procsmoke retired-proc-files", b"retired-proc-files-ok")
+    expect_line(shell, b"/bin/aux/procsmoke note-groups", b"note-groups-ok")
+    expect_line(shell, b"/bin/aux/procsmoke ipc-runtime", b"ipc-runtime-smoke-ok")
+    expect_line(shell, b"/bin/aux/procsmoke rendezvous", b"rendezvous-smoke-ok")
+    expect_line(shell, b"/bin/aux/procsmoke semaphore", b"semaphore-smoke-ok")
+    expect_line(shell, b"/bin/aux/procsmoke private-exportfs-mount", b"private-exportfs-mount-ok", 30)
+    expect_line(shell, b"/bin/aux/procsmoke ramfs-mount", b"ramfs-mount-ok", 30)
+    expect_line(shell, b"mkdir /tmp/ramfs-cli && ramfs /tmp/ramfs-cli && echo mounted > /tmp/ramfs-cli/file "
+                       b"&& cat /tmp/ramfs-cli/file && unmount /tmp/ramfs-cli && rmdir /tmp/ramfs-cli", b"mounted")
 
 
 def check_amd64_smp(shell, qmp, boot):
@@ -257,6 +270,22 @@ def check_smp_stress(shell, qmp, arch, seconds):
         if rounds % 100 == 0:
             print(f"{arch}: {rounds} SMP stress rounds completed", flush=True)
     print(f"{arch}: {rounds} SMP stress rounds on {cpus} CPUs in {time.monotonic() - started:.1f}s", flush=True)
+
+
+def check_kernel_tests(shell):
+    output = shell.read_until(re.compile(rb"(?m)^\[kernel-test\] passed\r?\n|PANIC:[^\n]*\n"),
+                              90, "kernel test result", include_match=True)
+    if not output.endswith(b"[kernel-test] passed\n"):
+        raise RuntimeError(output.splitlines()[-1].decode(errors="replace"))
+    start = re.search(rb"(?m)^\[kernel-test\] begin ([1-9][0-9]*)$", output)
+    if not start:
+        raise RuntimeError("missing kernel test count")
+    results = output[start.end():].splitlines()[1:-1]
+    count = int(start[1])
+    if len(results) != count or len(set(results)) != count or any(
+            not re.fullmatch(rb"plan9_kernel::[\w:]+ \.\.\. ok", result) for result in results):
+        raise RuntimeError(f"expected {count} completed kernel tests, got {len(results)} result lines")
+    print(f"{count} kernel test cases passed")
 
 
 def check_panic(shell, qmp, arch, cpu_service, dump=False):
@@ -568,12 +597,13 @@ def check_rc_and_processes(shell):
            b"echo stop > /proc/$p/ctl && echo waitstop > /proc/$p/ctl && echo startsyscall > /proc/$p/ctl && "
            b"echo startstop > /proc/$p/ctl && "
            b"echo start > /proc/$p/ctl && touch /tmp/ctl-done && wait $p && echo ctl-ok", b"ctl-ok")
-    shell.command(b"{ while (true) true } & p=$apid; echo stop > /proc/$p/ctl")
+    shell.command(b"{ while (! test -f /tmp/private-done) true; true } & p=$apid; echo stop > /proc/$p/ctl")
     expect(b"echo 'close 0' > /proc/$p/ctl && echo close-ok", b"close-ok")
     expect(b"echo closefiles > /proc/$p/ctl && echo closefiles-ok", b"closefiles-ok")
-    output = expect(b"{ echo private >[1=3] && { cat /proc/$p/mem || echo private-mem-ok }; "
-                    b"echo start > /proc/$p/ctl || echo private-ctl-ok; "
-                    b"echo kill >[1=3] } >[3] /proc/$p/ctl; wait $p; echo $status", b"killed")
+    output = expect(b"echo start > /proc/$p/ctl && echo private > /proc/$p/ctl && "
+                    b"{ cat /proc/$p/mem || echo private-mem-ok }; "
+                    b"echo stop > /proc/$p/ctl || echo private-ctl-ok; "
+                    b"touch /tmp/private-done && wait $p && echo private-exit-ok", b"private-exit-ok")
     if not {b"private-mem-ok", b"private-ctl-ok"}.issubset(output):
         raise RuntimeError(f"private process allowed a new open: {output!r}")
     expect(b"{ sleep 1 } & p=$apid; echo waitstop > /proc/$p/ctl || echo waitstop-exit; wait $p", b"waitstop-exit")
@@ -3689,7 +3719,8 @@ def check_rootdisk(qemu, log, directory):
                       "-device", "nvme,drive=p9root,serial=plan9-root"]
     latest_header = (1 + (size // block - 1) // 2) * block
     original_header = None
-    for phase in ("write", "restart", "torn header", "torn payload", "both slots invalid"):
+    for phase in ("write", "restart", "torn header", "torn payload", "both slots invalid", "both headers erased"):
+        unrecoverable = phase in ("both slots invalid", "both headers erased")
         if phase == "torn header":
             with image.open("r+b") as disk:
                 disk.seek(latest_header)
@@ -3707,6 +3738,13 @@ def check_rootdisk(qemu, log, directory):
             with image.open("r+b") as disk:
                 disk.seek(block)
                 disk.write(bytes(block))
+        elif phase == "both headers erased":
+            with image.open("r+b") as disk:
+                disk.seek(latest_header)
+                disk.write(bytes(block))
+        if unrecoverable:
+            with image.open("rb") as disk:
+                damaged_image = file_digest(disk, "sha256").digest()
         with selectors.DefaultSelector() as selector, subprocess.Popen(command, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
             try:
@@ -3720,24 +3758,39 @@ def check_rootdisk(qemu, log, directory):
                     expect_line(shell, b"echo part sdtest 130000 130016 > " + ctl + b" && echo partition-ok", b"partition-ok")
                     expect_line(shell, b"/bin/aux/procsmoke sd-io " + units[0] + b"/raw " + units[0] + b"/sdtest 130000",
                                 b"sd-io-stress-ok", 120)
-                    expect_line(shell, b"echo previous > /usr/root/durable && chmod 600 /usr/root/durable && echo rootsync > " +
-                                ctl + b" && echo synced", b"synced", 90)
-                    expect_line(shell, b"echo current > /usr/root/durable && echo rootsync > " + ctl + b" && echo synced",
+                    expect_line(shell, b"cd /usr/root && echo previous > durable && chmod 600 durable && "
+                                b"ln -s durable durable-link && echo rootsync > " + ctl + b" && echo synced",
+                                b"synced", 90)
+                    expect_line(shell, b"rm /usr/root/durable-link && cat /usr/root/durable", b"previous")
+                    expect_line(shell, b"echo current > /usr/root/durable && ln -s ./durable /usr/root/durable-link "
+                                b"&& echo rootsync > " + ctl + b" && echo synced",
                                 b"synced", 90)
                     expect_line(shell, b"echo unsynced > /usr/root/durable && echo volatile > /usr/root/volatile && echo dirty", b"dirty")
-                elif phase == "both slots invalid":
-                    if b"[rootdisk] using boot archive" not in boot:
-                        raise RuntimeError("invalid root checkpoints did not fall back to boot archive")
+                elif unrecoverable:
                     expect_line(shell, b"! test -e /usr/root/durable && echo archive", b"archive")
                     expect_line(shell, b"test -e /rc/lib/rcmain && echo boot-root", b"boot-root")
+                    units = re.findall(rb"/dev/sd/sd\d+", shell.command(b"ls /dev/sd"))
+                    if len(units) != 1:
+                        raise RuntimeError(f"expected one local NVMe device, found {units!r}")
+                    expect_line(shell, b"! echo rootsync > " + units[0] + b"/ctl && echo sync-rejected",
+                                b"sync-rejected")
+                    if b"[rootdisk] no valid checkpoint; rootsync disabled" not in boot:
+                        raise RuntimeError("invalid root checkpoints did not report that rootsync was disabled")
                 else:
                     current = phase == "restart"
                     expect_line(shell, b"cat /usr/root/durable", b"current" if current else b"previous")
                     expect_line(shell, b"ls -l /usr/root/durable", b"-600 " + (b"8" if current else b"9") + b" /usr/root/durable")
+                    expect_line(shell, b"cat /usr/root/durable-link", b"current" if current else b"previous")
+                    expect_line(shell, b"/bin/aux/procsmoke readlink /usr/root/durable-link " +
+                                (b"./durable" if current else b"durable"), b"readlink-smoke-ok")
                     expect_line(shell, b"! test -e /usr/root/volatile && echo recovered", b"recovered")
             finally:
                 process.kill()
                 process.wait()
+        if unrecoverable:
+            with image.open("rb") as disk:
+                if file_digest(disk, "sha256").digest() != damaged_image:
+                    raise RuntimeError("root disk changed after checkpoint recovery failed")
 
     image = Path(directory) / "nvme4k.img"
     with image.open("wb") as disk:
@@ -3964,14 +4017,13 @@ def check_open_firmware(arch, shell, qmp, scratch, native_abi=False, upstream_ec
     expect_line(shell, b"echo open-firmware > /tmp/ofboot; cat /tmp/ofboot", b"open-firmware")
     expect_line(shell, b"seq 1 3000 | wc -l", b"3000")
     expect_line(shell, b"/bin/aux/procsmoke clock", b"clock-smoke-ok")
-    expect_line(shell, b"/bin/aux/procsmoke semaphore", b"semaphore-smoke-ok")
+    check_plan9_process_services(shell)
     expect_line(shell, b"/bin/aux/procsmoke descriptor-exec", b"descriptor-exec-smoke-ok")
     expect_line(shell, b"/bin/aux/procsmoke segments", b"segments-smoke-ok")
     check_descriptor_device(shell)
     expect_line(shell, b"/bin/aux/procsmoke " + platform, platform + b" process checks passed", timeout=45)
     if native_abi:
         expect_line(shell, b"/bin/aux/procsmoke bad-exec /bad-entry", b"invalid-entry-rejected")
-        expect_line(shell, b"/bin/aux/procsmoke rendezvous", b"rendezvous-smoke-ok")
         shell.command(b"echo abc > /tmp/native-data")
         output = shell.command(b"/native-smoke argd || echo $status").partition(b"\n")[2].splitlines()
         if output != [b"native-plan9-ok", b"native-exec-elf-ok"]:
@@ -4003,6 +4055,7 @@ def main():
     parser.add_argument("--native-abi", action="store_true")
     parser.add_argument("--native-plan9-echo", type=Path)
     parser.add_argument("--native-plan9-utilities", type=Path)
+    parser.add_argument("--kernel-test", action="store_true")
     parser.add_argument("--panic", action="store_true")
     parser.add_argument("--dump", action="store_true")
     parser.add_argument("--cpu-service", action="store_true")
@@ -4201,6 +4254,7 @@ def main():
               "Open Firmware handoff, shared kernel, init, rc, shell I/O and process regression" if open_firmware_baseline else
               "9P mount, authentication, fid lifetime, reply multiplexing, cancellation and disconnect" if args.mount else
               "native a.out loading, system calls, notes, fork and exec" if args.native_abi else
+              "freestanding kernel tests" if args.kernel_test else
               "panic diagnostics and saved physical memory dump" if args.dump else
               "formatted panic, kernel backtrace and reboot" if args.panic and args.cpu_service else
               "formatted panic, kernel backtrace and halt" if args.panic else
@@ -4262,7 +4316,11 @@ def run_qemu(args, qemu, qmp_path, peer, guest, workers, log, selector, sock, en
             connect_qmp(sock, qmp_path, process)
             qmp = Qmp(sock)
             with qmp.stream:
-                if args.network:
+                if args.kernel_test:
+                    shell.read_until(re.compile(MENU_MARKER), 90, "UEFI GOP menu")
+                    qmp.key("ret")
+                    check_kernel_tests(shell)
+                elif args.network:
                     boot = shell.read_prompt(90)
                     if args.firmware_seed is not None and b"[kernel] firmware RNG initialized" not in boot:
                         raise RuntimeError("kernel did not initialize the Open Firmware RNG seed")
