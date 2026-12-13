@@ -14,7 +14,7 @@ use core::sync::atomic::Ordering;
 use crate::dirread::{DirReader, file_stat};
 use crate::hasperm::{READ, WRITE, EXECUTE, check_permission};
 use crate::net::protocol::{P9Msg, P9Codec, P9Error, Qid, Stat};
-use crate::p9session::{FidEntry, OpenMode, P9Session, SessionState};
+use crate::p9session::{FidEntry, OpenMode, P9Session, SessionState, MAX_FIDS};
 use crate::tree::{File, FileMode, Tree, TreeError, current_time};
 
 #[cfg(test)]
@@ -41,6 +41,10 @@ pub struct P9ServerConfig {
     pub root_path: String,
     /// Default user
     pub default_user: String,
+    /// Use the configured user for every attach on a trusted local transport.
+    pub fixed_user: bool,
+    pub max_fids: usize,
+    pub max_file_size: usize,
     /// Enable dotl extensions
     pub enable_dotl: bool,
     /// Enable locking extensions
@@ -53,6 +57,9 @@ impl Default for P9ServerConfig {
             max_msize: 65536,
             root_path: "/".to_string(),
             default_user: "none".to_string(),
+            fixed_user: false,
+            max_fids: MAX_FIDS,
+            max_file_size: MAX_FILE_SIZE,
             enable_dotl: false,
             enable_locking: false,
         }
@@ -178,7 +185,7 @@ impl P9ServerImpl {
     pub fn with_tree(config: P9ServerConfig, tree: Arc<Tree>) -> Self {
         let max_msize = config.max_msize.max(256);
         Self {
-            session: P9Session::new(max_msize),
+            session: P9Session::with_fid_limit(max_msize, config.max_fids),
             supported_versions: vec!["9P2000".into()],
             max_msize,
             config,
@@ -225,7 +232,11 @@ impl P9ServerImpl {
                 let qid = file_qid(&file);
                 let mut entry = FidEntry::new(fid, qid);
                 entry.file = Some(file);
-                entry.user = if uname.is_empty() { self.config.default_user.clone() } else { uname };
+                entry.user = if self.config.fixed_user || uname.is_empty() {
+                    self.config.default_user.clone()
+                } else {
+                    uname
+                };
                 self.session.fid_pool.alloc(entry)?;
                 self.session.root_qid = Some(qid);
                 self.session.state = SessionState::Attached;
@@ -410,11 +421,12 @@ impl P9ServerImpl {
             let start = if file.dir.borrow().mode.0 & FileMode::APPEND != 0 {
                 data.len()
             } else {
-                checked_length(offset)?
+                self.checked_length(offset)?
             };
-            let end = checked_length(start as u64 + bytes.len() as u64)?;
+            let end = self.checked_length(start as u64 + bytes.len() as u64)?;
             if end > data.len() {
-                resize(&mut data, end)?;
+                self.reserve_data(&mut data, end)?;
+                data.resize(end, 0);
             }
             data[start..end].copy_from_slice(bytes);
             changed(&file, &entry.user, Some(data.len() as u64));
@@ -447,7 +459,8 @@ impl P9ServerImpl {
     }
 
     fn reset(&mut self) {
-        let mut previous = core::mem::replace(&mut self.session, P9Session::new(self.max_msize));
+        let mut previous = core::mem::replace(&mut self.session,
+            P9Session::with_fid_limit(self.max_msize, self.config.max_fids));
         for entry in previous.fid_pool.drain() {
             self.release(entry);
         }
@@ -483,9 +496,8 @@ impl P9ServerImpl {
         let mut data = file.data.borrow_mut();
         let new_length = if let Some(length) = length {
             require_permission(&file, &entry.user, WRITE)?;
-            let length = checked_length(length)?;
-            let additional = length.saturating_sub(data.len());
-            data.try_reserve(additional).map_err(|_| ServerError::NoSpace)?;
+            let length = self.checked_length(length)?;
+            self.reserve_data(&mut data, length)?;
             Some(length)
         } else {
             None
@@ -513,6 +525,22 @@ impl P9ServerImpl {
             }
         }
         Ok(())
+    }
+
+    fn checked_length(&self, length: u64) -> Result<usize, ServerError> {
+        if length > self.config.max_file_size.min(MAX_FILE_SIZE) as u64 {
+            return Err(ServerError::FileTooLarge);
+        }
+        Ok(length as usize)
+    }
+
+    fn reserve_data(&self, data: &mut Vec<u8>, length: usize) -> Result<(), ServerError> {
+        if length <= data.capacity() {
+            return Ok(());
+        }
+        let limit = self.config.max_file_size.min(MAX_FILE_SIZE);
+        let capacity = length.max(data.capacity().saturating_mul(2).min(limit));
+        data.try_reserve_exact(capacity - data.len()).map_err(|_| ServerError::NoSpace)
     }
 }
 
@@ -573,19 +601,6 @@ fn changed(file: &File, user: &str, length: Option<u64>) {
     }
 }
 
-fn checked_length(length: u64) -> Result<usize, ServerError> {
-    if length > MAX_FILE_SIZE as u64 {
-        return Err(ServerError::FileTooLarge);
-    }
-    Ok(length as usize)
-}
-
-fn resize(data: &mut Vec<u8>, length: usize) -> Result<(), ServerError> {
-    data.try_reserve(length.saturating_sub(data.len())).map_err(|_| ServerError::NoSpace)?;
-    data.resize(length, 0);
-    Ok(())
-}
-
 /// Trait for 9P server transport
 pub trait P9Transport {
     /// Read data from transport
@@ -596,7 +611,11 @@ pub trait P9Transport {
 
 /// Run the 9P server loop
 pub fn run_server<T: P9Transport>(transport: &mut T, max_msize: u32) -> Result<(), ServerError> {
-    let mut connection = P9Connection::new(max_msize);
+    run_connection(transport, P9Connection::new(max_msize))
+}
+
+/// Serve a configured connection until the transport reaches EOF.
+pub fn run_connection<T: P9Transport>(transport: &mut T, mut connection: P9Connection) -> Result<(), ServerError> {
     loop {
         let mut header = [0; 4];
         let first = transport.read(&mut header)?;

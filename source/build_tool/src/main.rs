@@ -60,6 +60,8 @@ enum Commands {
     Rootfs(#[allow(dead_code)] BuildOpts),
     /// Build the ISO image
     Iso(#[allow(dead_code)] BuildOpts),
+    /// Build a freestanding kernel test ISO for AMD64 or AArch64
+    KernelTestIso,
     /// Clean build artifacts
     Clean,
     /// Run `cargo check` for every supported architecture. Used by
@@ -109,9 +111,15 @@ fn main() -> Result<()> {
         Commands::Init(_) => build.build_init(),
         Commands::Bootloader(_) => build.build_bootloader(),
         Commands::Ofboot => build.build_ofboot(),
-        Commands::Esp(_) => build.build_esp(),
+        Commands::Esp(_) => build.build_esp(false),
         Commands::Rootfs(_) => build.build_rootfs(),
-        Commands::Iso(_) => build.build_iso(),
+        Commands::Iso(_) => build.build_iso(false),
+        Commands::KernelTestIso => {
+            anyhow::ensure!(matches!(build.arch.as_str(), "x86_64" | "aarch64"),
+                            "kernel tests support x86_64 and aarch64");
+            anyhow::ensure!(opts.build_dir.is_some(), "kernel-test-iso requires a separate --build-dir");
+            build.build_iso(true)
+        }
         Commands::CheckAll => build.check_all_archs(),
         Commands::Clean => {
             // Clean uses default paths for all architectures
@@ -262,10 +270,11 @@ impl Builder {
             .arg("--manifest-path")
             .arg(self.source_dir.join("Cargo.toml"))
             .env("CARGO_PROFILE_RELEASE_STRIP", "debuginfo")
-            .args(["-p", "plan9-cmd", "--release", "--features", "tls,exportfs", "--bin", "tlsclient", "--bin", "tlssrv", "--bin", "exportfs"])
+            .args(["-p", "plan9-cmd", "--release", "--features", "tls,exportfs,ramfs",
+                "--bin", "tlsclient", "--bin", "tlssrv", "--bin", "exportfs", "--bin", "ramfs"])
             .status()
-            .context("Failed to build TLS commands")?;
-        anyhow::ensure!(status.success(), "TLS command build failed");
+            .context("Failed to build TLS and file service commands")?;
+        anyhow::ensure!(status.success(), "TLS and file service command build failed");
         println!("[BUILD] plan9-cmd commands built");
         Ok(())
     }
@@ -298,7 +307,7 @@ impl Builder {
             "nl", "more", "rmdir", "ln", "uptime", "who", "expr", "fortune",
             "units", "dc", "ed", "yes", "tty", "uname", "printf",
             "ping", "netcat", "ipconfig", "snoopy", "traceroute", "bind", "mount", "unmount", "snap", "plumb", "newns",
-            "tlssrv", "tlsclient", "rconnect", "rcpu", "aan", "exportfs",
+            "tlssrv", "tlsclient", "rconnect", "rcpu", "aan", "exportfs", "ramfs",
         ] {
             let src = release.join(name);
             if !src.exists() {
@@ -420,8 +429,8 @@ impl Builder {
                 ("kernel", vec!["-p", "plan9-kernel"]),
                 ("init", init),
                 ("commands", commands),
-                ("TLS and exportfs", vec!["-p", "plan9-cmd", "--features", "tls,exportfs",
-                    "--bin", "tlsclient", "--bin", "tlssrv", "--bin", "exportfs"]),
+                ("TLS and file services", vec!["-p", "plan9-cmd", "--features", "tls,exportfs,ramfs",
+                    "--bin", "tlsclient", "--bin", "tlssrv", "--bin", "exportfs", "--bin", "ramfs"]),
             ] {
                 println!("[CHECK] {triple} ({name})");
                 let directory = if name == "kernel" && !open_firmware {
@@ -684,6 +693,24 @@ impl Builder {
         Ok(())
     }
 
+    fn build_test_kernel(&self) -> Result<()> {
+        // Compile a freestanding test executable with the production feature
+        // graph. cargo test would resolve the workspace's hosted dev features.
+        std::fs::create_dir_all(self.kernel_build_dir())?;
+        let temporary = tempfile::tempdir_in(self.kernel_build_dir())?;
+        let elf = temporary.path().join("kernel-test.elf");
+        let status = self.cargo(self.kernel_triple(), "rustc")
+            .current_dir(self.source_dir.join("crates/kernel"))
+            .args(["--release", "--lib", "--crate-type", "bin", "--", "--test",
+                   "-Z", "panic-abort-tests"])
+            .arg(format!("--emit=link={}", elf.display()))
+            .status()
+            .context("Failed to compile the kernel test executable")?;
+        anyhow::ensure!(status.success(), "kernel test build failed");
+        std::fs::rename(&elf, self.kernel_elf()).context("Failed to install the kernel test ELF")?;
+        Ok(())
+    }
+
     fn build_ofboot(&self) -> Result<()> {
         let triple = match self.arch.as_str() {
             "sparc64" => "sparc64-plan9",
@@ -719,7 +746,7 @@ impl Builder {
         for name in NDB_COMMANDS {
             self.build_freestanding(triple, "plan9-cmd", name, &ndb_bin_dir.join(name))?;
         }
-        for name in ["tlsclient", "tlssrv", "exportfs"] {
+        for name in ["tlsclient", "tlssrv", "exportfs", "ramfs"] {
             self.build_freestanding(triple, "plan9-cmd", name, &bin_dir.join(name))?;
         }
         let output = self.rootfs_dir().join("bin/aux/procsmoke");
@@ -739,8 +766,8 @@ impl Builder {
         if package == "plan9-cmd" && matches!(binary, "tlsclient" | "tlssrv") {
             command.args(["--features", "tls"]);
         }
-        if package == "plan9-cmd" && binary == "exportfs" {
-            command.args(["--features", "exportfs"]);
+        if package == "plan9-cmd" && matches!(binary, "exportfs" | "ramfs") {
+            command.args(["--features", binary]);
         }
         command.args([
                 "--", "-C", "linker=rust-lld", "-C", "linker-flavor=ld.lld", "-C",
@@ -766,13 +793,17 @@ impl Builder {
     ///   \boot\9kernel.elf          (kernel image, loaded by uefiboot)
     ///   \boot\init                   (userspace init)
     ///   \boot\rootfs.cpio            (RAM root archive)
-    fn build_esp(&self) -> Result<()> {
+    fn build_esp(&self, kernel_test: bool) -> Result<()> {
         println!("[BUILD] Building EFI System Partition for {} ...", self.arch);
         self.ensure_dirs()?;
 
         let esp_boot = self.esp_dir().join("boot");
-        if self.arch == "x86-probe" {
-            self.build_kernel()?;
+        if kernel_test || self.arch == "x86-probe" {
+            if kernel_test {
+                self.build_test_kernel()?;
+            } else {
+                self.build_kernel()?;
+            }
             self.build_bootloader()?;
             std::fs::create_dir_all(&esp_boot)?;
             std::fs::copy(self.kernel_elf(), esp_boot.join("9kernel.elf"))?;
@@ -903,7 +934,7 @@ impl Builder {
         Ok(())
     }
 
-    fn build_iso(&self) -> Result<()> {
+    fn build_iso(&self, kernel_test: bool) -> Result<()> {
         println!("[BUILD] Building ISO image for {} ...", self.arch);
 
         let epoch = std::env::var("SOURCE_DATE_EPOCH").ok().map(|value| {
@@ -918,7 +949,7 @@ impl Builder {
         // Always rebuild ESP/rootfs so a freshly built kernel and init are
         // reflected in the ISO. All architectures share the same UEFI
         // layout: EFI/BOOT/BOOT<ARCH>.EFI + \boot\*.
-        self.build_esp()?;
+        self.build_esp(kernel_test)?;
 
         // Assemble the ISO tree.
         let tmp_dir = tempfile::tempdir_in(self.build_dir.parent().unwrap())?;
@@ -929,7 +960,7 @@ impl Builder {
         let mips = self.arch == "mips64el";
         let esp_boot = self.esp_dir().join("boot");
         let mut boot_files = vec!["9kernel.elf"];
-        if self.arch != "x86-probe" {
+        if !kernel_test && self.arch != "x86-probe" {
             if esp_boot.join("init").exists() {
                 boot_files.push("init");
             }
@@ -1031,7 +1062,7 @@ impl Builder {
 
     fn build_all(&self) -> Result<()> {
         println!("[BUILD] Building all components for {}...", self.arch);
-        self.build_iso()?;
+        self.build_iso(false)?;
         println!("[BUILD] All components built successfully!");
         Ok(())
     }

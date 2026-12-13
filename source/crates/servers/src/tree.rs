@@ -328,11 +328,29 @@ pub struct Tree {
     qidgen: AtomicU64,
     /// QID version generator (for directories)
     dirqidgen: AtomicU64,
+    limits: Option<TreeLimits>,
+}
+
+struct TreeLimits {
+    nodes: RefCell<Vec<Weak<File>>>,
+    max_nodes: usize,
+    max_name_bytes: usize,
 }
 
 impl Tree {
     /// Create a new file system tree
     pub fn new(uid: &str, gid: &str, mode: u32, _destroy: Option<fn(&File)>) -> Arc<Self> {
+        Self::with_limits(uid, gid, mode, None)
+    }
+
+    /// Bound the number of non-root nodes, including removed files still held by fids.
+    pub fn bounded(uid: &str, gid: &str, mode: u32, max_nodes: usize, max_name_bytes: usize) -> Arc<Self> {
+        Self::with_limits(uid, gid, mode, Some(TreeLimits {
+            nodes: RefCell::new(Vec::new()), max_nodes, max_name_bytes,
+        }))
+    }
+
+    fn with_limits(uid: &str, gid: &str, mode: u32, limits: Option<TreeLimits>) -> Arc<Self> {
         let root = File::new_dir("/".to_string(), uid.to_string(), gid.to_string(), mode);
 
         Arc::new(Self {
@@ -340,6 +358,7 @@ impl Tree {
             refcount: AtomicU32::new(1),
             qidgen: AtomicU64::new(1),
             dirqidgen: AtomicU64::new(1),
+            limits,
         })
     }
 
@@ -373,12 +392,22 @@ impl Tree {
         if !parent.is_dir() {
             return Err(TreeError::NotADirectory);
         }
-        validate_name(name)?;
+        self.validate_name(name)?;
 
         // Check if file already exists
         if parent.child(name).is_some() {
             return Err(TreeError::FileExists);
         }
+        let mut nodes = if let Some(limits) = &self.limits {
+            let mut nodes = limits.nodes.borrow_mut();
+            nodes.retain(|node| node.strong_count() != 0);
+            if nodes.len() >= limits.max_nodes {
+                return Err(TreeError::NoSpace);
+            }
+            Some(nodes)
+        } else {
+            None
+        };
 
         let qtype = (perm >> 24) as u8;
         let qid = Qid::new(self.next_qid(), 0, qtype);
@@ -395,6 +424,9 @@ impl Tree {
         parent.add_child(name.to_string(), Arc::clone(&file));
         file.incref(); // Return reference
         file.incref(); // Tree reference
+        if let Some(nodes) = &mut nodes {
+            nodes.push(Arc::downgrade(&file));
+        }
 
         Ok(file)
     }
@@ -416,7 +448,7 @@ impl Tree {
     }
 
     pub(crate) fn rename(&self, file: &Arc<File>, name: &str) -> Result<(), TreeError> {
-        validate_name(name)?;
+        self.validate_name(name)?;
         let parent = file.parent().ok_or(TreeError::NoParent)?;
         let mut children = parent.children.borrow_mut();
         if children.iter().any(|(old, child)| old == name && !Arc::ptr_eq(child, file)) {
@@ -426,6 +458,13 @@ impl Tree {
         *old = name.into();
         file.dir.borrow_mut().name = name.into();
         Ok(())
+    }
+
+    fn validate_name(&self, name: &str) -> Result<(), TreeError> {
+        if self.limits.as_ref().is_some_and(|limits| name.len() > limits.max_name_bytes) {
+            return Err(TreeError::InvalidName);
+        }
+        validate_name(name)
     }
 
     /// Walk a path from root
@@ -473,6 +512,8 @@ pub enum TreeError {
     PermissionDenied,
     /// Invalid name
     InvalidName,
+    /// The bounded tree has reached its node limit.
+    NoSpace,
 }
 
 impl core::fmt::Display for TreeError {
@@ -485,6 +526,7 @@ impl core::fmt::Display for TreeError {
             TreeError::NoParent => write!(f, "no parent directory"),
             TreeError::PermissionDenied => write!(f, "permission denied"),
             TreeError::InvalidName => write!(f, "invalid file name"),
+            TreeError::NoSpace => write!(f, "no space"),
         }
     }
 }

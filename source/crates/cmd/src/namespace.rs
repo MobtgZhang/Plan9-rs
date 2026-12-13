@@ -23,7 +23,7 @@ fn change(argc: usize, argv: *const *const u8, mount: bool) -> i32 {
             match option {
                 b'b' => flags |= 1,
                 b'a' => flags |= 2,
-                b'c' => flags |= 4,
+                b'c' => flags |= syscall::MCREATE,
                 b'C' if mount => flags |= 8,
                 b'n' if mount => authenticate = false,
                 b'q' if mount => quiet = true,

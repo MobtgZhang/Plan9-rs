@@ -17,7 +17,7 @@ use crate::net::protocol::{P9Error, Stat, Qid};
 // ============================================================================
 
 /// Maximum number of FIDs per session
-const MAX_FIDS: usize = 4096;
+pub(crate) const MAX_FIDS: usize = 4096;
 
 /// Open mode for FID
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,14 +99,20 @@ pub struct FidPool {
     entries: BTreeMap<u32, FidEntry>,
     /// Next FID to allocate
     next_fid: u32,
+    limit: usize,
 }
 
 impl FidPool {
     /// Create a new FID pool
     pub fn new() -> Self {
+        Self::with_limit(MAX_FIDS)
+    }
+
+    pub(crate) fn with_limit(limit: usize) -> Self {
         Self {
             entries: BTreeMap::new(),
             next_fid: 0,
+            limit: limit.min(MAX_FIDS),
         }
     }
 
@@ -116,7 +122,7 @@ impl FidPool {
         if self.exists(fid) || fid == u32::MAX {
             return Err(P9Error::new(22));
         }
-        if self.entries.len() == MAX_FIDS {
+        if self.entries.len() >= self.limit {
             return Err(P9Error::new(24));
         }
         self.next_fid = self.next_fid.max(fid + 1);
@@ -491,11 +497,15 @@ pub struct P9Session {
 impl P9Session {
     /// Create a new session
     pub fn new(msize: u32) -> Self {
+        Self::with_fid_limit(msize, MAX_FIDS)
+    }
+
+    pub(crate) fn with_fid_limit(msize: u32, max_fids: usize) -> Self {
         Self {
             state: SessionState::New,
             version: ProtocolVersion::Unknown,
             msize,
-            fid_pool: FidPool::new(),
+            fid_pool: FidPool::with_limit(max_fids),
             tag_table: TagTable::new(),
             lock_manager: LockManager::new(),
             qid_alloc: QidAllocator::new(),

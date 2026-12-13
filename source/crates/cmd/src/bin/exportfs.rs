@@ -1049,6 +1049,9 @@ fn stat(path: &str, fd: Option<i64>) -> Result<Stat> {
         Some(fd) => syscall::fstat(fd, &mut record),
         None => syscall::stat(c_path(path)?.as_ptr(), record.as_mut_ptr(), record.len()),
     };
+    if count == syscall::ENOENT {
+        return Err("file does not exist");
+    }
     let size = usize::try_from(count).map_err(|_| "cannot stat file")?;
     let stat = P9Codec.decode_stat(record.get(..size).ok_or("invalid stat size")?)?;
     if !descriptor_visible(&stat) {
