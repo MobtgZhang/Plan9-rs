@@ -4,27 +4,17 @@
 
 use plan9_common::sync::{QLock, RWLock, Semaphore, Barrier};
 
-#[test]
-fn test_qlock_basic() {
+#[test_case]
+fn test_qlock_acquire_and_release() {
     let lock = QLock::new();
-    
-    // Lock and unlock should work
-    let guard = lock.lock();
-    drop(guard);
+    lock.lock();
+    assert!(!lock.canlock());
+    lock.unlock();
+    assert!(lock.canlock());
     lock.unlock();
 }
 
-#[test]
-fn test_qlock_reentrant() {
-    let lock = QLock::new();
-    
-    // Take lock multiple times - this should panic if not reentrant
-    let guard1 = lock.lock();
-    // Note: QLock is NOT reentrant, so we don't test that here
-    drop(guard1);
-}
-
-#[test]
+#[test_case]
 fn test_rwlock_read_multiple() {
     let lock = RWLock::new();
     
@@ -35,7 +25,7 @@ fn test_rwlock_read_multiple() {
     lock.runlock();
 }
 
-#[test]
+#[test_case]
 fn test_rwlock_write_blocks_readers() {
     let lock = RWLock::new();
     
@@ -44,20 +34,20 @@ fn test_rwlock_write_blocks_readers() {
     lock.wunlock();
 }
 
-#[test]
+#[test_case]
 fn test_semaphore_init() {
     let sem = Semaphore::new(5);
     assert_eq!(sem.count(), 5);
 }
 
-#[test]
+#[test_case]
 fn test_semaphore_down() {
     let sem = Semaphore::new(2);
     sem.down();
     assert_eq!(sem.count(), 1);
 }
 
-#[test]
+#[test_case]
 fn test_semaphore_up() {
     let sem = Semaphore::new(1);
     sem.down();
@@ -65,19 +55,19 @@ fn test_semaphore_up() {
     assert_eq!(sem.count(), 1);
 }
 
-#[test]
+#[test_case]
 fn test_semaphore_try_down() {
     let sem = Semaphore::new(0);
     assert!(!sem.try_down());
 }
 
-#[test]
+#[test_case]
 fn test_barrier_init() {
     let barrier = Barrier::new(3);
     assert_eq!(barrier.current_count(), 3);
 }
 
-#[test]
+#[test_case]
 fn test_barrier_single_thread() {
     let barrier = Barrier::new(1);
     let is_leader = barrier.wait();

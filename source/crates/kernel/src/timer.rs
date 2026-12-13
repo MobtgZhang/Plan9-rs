@@ -398,7 +398,7 @@ pub fn alarm_check() -> Vec<(*const Proc, [u8; 64])> {
 mod tests {
     use super::*;
 
-    #[test]
+    #[test_case]
     fn test_get_ticks() {
         // Test that get_ticks returns a non-zero value after increment
         let initial = get_ticks();
@@ -407,7 +407,7 @@ mod tests {
         assert!(after > initial || after == 0);
     }
 
-    #[test]
+    #[test_case]
     fn test_ticks_to_ms() {
         // HZ = 100, so MS_PER_TICK = 10
         assert_eq!(ticks_to_ms(0), 0);
@@ -415,7 +415,7 @@ mod tests {
         assert_eq!(ticks_to_ms(10), 100);
     }
 
-    #[test]
+    #[test_case]
     fn test_ms_to_ticks() {
         // HZ = 100, so MS_PER_TICK = 10
         assert_eq!(ms_to_ticks(0), 0);
@@ -424,7 +424,7 @@ mod tests {
         assert_eq!(ms_to_ticks(15), 1); // Truncates
     }
 
-    #[test]
+    #[test_case]
     fn test_timer_wheel_basic() {
         let wheel = TimerWheel::new();
 
@@ -436,7 +436,7 @@ mod tests {
         assert_eq!(wheel.current_ms(), MS_PER_TICK);
     }
 
-    #[test]
+    #[test_case]
     fn test_timer_entry() {
         let wheel = TimerWheel::new();
         let proc_ptr = 0x1000usize as *const Proc;
@@ -454,7 +454,7 @@ mod tests {
         assert!(!expired.is_empty());
     }
 
-    #[test]
+    #[test_case]
     fn test_alarm_abort() {
         let wheel = TimerWheel::new();
         let proc_ptr = 0x1000usize as *const Proc;

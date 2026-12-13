@@ -1159,7 +1159,7 @@ pub fn vga_scroll(_lines: i8) {
 mod tests {
     use super::*;
 
-    #[test]
+    #[test_case]
     fn test_vga_color_attr() {
         let c = VgaColor { foreground: 7, background: 0 };
         assert_eq!(c.attr(), 0x07);
@@ -1167,7 +1167,7 @@ mod tests {
         assert_eq!(c.attr(), 0x4F);
     }
 
-    #[test]
+    #[test_case]
     fn test_vga_cell_construction() {
         let cell = VgaCell::new(b'A', VgaColor::LIGHT_GRAY_ON_BLACK);
         assert_eq!(cell.character(), b'A');
@@ -1176,35 +1176,35 @@ mod tests {
         assert_eq!(cell.0, 0x0741);
     }
 
-    #[test]
+    #[test_case]
     fn test_vga_cell_raw() {
         let cell = VgaCell::from_raw(b'B', 0x4F);
         assert_eq!(cell.character(), b'B');
         assert_eq!(cell.attribute(), 0x4F);
     }
 
-    #[test]
+    #[test_case]
     fn test_default_color() {
         let c = VgaColor::default();
         assert_eq!(c.foreground, 7);
         assert_eq!(c.background, 0);
     }
 
-    #[test]
+    #[test_case]
     fn test_vga_state_default_cursor() {
         let state = VgaState::new();
         assert_eq!(state.cursor(), (0, 0));
         assert_eq!(state.color(), VgaColor::LIGHT_GRAY_ON_BLACK);
     }
 
-    #[test]
+    #[test_case]
     fn test_vga_state_set_color() {
         let mut state = VgaState::new();
         state.set_color(VgaColor::WHITE_ON_BLACK);
         assert_eq!(state.color(), VgaColor::WHITE_ON_BLACK);
     }
 
-    #[test]
+    #[test_case]
     fn test_index_calculation() {
         // Index 0 = row 0, col 0
         // Index 80 = row 1, col 0

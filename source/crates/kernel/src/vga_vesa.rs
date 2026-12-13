@@ -970,7 +970,7 @@ pub fn vbe_restore_state(buffer: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
+    #[test_case]
     fn test_mode_attributes() {
         let attrs = VbeModeAttributes::from_u16(0x009B);
         assert!(attrs.supported);
@@ -978,22 +978,23 @@ mod tests {
         assert!(attrs.linear_framebuffer);
     }
 
-    #[test]
+    #[test_case]
     fn test_memory_model() {
         assert_eq!(VbeMemoryModel::from_u8(0x06), VbeMemoryModel::DirectColor);
         assert_eq!(VbeMemoryModel::from_u8(0x04), VbeMemoryModel::PackedPixel);
     }
 
-    #[test]
+    #[test_case]
     fn test_capabilities() {
         let caps = VbeCapabilities::from_u8(0x07);
         assert!(caps.dac_8bit);
         assert!(caps.not_vga_compatible);
         assert!(caps.crt_timing);
-        assert!(caps.stereo);
+        assert!(!caps.stereo);
+        assert!(VbeCapabilities::from_u8(0x08).stereo);
     }
 
-    #[test]
+    #[test_case]
     fn test_vbe_driver_default() {
         let driver = VbeDriver::new();
         assert!(!driver.is_supported());

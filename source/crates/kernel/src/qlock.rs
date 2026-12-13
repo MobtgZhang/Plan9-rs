@@ -578,9 +578,9 @@ impl RWLock {
 mod tests {
     use super::*;
 
-    #[test]
+    #[test_case]
     fn test_qlock_basic() {
-        let lock = QLock::new();
+        let mut lock = QLock::new();
 
         // Should be able to acquire
         assert!(lock.try_lock());
@@ -593,9 +593,9 @@ mod tests {
         assert!(!lock.is_locked());
     }
 
-    #[test]
+    #[test_case]
     fn test_rwlock_basic() {
-        let lock = RWLock::new();
+        let mut lock = RWLock::new();
 
         // Should be able to acquire read lock
         assert!(lock.try_read_lock());
@@ -620,9 +620,9 @@ mod tests {
         assert!(!lock.is_write_locked());
     }
 
-    #[test]
+    #[test_case]
     fn test_rwlock_exclusive() {
-        let lock = RWLock::new();
+        let mut lock = RWLock::new();
 
         // Acquire write lock
         lock.write_lock();

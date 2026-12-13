@@ -694,7 +694,7 @@ pub mod text {
 mod tests {
     use super::*;
 
-    #[test]
+    #[test_case]
     fn test_ega_color() {
         let color = EgaColor::new(63, 63, 63);
         assert_eq!(color.r, 63);
@@ -702,7 +702,7 @@ mod tests {
         assert_eq!(color.b, 63);
     }
 
-    #[test]
+    #[test_case]
     fn test_text_attribute() {
         let attr = text::TextAttribute::new(15, 1, false);
         assert_eq!(attr.byte(), 0x1F);
@@ -711,7 +711,7 @@ mod tests {
         assert_eq!(attr_blink.byte(), 0x9F);
     }
 
-    #[test]
+    #[test_case]
     fn test_ega_palette() {
         let palette = EgaPalette::default();
         assert!(palette.get(0).is_some());

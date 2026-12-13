@@ -3,6 +3,9 @@
 //! A Rust implementation of the Plan 9 operating system kernel.
 
 #![no_std]
+#![cfg_attr(test, no_main, feature(custom_test_frameworks))]
+#![cfg_attr(test, test_runner(crate::tests::run))]
+#![cfg_attr(test, reexport_test_harness_main = "kernel_test_main")]
 #![allow(dead_code)]
 #![cfg_attr(any(target_arch = "mips64", target_arch = "sparc64"), feature(asm_experimental_arch))]
 

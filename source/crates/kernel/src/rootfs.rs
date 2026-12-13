@@ -881,7 +881,7 @@ mod tests {
     use super::RootFsDev;
     use crate::dev::Dev;
 
-    #[test]
+    #[test_case]
     fn symlink_stores_and_reads_the_exact_target() {
         let mut root = RootFsDev::new();
         let mut parent = root.attach(None).unwrap();
