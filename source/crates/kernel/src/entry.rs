@@ -896,6 +896,9 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
     serial::put_bytes(b"[kstart] sched::schedinit\n");
     crate::sched::schedinit();
 
+    #[cfg(test)]
+    crate::kernel_test_main();
+
     #[cfg(target_arch = "x86")]
     {
         plan9_arch::i386::timer::init_timer();
@@ -974,16 +977,8 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
         }
         // Publish the segment layout so /proc/1/mem and status report the
         // real text/data/stack ranges.
-        for (i, (tag, base, top)) in init_loader::take_user_segments().iter().enumerate() {
-            let segtype = match *tag {
-                t if t == crate::proc::SegType::Text as u8 => crate::proc::SegType::Text,
-                t if t == crate::proc::SegType::Data as u8 => crate::proc::SegType::Data,
-                t if t == crate::proc::SegType::Stack as u8 => crate::proc::SegType::Stack,
-                _ => crate::proc::SegType::None,
-            };
-            if segtype != crate::proc::SegType::None {
-                proc.set_segment_info(i, segtype, *base, *top);
-            }
+        for (i, (kind, base, top)) in init_loader::take_user_segments().into_iter().enumerate() {
+            proc.set_segment_info(i, kind, base, top);
         }
     }
 
@@ -1218,7 +1213,7 @@ fn switch_to_user(image: crate::init_loader::InitImage) -> ! {
 
 fn round_up(v: u64, align: u64) -> u64 { (v + align - 1) & !(align - 1) }
 
-fn hlt_loop() -> ! {
+pub(crate) fn hlt_loop() -> ! {
     loop {
         plan9_arch::hal::hlt();
     }

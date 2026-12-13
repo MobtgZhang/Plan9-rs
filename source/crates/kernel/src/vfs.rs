@@ -460,7 +460,10 @@ pub fn namec(
     _omode: u32,
     _perm: u32,
 ) -> Result<Chan, VfsError> {
-    let mut lookup = PathLookup::new(path)?;
+    let mut lookup = match amode {
+        NamecMode::Remove => PathLookup::no_follow(path)?,
+        _ => PathLookup::new(path)?,
+    };
     if let NamecMode::Create(_, perm) = amode {
         lookup.creating(perm)?;
     }
@@ -860,8 +863,8 @@ impl DevChanAdapter {
     }
 
     fn into_file(self) -> alloc::boxed::Box<dyn crate::proc::Chan> {
-        if let Some(pid) = crate::procfs::fd_target(&self.chan) {
-            crate::devfd::FdReport::process(self.chan, pid)
+        if let Some(id) = crate::procfs::fd_target(&self.chan) {
+            crate::devfd::FdReport::process(self.chan, id)
         } else {
             alloc::boxed::Box::new(self)
         }
@@ -1205,6 +1208,7 @@ impl PendingPath {
             PathOperation::Mount { .. } | PathOperation::Unmount(_) | PathOperation::Chdir(_) => {
                 PathLookup::mount_target(path)?
             }
+            PathOperation::Remove => PathLookup::no_follow(path)?,
             _ => PathLookup::new(path)?,
         };
         if let PathOperation::Create { perm, .. } = operation {
@@ -1795,10 +1799,15 @@ pub fn sys_flock(_fd: i32, _operation: i32) -> Result<(), VfsError> {
 }
 
 pub fn symlink(target: &[u8], link: &[u8]) -> Result<(), VfsError> {
-    let split = link.iter().rposition(|byte| *byte == b'/');
-    let (parent, name) = split.map_or((&b""[..], link), |index| (&link[..index], &link[index + 1..]));
+    let (parent, name) = match link.iter().rposition(|byte| *byte == b'/') {
+        Some(0) => (&b"/"[..], &link[1..]),
+        Some(index) => (&link[..index], &link[index + 1..]),
+        None => (&b"."[..], link),
+    };
     let name = core::str::from_utf8(name).map_err(|_| VfsError::Einval)?;
-    let parent = if parent.is_empty() { b"/".as_slice() } else { parent };
+    if target.is_empty() || matches!(name, "." | "..") {
+        return Err(VfsError::Einval);
+    }
     let mut directory = namec(parent, NamecMode::Open(0), 0, 0)?;
     directory.symlink(name, target)
 }

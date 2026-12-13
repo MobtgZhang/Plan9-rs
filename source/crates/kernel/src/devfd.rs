@@ -38,7 +38,7 @@ pub(crate) fn reopen(chan: &Chan, mode: u32, native: bool) -> syscall::Result<Bo
 
 enum Report {
     Descriptor(i32),
-    Process(i32),
+    Process(proc::ProcId),
 }
 
 pub(crate) struct FdReport {
@@ -70,8 +70,8 @@ impl FdReport {
         Box::new(Arc::new(Self { chan, report, offset: Spinlock::new(0) }))
     }
 
-    pub(crate) fn process(chan: Chan, pid: i32) -> Box<dyn File> {
-        Self::open(chan, Report::Process(pid))
+    pub(crate) fn process(chan: Chan, id: proc::ProcId) -> Box<dyn File> {
+        Self::open(chan, Report::Process(id))
     }
 }
 
@@ -94,7 +94,7 @@ impl File for Arc<FdReport> {
                 let file = crate::vfs::fd_channel(fd).ok_or(proc::Error::Ebadfd)?;
                 Ok(dev::read_bytes(&describe(fd, file.as_ref(), 255), buf, offset))
             }
-            Report::Process(pid) => crate::procfs::read_descriptors(pid, buf, offset).map_err(|_| proc::Error::Eio),
+            Report::Process(id) => crate::procfs::read_descriptors(id, buf, offset).map_err(|_| proc::Error::Eio),
         }
     }
 

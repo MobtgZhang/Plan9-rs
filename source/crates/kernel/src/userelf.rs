@@ -1,6 +1,8 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use plan9_arch::hal::paging::PAGESIZE;
+
 const WORD: usize = core::mem::size_of::<usize>();
 const ELF32: bool = WORD == 4;
 const HEADER_SIZE: usize = if ELF32 { 52 } else { 64 };
@@ -33,7 +35,13 @@ pub(crate) struct LoadSegment {
 
 impl LoadSegment {
     pub(crate) fn segtype(&self) -> crate::proc::SegType {
-        if self.writable { crate::proc::SegType::Data } else { crate::proc::SegType::Text }
+        use crate::proc::SegType;
+
+        match (self.writable, self.executable) {
+            (true, _) => SegType::Data,
+            (false, true) => SegType::Text,
+            (false, false) => SegType::Rodata,
+        }
     }
 }
 
@@ -86,12 +94,24 @@ impl Image {
             if memory_size == 0 {
                 continue;
             }
+            if flags & 3 == 3 {
+                return None;
+            }
             let file = file_range(offset, file_size)?;
             let start = address.checked_add(bias)?;
             let end = start.checked_add(memory_size)?;
             if file.end > data.len() || start < memory.start || end > memory.end
                 || segments.len() == crate::proc::NSEG - 1
             {
+                return None;
+            }
+            let pages = load_pages(&(start..end));
+            // Segment replacement and protection operate on whole pages.
+            // Give every loadable page exactly one segment owner.
+            if segments.iter().any(|segment: &LoadSegment| {
+                let existing = load_pages(&segment.memory);
+                pages.start() <= existing.end() && existing.start() <= pages.end()
+            }) {
                 return None;
             }
             segments.push(LoadSegment { file, memory: start..end, writable: flags & 2 != 0, executable: flags & 1 != 0 });
@@ -116,6 +136,10 @@ impl Image {
             }
         }
     }
+}
+
+fn load_pages(memory: &Range<u64>) -> core::ops::RangeInclusive<u64> {
+    memory.start / PAGESIZE as u64..=(memory.end - 1) / PAGESIZE as u64
 }
 
 fn pointer_sections(data: &[u8], header: &[u8]) -> Option<Vec<Range<usize>>> {
@@ -162,4 +186,62 @@ fn integer(data: &[u8], offset: usize) -> u32 {
 
 fn word(data: &[u8], offset: usize) -> u64 {
     usize::from_ne_bytes(data[offset..][..WORD].try_into().unwrap()) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test_case]
+    fn load_segments_must_own_distinct_pages() {
+        // Adjacent byte ranges share a page until the first segment ends
+        // on a page boundary. The segments are deliberately out of order.
+        let page = PAGESIZE;
+        let text = 16 * page;
+        let data = text + page;
+        let mut elf = [0u8; HEADER_SIZE + 2 * PROGRAM_SIZE];
+        elf[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', if ELF32 { 1 } else { 2 },
+            if cfg!(target_endian = "little") { 1 } else { 2 }, 1]);
+        elf[16..18].copy_from_slice(&2u16.to_ne_bytes());
+        elf[18..20].copy_from_slice(&MACHINE.to_ne_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_ne_bytes());
+        elf[24..24 + WORD].copy_from_slice(&text.to_ne_bytes());
+        elf[24 + WORD..24 + 2 * WORD].copy_from_slice(&HEADER_SIZE.to_ne_bytes());
+        elf[HEADER_SIZE - 10..HEADER_SIZE - 8].copy_from_slice(&(PROGRAM_SIZE as u16).to_ne_bytes());
+        elf[HEADER_SIZE - 8..HEADER_SIZE - 6].copy_from_slice(&2u16.to_ne_bytes());
+
+        let flags = if ELF32 { 24 } else { 4 };
+        let address = if ELF32 { 8 } else { 16 };
+        let length = if ELF32 { 20 } else { 40 };
+        for (program, (base, permissions)) in elf[HEADER_SIZE..].chunks_exact_mut(PROGRAM_SIZE)
+            .zip([(data, 6u32), (text, 5u32)])
+        {
+            program[..4].copy_from_slice(&1u32.to_ne_bytes());
+            program[flags..flags + 4].copy_from_slice(&permissions.to_ne_bytes());
+            program[address..address + WORD].copy_from_slice(&base.to_ne_bytes());
+            program[length..length + WORD].copy_from_slice(&page.to_ne_bytes());
+        }
+
+        let memory = text as u64..(data + page) as u64;
+        assert!(Image::parse(&elf, 0, memory.clone()).is_some());
+        let data_flags = HEADER_SIZE + flags;
+        elf[data_flags..data_flags + 4].copy_from_slice(&4u32.to_ne_bytes());
+        let image = Image::parse(&elf, 0, memory.clone()).unwrap();
+        assert!(!image.segments[0].executable);
+        assert_ne!(image.segments[0].segtype(), crate::proc::SegType::Text);
+        elf[data_flags..data_flags + 4].copy_from_slice(&7u32.to_ne_bytes());
+        assert!(Image::parse(&elf, 0, memory.clone()).is_none());
+        elf[data_flags..data_flags + 4].copy_from_slice(&6u32.to_ne_bytes());
+        let data_start = HEADER_SIZE + address;
+        let data_size = HEADER_SIZE + length;
+        // The byte ranges are disjoint, but the data segment shares the
+        // last byte of the text page.
+        elf[data_start..data_start + WORD].copy_from_slice(&(data - 1).to_ne_bytes());
+        let text_size = HEADER_SIZE + PROGRAM_SIZE + length;
+        elf[text_size..text_size + WORD].copy_from_slice(&(page - 1).to_ne_bytes());
+        assert!(Image::parse(&elf, 0, memory.clone()).is_none());
+        // An empty PT_LOAD leaves no page ownership behind.
+        elf[data_size..data_size + WORD].fill(0);
+        assert!(Image::parse(&elf, 0, memory).is_some());
+    }
 }

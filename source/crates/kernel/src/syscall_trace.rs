@@ -247,7 +247,7 @@ impl SyscallTracer {
 
         // Get current process info
         let (pid, ppid) = curproc()
-            .map(|p| (p.pid, p.parent.unwrap_or(0)))
+            .map(|p| (p.pid, p.parent_pid()))
             .unwrap_or((0, 0));
 
         // Get current time (would use HPET/APIC timer in real impl)

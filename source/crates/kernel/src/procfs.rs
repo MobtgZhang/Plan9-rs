@@ -13,6 +13,7 @@ use core::sync::atomic::{ AtomicI32, AtomicU32, AtomicUsize, Ordering };use crat
 
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc};
 use crate::plan9_common::sync::Spinlock;
+use crate::proc::{Pid, ProcId};
 // use alloc::vec::Vec;
 // use alloc::string::String;
 
@@ -85,25 +86,25 @@ pub(crate) fn is_memory_channel(channel: &Chan) -> bool {
         && ProcFsDev::get_ftype(channel) == ProcQid::Memory
 }
 
-pub(crate) fn wait_target(channel: &Chan) -> Option<crate::proc::Pid> {
-    (crate::dev::devs().find_by_char('p') == Some(channel.dev)
-        && ProcFsDev::get_ftype(channel) == ProcQid::Wait)
-        .then_some((channel.qid.path >> 8) as crate::proc::Pid)
+pub(crate) fn wait_target(channel: &Chan) -> Option<ProcId> {
+    proc_file_target(channel, ProcQid::Wait)
 }
 
-pub(crate) fn fd_target(channel: &Chan) -> Option<i32> {
-    if crate::dev::devs().find_by_char('p') == Some(channel.dev)
-        && ProcFsDev::get_ftype(channel) == ProcQid::Fd
-    {
-        ProcFsDev::get_pid(channel)
+pub(crate) fn fd_target(channel: &Chan) -> Option<ProcId> {
+    proc_file_target(channel, ProcQid::Fd)
+}
+
+fn proc_file_target(channel: &Chan, file: ProcQid) -> Option<ProcId> {
+    if crate::dev::devs().find_by_char('p') == Some(channel.dev) && ProcFsDev::get_ftype(channel) == file {
+        ProcFsDev::get_id(channel)
     } else {
         None
     }
 }
 
-pub(crate) fn read_descriptors(pid: i32, buf: &mut [u8], mut offset: u64) -> Result<usize, DevError> {
+pub(crate) fn read_descriptors(id: ProcId, buf: &mut [u8], mut offset: u64) -> Result<usize, DevError> {
     const RECORD_LIMIT: usize = 1023;
-    let target = ProcFsDev::real_proc(pid).ok_or(DevError::Enoent)?;
+    let target = ProcFsDev::real_proc(id).ok_or(DevError::Enoent)?;
     let Some(group) = target.fgrp.as_deref() else { return Ok(0) };
     let mut cwd = if target.cwd_path.is_empty() {
         b"/".to_vec()
@@ -136,8 +137,8 @@ pub(crate) fn open_exec_image(channel: &Chan, mode: u32) -> Option<Result<Chan, 
         return None;
     }
     Some((|| {
-        let pid = ProcFsDev::get_pid(channel).ok_or(DevError::Enoent)?;
-        let target = ProcFsDev::real_proc(pid).ok_or(DevError::Enoent)?;
+        let id = ProcFsDev::get_id(channel).ok_or(DevError::Enoent)?;
+        let target = ProcFsDev::real_proc(id).ok_or(DevError::Enoent)?;
         ProcFsDev::check_owner(target)?;
         if mode != 0 || target.private_memory {
             return Err(DevError::Eperm);
@@ -558,16 +559,10 @@ impl ProcFsDev {
         }
     }
     
-    /// Get PID from channel
-    fn get_pid(ch: &Chan) -> Option<i32> {
-        let path = ch.qid.path;
-        if path == 0 {
-            None // Root directory
-        } else {
-            Some((path >> 8) as i32)
-        }
+    fn get_id(ch: &Chan) -> Option<ProcId> {
+        (ch.qid.path != 0 && ch.qid.path != TRACE_PATH).then(|| ProcId::from_qid(ch.qid.path))
     }
-    
+
     /// Get file type from channel
     fn get_ftype(ch: &Chan) -> ProcQid {
         let path = ch.qid.path;
@@ -627,23 +622,18 @@ impl Dev for ProcFsDev {
                 ch.qid = Qid::new(TRACE_PATH, 0, qidtype::FILE);
                 return Ok(Some(ch.qid));
             }
-            if let Ok(pid) = name.parse::<i32>() {
-                if Self::real_proc(pid).is_some() {
-                    ch.qid = Qid::new(proc_qid(pid, ProcQid::None), 0, qidtype::DIR);
-                    return Ok(Some(ch.qid));
-                }
-            }
-            return Err(DevError::Enoent);
+            let pid = name.parse::<Pid>().map_err(|_| DevError::Enoent)?;
+            let proc = crate::proc::proctable().get(pid).filter(|proc| Self::visible(proc))
+                .ok_or(DevError::Enoent)?;
+            ch.qid = Qid::new(proc.id().qid_path(ProcQid::None as u8), 0, qidtype::DIR);
+            return Ok(Some(ch.qid));
         }
 
-        // Inside a PID directory: accept that process's file names.
-        let pid = (ch.qid.path >> 8) as i32;
-        if Self::real_proc(pid).is_none() {
-            return Err(DevError::Enoent);
-        }
+        let id = Self::get_id(ch).ok_or(DevError::Enoent)?;
+        Self::real_proc(id).ok_or(DevError::Enoent)?;
         let ftype = PROC_FILES.iter().find(|entry| entry.0 == name)
             .map(|entry| entry.1).ok_or(DevError::Enoent)?;
-        ch.qid = Qid::new(proc_qid(pid, ftype), 0, qidtype::FILE);
+        ch.qid = Qid::new(id.qid_path(ftype as u8), 0, qidtype::FILE);
         Ok(Some(ch.qid))
     }
     
@@ -672,8 +662,8 @@ impl Dev for ProcFsDev {
             ch.aux = Some(Arc::new(TraceReader));
             return Ok(());
         }
-        let pid = Self::get_pid(ch).ok_or(DevError::Enoent)?;
-        let target = Self::real_proc(pid).ok_or(DevError::Enoent)?;
+        let id = Self::get_id(ch).ok_or(DevError::Enoent)?;
+        let target = Self::real_proc(id).ok_or(DevError::Enoent)?;
         let ftype = Self::get_ftype(ch);
         if ftype == ProcQid::Fd {
             let caller = crate::proc::curproc().ok_or(DevError::Eperm)?;
@@ -694,7 +684,7 @@ impl Dev for ProcFsDev {
             Self::check_kernel_context(target)?;
         }
         match (ftype, mode & 3) {
-            (ProcQid::Notepg, 1) if target.note_group != 1 => {
+            (ProcQid::Notepg, 1) if target.note_group.pid() != 1 => {
                 ch.aux = Some(alloc::sync::Arc::new(target.note_group));
                 Ok(())
             }
@@ -722,24 +712,24 @@ impl Dev for ProcFsDev {
             return Ok(count * TRACE_RECORD_SIZE);
         }
         
-        let pid = Self::get_pid(ch).ok_or(DevError::Enoent)?;
+        let id = Self::get_id(ch).ok_or(DevError::Enoent)?;
         let ftype = Self::get_ftype(ch);
         
         match ftype {
             ProcQid::None => {
                 // Process directory - list files
-                Self::read_proc_dir(pid, buf, offset)
+                Self::read_proc_dir(id, buf, offset)
             }
             ProcQid::Status => {
                 // Process status
-                Self::read_status(pid, buf, offset)
+                Self::read_status(id, buf, offset)
             }
             ProcQid::Ctl => {
                 // Control file (write-only usually)
                 Err(DevError::Eperm)
             }
             ProcQid::Note => {
-                let proc = Self::writable_proc(pid)?;
+                let proc = Self::writable_proc(id)?;
                 if proc.private_memory {
                     return Err(DevError::Eperm);
                 }
@@ -754,57 +744,57 @@ impl Dev for ProcFsDev {
                 Ok(count + 1)
             }
             ProcQid::Noteid => {
-                let proc = Self::real_proc(pid).ok_or(DevError::Enoent)?;
+                let proc = Self::real_proc(id).ok_or(DevError::Enoent)?;
                 Self::check_owner(proc)?;
-                let value = alloc::format!("{}\n", proc.note_group);
+                let value = alloc::format!("{}\n", proc.note_group.pid());
                 let remaining = value.as_bytes().get(offset as usize..).unwrap_or_default();
                 let count = remaining.len().min(buf.len());
                 buf[..count].copy_from_slice(&remaining[..count]);
                 Ok(count)
             }
-            ProcQid::Memory => Self::read_memory(pid, buf, offset),
-            ProcQid::Fd => read_descriptors(pid, buf, offset),
-            ProcQid::Segment => Self::read_segments(pid, buf, offset),
+            ProcQid::Memory => Self::read_memory(id, buf, offset),
+            ProcQid::Fd => read_descriptors(id, buf, offset),
+            ProcQid::Segment => Self::read_segments(id, buf, offset),
             ProcQid::Args => {
-                let proc = Self::real_proc(pid).ok_or(DevError::Enoent)?;
+                let proc = Self::real_proc(id).ok_or(DevError::Enoent)?;
                 Ok(crate::dev::read_bytes(&proc.exec_args, buf, offset))
             }
             ProcQid::Profile => {
-                let proc = Self::real_proc(pid).ok_or(DevError::Enoent)?;
+                let proc = Self::real_proc(id).ok_or(DevError::Enoent)?;
                 let profile = Self::profile(proc).ok_or(DevError::Einval)?;
                 Ok(profile.read(buf, offset))
             }
-            ProcQid::Regs => Self::read_registers(pid, buf, offset),
-            ProcQid::Kregs => Self::read_kernel_context(pid, buf, offset),
-            ProcQid::Fpregs => Self::read_fp_registers(pid, buf, offset),
+            ProcQid::Regs => Self::read_registers(id, buf, offset),
+            ProcQid::Kregs => Self::read_kernel_context(id, buf, offset),
+            ProcQid::Fpregs => Self::read_fp_registers(id, buf, offset),
             _ => Err(DevError::Enoent),
         }
     }
     
     /// Write to proc file
     fn write(&mut self, ch: &mut Chan, buf: &[u8], offset: u64) -> Result<usize, DevError> {
-        let pid = Self::get_pid(ch).ok_or(DevError::Enoent)?;
+        let id = Self::get_id(ch).ok_or(DevError::Enoent)?;
         let ftype = Self::get_ftype(ch);
         
         match ftype {
             ProcQid::Ctl => {
                 // Process control commands
-                Self::write_ctl(pid, buf)
+                Self::write_ctl(id, buf)
             }
             ProcQid::Note => {
-                let proc = Self::writable_proc(pid)?;
+                let proc = Self::writable_proc(id)?;
                 if proc.private_memory {
                     return Err(DevError::Eperm);
                 }
                 proc.postnote(0, Self::note_message(buf)?).map_err(|_| DevError::Eio)?;
                 Ok(buf.len())
             }
-            ProcQid::Noteid => Self::write_noteid(pid, buf),
-            ProcQid::Memory => Self::write_memory(pid, buf, offset),
-            ProcQid::Regs => Self::write_registers(pid, buf, offset),
-            ProcQid::Fpregs => Self::write_fp_registers(pid, buf, offset),
+            ProcQid::Noteid => Self::write_noteid(id, buf),
+            ProcQid::Memory => Self::write_memory(id, buf, offset),
+            ProcQid::Regs => Self::write_registers(id, buf, offset),
+            ProcQid::Fpregs => Self::write_fp_registers(id, buf, offset),
             ProcQid::Notepg => {
-                let group = ch.aux.as_deref().and_then(|aux| aux.downcast_ref::<crate::proc::Pid>())
+                let group = ch.aux.as_deref().and_then(|aux| aux.downcast_ref::<ProcId>())
                     .ok_or(DevError::Eperm)?;
                 Self::write_note_group(*group, buf)
             }
@@ -819,11 +809,11 @@ impl Dev for ProcFsDev {
         } else if ch.qid.path == TRACE_PATH {
             (b"trace".to_vec(), 0o444, 0)
         } else {
-            let pid = Self::get_pid(ch).ok_or(DevError::Enoent)?;
-            let proc = Self::real_proc(pid).ok_or(DevError::Enoent)?;
+            let id = Self::get_id(ch).ok_or(DevError::Enoent)?;
+            let proc = Self::real_proc(id).ok_or(DevError::Enoent)?;
             let ftype = Self::get_ftype(ch);
             if ftype == ProcQid::None {
-                (alloc::format!("{pid}").into_bytes(), 0x8000_0000 | 0o555, 0)
+                (alloc::format!("{}", id.pid()).into_bytes(), 0x8000_0000 | 0o555, 0)
             } else {
                 let &(name, _, mode) = PROC_FILES.iter().find(|entry| entry.1 == ftype)
                     .ok_or(DevError::Enoent)?;
@@ -877,11 +867,8 @@ impl ProcFsDev {
     }
 
     /// Find a process in the scheduler's real process table.
-    fn real_proc(pid: i32) -> Option<&'static crate::proc::Proc> {
-        let target = pid as crate::proc::Pid;
-        crate::proc::proctable()
-            .iter()
-            .find(|proc| proc.pid == target && Self::visible(proc))
+    fn real_proc(id: ProcId) -> Option<&'static crate::proc::Proc> {
+        crate::proc::proctable().get_by_id(id).filter(|proc| Self::visible(proc))
     }
 
     /// Human-readable state name from the scheduler State enum.
@@ -915,8 +902,8 @@ impl ProcFsDev {
     }
     
     /// Read process directory (list files in /proc/<pid>/)
-    fn read_proc_dir(pid: i32, buf: &mut [u8], offset: u64) -> Result<usize, DevError> {
-        Self::real_proc(pid).ok_or(DevError::Enoent)?;
+    fn read_proc_dir(id: ProcId, buf: &mut [u8], offset: u64) -> Result<usize, DevError> {
+        Self::real_proc(id).ok_or(DevError::Enoent)?;
         let mut text = alloc::string::String::new();
         for (name, _, _) in PROC_FILES {
             text.push_str(name);
@@ -926,8 +913,8 @@ impl ProcFsDev {
     }
     
     /// Read process status
-    fn read_status(pid: i32, buf: &mut [u8], offset: u64) -> Result<usize, DevError> {
-        let proc = Self::real_proc(pid).ok_or(DevError::Enoent)?;
+    fn read_status(id: ProcId, buf: &mut [u8], offset: u64) -> Result<usize, DevError> {
+        let proc = Self::real_proc(id).ok_or(DevError::Enoent)?;
         let mem_kib = proc.seg.iter().flatten()
             .filter(|segment| !matches!(segment.segtype, crate::proc::SegType::None | crate::proc::SegType::Stack))
             .map(|segment| segment.size() as u64).sum::<u64>() / 1024;
@@ -955,8 +942,8 @@ impl ProcFsDev {
         field[..length].copy_from_slice(&text.as_bytes()[..length]);
     }
 
-    fn read_memory(pid: i32, buf: &mut [u8], offset: u64) -> Result<usize, DevError> {
-        let proc = Self::real_proc(pid).ok_or(DevError::Enoent)?;
+    fn read_memory(id: ProcId, buf: &mut [u8], offset: u64) -> Result<usize, DevError> {
+        let proc = Self::real_proc(id).ok_or(DevError::Enoent)?;
         Self::check_owner(proc)?;
         if proc.private_memory {
             return Err(DevError::Eperm);
@@ -972,22 +959,23 @@ impl ProcFsDev {
         Ok(count)
     }
 
-    fn write_memory(pid: i32, buf: &[u8], offset: u64) -> Result<usize, DevError> {
+    fn write_memory(id: ProcId, buf: &[u8], offset: u64) -> Result<usize, DevError> {
         use crate::proc::{SegType, State};
 
-        let proc = Self::real_proc(pid).ok_or(DevError::Enoent)?;
+        let proc = Self::real_proc(id).ok_or(DevError::Enoent)?;
         Self::check_owner(proc)?;
-        if proc.private_memory || proc.state != State::Stopped {
+        // Stopping one thread does not quiesce the shared address space.
+        if proc.private_memory || proc.state != State::Stopped || crate::syscall::has_thread_peer(proc) {
             return Err(DevError::Eperm);
         }
         let segment = proc.find_segment(offset).ok_or(DevError::Einval)?;
-        if !matches!(segment.segtype, SegType::Text | SegType::Data | SegType::Bss | SegType::Stack) {
+        if !matches!(segment.segtype, SegType::Text | SegType::Rodata | SegType::Data | SegType::Bss | SegType::Stack) {
             return Err(DevError::Eperm);
         }
         let count = Self::memory_window(buf.len(), offset, segment.top);
         let mut page = [0; crate::segment::PAGE_SIZE as usize];
         page[..count].copy_from_slice(&buf[..count]);
-        let write = if segment.segtype == SegType::Text {
+        let write = if matches!(segment.segtype, SegType::Text | SegType::Rodata) {
             crate::syscall::patch_user_text
         } else {
             crate::syscall::put_user_bytes
@@ -1012,8 +1000,8 @@ impl ProcFsDev {
         Ok(())
     }
 
-    fn read_kernel_context(pid: i32, buf: &mut [u8], offset: u64) -> Result<usize, DevError> {
-        let proc = Self::real_proc(pid).ok_or(DevError::Enoent)?;
+    fn read_kernel_context(id: ProcId, buf: &mut [u8], offset: u64) -> Result<usize, DevError> {
+        let proc = Self::real_proc(id).ok_or(DevError::Enoent)?;
         Self::check_kernel_context(proc)?;
         let [pc, sp] = proc.kernel_context.ok_or(DevError::Einval)?;
         let mut frame = crate::proc::SavedUserFrame::default();
@@ -1022,8 +1010,8 @@ impl ProcFsDev {
         Ok(crate::dev::read_bytes(Self::register_bytes(&frame), buf, offset))
     }
 
-    fn read_fp_registers(pid: i32, buf: &mut [u8], offset: u64) -> Result<usize, DevError> {
-        let proc = Self::real_proc(pid).ok_or(DevError::Enoent)?;
+    fn read_fp_registers(id: ProcId, buf: &mut [u8], offset: u64) -> Result<usize, DevError> {
+        let proc = Self::real_proc(id).ok_or(DevError::Enoent)?;
         Self::check_owner(proc)?;
         if proc.private_memory {
             return Err(DevError::Eperm);
@@ -1032,8 +1020,8 @@ impl ProcFsDev {
         Ok(crate::dev::read_bytes(bytes, buf, offset))
     }
 
-    fn write_fp_registers(pid: i32, buf: &[u8], offset: u64) -> Result<usize, DevError> {
-        let proc = Self::writable_proc(pid)?;
+    fn write_fp_registers(id: ProcId, buf: &[u8], offset: u64) -> Result<usize, DevError> {
+        let proc = Self::writable_proc(id)?;
         if proc.private_memory || proc.state != crate::proc::State::Stopped {
             return Err(DevError::Eperm);
         }
@@ -1046,8 +1034,8 @@ impl ProcFsDev {
         Ok(count)
     }
 
-    fn read_registers(pid: i32, buf: &mut [u8], offset: u64) -> Result<usize, DevError> {
-        let proc = Self::real_proc(pid).ok_or(DevError::Enoent)?;
+    fn read_registers(id: ProcId, buf: &mut [u8], offset: u64) -> Result<usize, DevError> {
+        let proc = Self::real_proc(id).ok_or(DevError::Enoent)?;
         Self::check_owner(proc)?;
         if proc.private_memory {
             return Err(DevError::Eperm);
@@ -1062,10 +1050,10 @@ impl ProcFsDev {
         }
     }
 
-    fn write_registers(pid: i32, buf: &[u8], offset: u64) -> Result<usize, DevError> {
+    fn write_registers(id: ProcId, buf: &[u8], offset: u64) -> Result<usize, DevError> {
         use crate::proc::{SegType, State};
 
-        let proc = Self::writable_proc(pid)?;
+        let proc = Self::writable_proc(id)?;
         if proc.private_memory || proc.state != State::Stopped {
             return Err(DevError::Eperm);
         }
@@ -1096,15 +1084,16 @@ impl ProcFsDev {
         Ok(count)
     }
 
-    fn read_segments(pid: i32, buf: &mut [u8], offset: u64) -> Result<usize, DevError> {
+    fn read_segments(id: ProcId, buf: &mut [u8], offset: u64) -> Result<usize, DevError> {
         use crate::proc::SegType;
         use core::fmt::Write;
 
-        let proc = Self::real_proc(pid).ok_or(DevError::Enoent)?;
+        let proc = Self::real_proc(id).ok_or(DevError::Enoent)?;
         let mut text = alloc::string::String::new();
         for segment in proc.seg.iter().flatten() {
             let name = match segment.segtype {
                 SegType::Text => "Text",
+                SegType::Rodata => "Rodata",
                 SegType::Data => "Data",
                 SegType::Bss => "Bss",
                 SegType::Stack => "Stack",
@@ -1112,7 +1101,7 @@ impl ProcFsDev {
                 SegType::Physical => "Phys",
                 SegType::None => continue,
             };
-            let readonly = if segment.segtype == SegType::Text { 'R' } else { ' ' };
+            let readonly = if matches!(segment.segtype, SegType::Text | SegType::Rodata) { 'R' } else { ' ' };
             let profile = if segment.profile.is_some() { 'P' } else { ' ' };
             let _ = writeln!(text, "{name:<6} {readonly}{profile} {:08x} {:08x} {:4}",
                 segment.base, segment.top, segment.refcount);
@@ -1129,14 +1118,14 @@ impl ProcFsDev {
         }
     }
 
-    fn writable_proc(pid: i32) -> Result<&'static mut crate::proc::Proc, DevError> {
-        let target = crate::proc::find_proc(pid as _).filter(|proc| Self::visible(proc)).ok_or(DevError::Enoent)?;
+    fn writable_proc(id: ProcId) -> Result<&'static mut crate::proc::Proc, DevError> {
+        let target = crate::proc::proctable_mut().get_mut_by_id(id).filter(|proc| Self::visible(proc)).ok_or(DevError::Enoent)?;
         Self::check_owner(target)?;
         Ok(target)
     }
 
     /// Write to control file
-    fn write_ctl(pid: i32, buf: &[u8]) -> Result<usize, DevError> {
+    fn write_ctl(id: ProcId, buf: &[u8]) -> Result<usize, DevError> {
         use crate::proc::State;
 
         let mut fields = core::str::from_utf8(buf).map_err(|_| DevError::Einval)?.split_whitespace();
@@ -1148,8 +1137,8 @@ impl ProcFsDev {
         {
             return Err(DevError::Einval);
         }
-        let proc = Self::writable_proc(pid)?;
-        if proc.user_frame.is_none() || proc.pid == 1 {
+        let proc = Self::writable_proc(id)?;
+        if proc.user_frame.is_none() || proc.pid == 1 || proc.private_memory {
             return Err(DevError::Eperm);
         }
         match cmd {
@@ -1175,14 +1164,14 @@ impl ProcFsDev {
                     && crate::proc::curproc().is_none_or(|current| current.pid != proc.pid)
                 {
                     let caller = crate::proc::curproc_mut().ok_or(DevError::Eperm)?;
-                    caller.waiting_stop = Some((proc.pid, buf.len()));
-                    proc.stop_on_return = true;
+                    caller.waiting_stop = Some((proc.id(), buf.len()));
+                    proc.stop_requested = true;
                     return Ok(buf.len());
                 }
                 if !matches!(proc.state, State::Stopped | State::Broken) {
                     proc.stopped_from = Some(if proc.state == State::Running { State::Ready } else { proc.state });
                     proc.state = State::Stopped;
-                    crate::syscall::wake_stop_waiters(pid as _, true);
+                    crate::syscall::wake_stop_waiters(proc.id(), true);
                 }
             }
             "start" if proc.state == State::Stopped => Self::restart(proc),
@@ -1198,7 +1187,7 @@ impl ProcFsDev {
                 if caller.pid == proc.pid {
                     return Err(DevError::Einval);
                 }
-                caller.waiting_stop = Some((proc.pid, buf.len()));
+                caller.waiting_stop = Some((proc.id(), buf.len()));
                 if step {
                     proc.stop_on_return = cmd == "startstop";
                     proc.stop_on_syscall = cmd == "startsyscall";
@@ -1221,27 +1210,26 @@ impl ProcFsDev {
             }
             "wired" => {
                 let cpu = argument.unwrap().parse::<i32>().map_err(|_| DevError::Einval)?;
-                #[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
-                {
-                    #[cfg(target_arch = "mips64")]
-                    use crate::smp::mips::is_online;
-                    #[cfg(target_arch = "x86_64")]
-                    use crate::smp::is_online;
-                    if cpu < 0 {
-                        proc.wired.unwire();
-                    } else if is_online(cpu as usize) {
-                        proc.wired.wire_to(cpu as usize);
-                    } else {
-                        return Err(DevError::Einval);
-                    }
-                }
-                #[cfg(not(any(target_arch = "mips64", target_arch = "x86_64")))]
-                {
-                    let _ = cpu;
-                    proc.wired.wire_to(0);
+                if cpu < 0 {
+                    proc.wired.unwire();
+                } else if (cpu as usize) < crate::proc::NCPU && crate::smp::is_online(cpu as usize) {
+                    proc.wired.wire_to(cpu as usize);
+                } else {
+                    return Err(DevError::Einval);
                 }
             }
-            "private" => proc.private_memory = true,
+            "private" => {
+                proc.private_memory = true;
+                let group = proc.thread_group;
+                let id = proc.id();
+                if group != 0 {
+                    for peer in crate::proc::proctable_mut().iter_mut()
+                        .filter(|peer| peer.thread_group == group && peer.id() != id)
+                    {
+                        peer.private_memory = true;
+                    }
+                }
+            }
             "trace" => {
                 proc.trace_enabled = match argument {
                     Some(value) => value.parse::<i32>().map_err(|_| DevError::Einval)? != 0,
@@ -1290,23 +1278,28 @@ impl ProcFsDev {
         Ok(message)
     }
 
-    fn write_noteid(pid: i32, buf: &[u8]) -> Result<usize, DevError> {
-        let group = core::str::from_utf8(buf).map_err(|_| DevError::Einval)?.trim()
-            .parse::<crate::proc::Pid>().map_err(|_| DevError::Einval)?;
-        let proc = Self::writable_proc(pid)?;
-        if group != proc.pid && group != proc.note_group {
+    fn write_noteid(id: ProcId, buf: &[u8]) -> Result<usize, DevError> {
+        let number = core::str::from_utf8(buf).map_err(|_| DevError::Einval)?.trim()
+            .parse::<Pid>().map_err(|_| DevError::Einval)?;
+        let proc = Self::writable_proc(id)?;
+        let group = if number == proc.pid {
+            proc.id()
+        } else if number == proc.note_group.pid() {
+            proc.note_group
+        } else {
             let member = crate::proc::proctable().iter()
-                .find(|entry| entry.note_group == group && Self::visible(entry))
+                .find(|entry| entry.note_group.pid() == number && Self::visible(entry))
                 .ok_or(DevError::Einval)?;
             if member.uname != proc.uname {
                 return Err(DevError::Eperm);
             }
-        }
+            member.note_group
+        };
         proc.note_group = group;
         Ok(buf.len())
     }
 
-    fn write_note_group(group: crate::proc::Pid, buf: &[u8]) -> Result<usize, DevError> {
+    fn write_note_group(group: ProcId, buf: &[u8]) -> Result<usize, DevError> {
         let message = Self::note_message(buf)?;
         let caller = crate::proc::curproc().ok_or(DevError::Eperm)?.pid;
         let members: alloc::vec::Vec<_> = crate::proc::proctable().iter()

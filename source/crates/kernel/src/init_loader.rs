@@ -25,10 +25,10 @@ use crate::plan9_common::sync::Spinlock;
 use crate::frame_alloc;
 
 /// Segment metadata collected while mapping the init ELF: a
-/// `crate::proc::SegType` discriminant, base and top virtual addresses.
+/// Segment type, base and top virtual addresses.
 /// The boot path applies this to proc0 so `/proc/N/mem` and `status`
 /// report the real segment layout.
-pub type UserSegInfo = (u8, u64, u64);
+pub type UserSegInfo = (crate::proc::SegType, u64, u64);
 
 static USER_SEGS: Spinlock<Vec<UserSegInfo>> = Spinlock::new(Vec::new());
 
@@ -38,8 +38,8 @@ pub fn take_user_segments() -> Vec<UserSegInfo> {
     core::mem::take(&mut *guard)
 }
 
-fn record_user_seg(tag: u8, base: u64, top: u64) {
-    USER_SEGS.lock().push((tag, base, top));
+fn record_user_seg(kind: crate::proc::SegType, base: u64, top: u64) {
+    USER_SEGS.lock().push((kind, base, top));
 }
 
 use crate::USER_BASE as USER_LOAD_BASE;
@@ -317,45 +317,35 @@ pub fn load_init(boot: &BootInfo) -> Option<InitImage> {
     // mappings from the boot PML4 (so the kernel can keep servicing
     // interrupts and page faults).
     crate::serial::put_bytes(b"[init_loader] allocating pml4 frame\n");
-    let new_pml4 = frame_alloc::frame_alloc_zeroed()?;
+    let new_pml4 = alloc_user_root()?;
     crate::serial::put_bytes(b"[init_loader] pml4=");
     crate::serial::put_hex_u64(new_pml4.as_u64());
     crate::serial::put_bytes(b"\n");
-    // Mirror the kernel PML4 entries above PML4[256], but build a
-    // dedicated low-half PDPT for the user address space so the user
-    // region does not collide with GRUB's huge identity mappings.
-    unsafe {
-        if copy_kernel_pml4_into(new_pml4).is_none() {
-            crate::serial::put_bytes(b"[init_loader] PML4 mirror failed\n");
-            return None;
-        }
-    }
-
     // Allocate a user stack.
     let stack_top = USER_STACK_TOP;
     let stack_base = USER_STACK_BASE;
     crate::serial::put_bytes(b"[init_loader] stack_base=");
     crate::serial::put_hex_u64(stack_base);
     crate::serial::put_bytes(b"\n");
-    record_user_seg(crate::proc::SegType::Stack as u8, stack_base, stack_top);
-    unsafe {
+    let mapped = (|| unsafe {
         for vaddr in (stack_base..stack_top).step_by(PAGESIZE) {
-            let phys = match frame_alloc::frame_alloc_zeroed() {
-                Some(p) => p,
-                None => return None,
-            };
+            let phys = frame_alloc::frame_alloc_zeroed()?;
             if map_user_page(new_pml4, vaddr, phys.as_u64(),
                              PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX).is_none() {
-                crate::serial::put_bytes(b"[init_loader] stack map failed\n");
+                let _ = crate::vm::free_frame(phys);
                 return None;
             }
         }
+        map_elf_segments(new_pml4, data, &image)
+    })();
+    if mapped.is_none() {
+        release_user_root(new_pml4);
+        return None;
     }
 
-    // Parse the ELF program headers and map each PT_LOAD segment.
-    unsafe { map_elf_segments(new_pml4, data, &image)? };
+    record_user_seg(crate::proc::SegType::Stack, stack_base, stack_top);
     for segment in &image.segments {
-        record_user_seg(segment.segtype() as u8, segment.memory.start, segment.memory.end);
+        record_user_seg(segment.segtype(), segment.memory.start, segment.memory.end);
     }
     let entry = image.entry;
     crate::serial::put_bytes(b"[init_loader] entry=");
@@ -379,8 +369,7 @@ pub fn load_init(boot: &BootInfo) -> Option<InitImage> {
 // Paging helpers
 // ============================================================================
 
-/// Mapping cache so we don't re-allocate page tables between the user
-/// half and the kernel half. Keyed by (pml4_phys, virt_addr).
+/// Roots and owned mappings, indexed by the physical address of the root.
 static ADDRESS_SPACES: Spinlock<alloc::collections::BTreeMap<u64, OwnedMappings>> =
     Spinlock::new(alloc::collections::BTreeMap::new());
 
@@ -398,6 +387,18 @@ impl Default for OwnedMappings {
             references: 1,
         }
     }
+}
+
+/// Register the root before allocating any of its platform page tables so
+/// even a failure on the first allocation can use the normal release path.
+pub(crate) fn alloc_user_root() -> Option<PhysAddr> {
+    let root = frame_alloc::frame_alloc_zeroed()?;
+    ADDRESS_SPACES.lock().insert(root.as_u64(), OwnedMappings::default());
+    if unsafe { copy_kernel_pml4_into(root) }.is_none() {
+        release_user_root(root);
+        return None;
+    }
+    Some(root)
 }
 
 enum MappedPage {
@@ -423,14 +424,14 @@ impl MappedPage {
 
 unsafe fn alloc_pte_page(root: PhysAddr) -> Option<u64> {
     let page = frame_alloc::frame_alloc_zeroed()?;
-    ADDRESS_SPACES.lock().entry(root.as_u64()).or_default().tables.push(page);
+    ADDRESS_SPACES.lock().get_mut(&root.as_u64()).expect("live user root").tables.push(page);
     Some(page.as_u64())
 }
 
 unsafe fn map_owned_page(root: PhysAddr, table: u64, index: usize, vaddr: u64, page: MappedPage, entry: u64) {
     let address = page.address();
     let old_entry = read_pte(table, index);
-    let previous = ADDRESS_SPACES.lock().entry(root.as_u64()).or_default()
+    let previous = ADDRESS_SPACES.lock().get_mut(&root.as_u64()).expect("live user root")
         .pages.insert((table, index), page);
     #[cfg(target_arch = "aarch64")]
     if previous.is_some() && old_entry != entry {
@@ -831,7 +832,7 @@ unsafe fn copy_riscv_low_kernel_mapping(source: u64, root: PhysAddr) -> Option<(
 /// would otherwise make `map_user_page` treat a huge mapping as a PT pointer.
 /// The high canonical kernel mirror (PML4[256..511]) is copied verbatim.
 #[cfg(not(any(target_arch = "x86", target_arch = "loongarch64", target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64")))]
-pub unsafe fn copy_kernel_pml4_into(new_pml4: PhysAddr) -> Option<()> {
+unsafe fn copy_kernel_pml4_into(new_pml4: PhysAddr) -> Option<()> {
     // Read the boot PML4 from the current root table.
     let boot_pml4: u64 = crate::plan9_arch::hal::mmu::cr3_read().as_u64();
     let boot = boot_pml4 & 0x000F_FFFF_FFFF_F000;
@@ -982,7 +983,7 @@ pub unsafe fn copy_kernel_pml4_into(new_pml4: PhysAddr) -> Option<()> {
 /// On LoongArch the kernel runs in global DMW windows; per-process page
 /// tables contain only user mappings, installed on demand by `map_user_page`.
 #[cfg(any(target_arch = "loongarch64", target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64"))]
-pub unsafe fn copy_kernel_pml4_into(_new_pml4: PhysAddr) -> Option<()> {
+unsafe fn copy_kernel_pml4_into(_new_pml4: PhysAddr) -> Option<()> {
     Some(())
 }
 
@@ -991,7 +992,7 @@ pub unsafe fn copy_kernel_pml4_into(_new_pml4: PhysAddr) -> Option<()> {
 /// physical frame, and new page-table pages are allocated for the child, so
 /// exec/write in the child cannot modify the parent's image or stack.
 #[cfg(target_arch = "x86")]
-pub unsafe fn copy_kernel_pml4_into(root: PhysAddr) -> Option<()> {
+unsafe fn copy_kernel_pml4_into(root: PhysAddr) -> Option<()> {
     let current = plan9_arch::i386::mmu::cr3_read();
     plan9_arch::i386::paging::copy_kernel_mappings(root.as_u64(), current.as_u64());
     if native_text_available() {

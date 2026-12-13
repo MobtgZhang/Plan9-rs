@@ -83,9 +83,13 @@ pub(crate) fn current_cpu() -> usize {
     0
 }
 
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn is_online(cpu: usize) -> bool {
-    ONLINE.get(cpu).is_some_and(|online| online.load(Ordering::Acquire))
+    #[cfg(target_arch = "x86_64")]
+    return ONLINE.get(cpu).is_some_and(|online| online.load(Ordering::Acquire));
+    #[cfg(target_arch = "mips64")]
+    return mips::is_online(cpu);
+    #[cfg(not(any(target_arch = "mips64", target_arch = "x86_64")))]
+    return cpu == 0;
 }
 
 /// Physical page the trampoline binary is linked at (SIPI vector 0x50).

@@ -77,6 +77,7 @@ pub enum SegType {
     Stack = 4,
     Shared = 5,
     Physical = 6,
+    Rodata = 7,
 }
 
 /// ============================================================================
@@ -497,6 +498,25 @@ pub fn ptsleep(r: &mut Rendez, pred: impl Fn() -> bool, timeout_ms: u64) -> bool
 
 /// Process ID type
 pub type Pid = u32;
+
+/// Process identity across PID reuse. The 56-bit value fits in a /proc Qid
+/// path with one byte left for the file type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProcId(u64);
+
+impl ProcId {
+    pub(crate) fn pid(self) -> Pid {
+        self.0 as Pid
+    }
+
+    pub(crate) fn from_qid(path: u64) -> Self {
+        Self(path >> 8)
+    }
+
+    pub(crate) fn qid_path(self, file: u8) -> u64 {
+        (self.0 << 8) | u64::from(file)
+    }
+}
 
 /// ============================================================================
 // Label for Context Switching
@@ -1876,6 +1896,7 @@ pub const KSTACK_SIZE: usize = 8192;
 pub struct Proc {
     /// Process ID
     pub pid: Pid,
+    id: ProcId,
     /// Current state
     pub state: State,
 
@@ -1916,13 +1937,13 @@ pub struct Proc {
     pub thread_group: Pid,
     pub thread_stack: Option<(u64, u64)>,
     /// Thread this process is currently joining.
-    pub waiting_thread: Option<Pid>,
+    pub(crate) waiting_thread: Option<ProcId>,
     /// Thread-group member currently joining this process.
-    pub thread_joiner: Option<Pid>,
+    pub(crate) thread_joiner: Option<ProcId>,
 
     // === Hierarchy ===
     /// Parent process
-    pub parent: Option<Pid>,
+    pub(crate) parent: Option<ProcId>,
     /// Number of child processes
     pub nchild: i32,
     /// Number of processes waiting on this process
@@ -1932,7 +1953,7 @@ pub struct Proc {
     /// Child pid this process is currently blocked waiting for
     pub waiting_child: Option<(Pid, Option<(u64, usize)>)>,
     pub(crate) awaiting_message: Option<crate::syscall::AwaitOutput>,
-    pub reading_proc_wait: Option<(Pid, u64, usize)>,
+    pub(crate) reading_proc_wait: Option<(ProcId, u64, usize)>,
     pub(crate) waiting_rendezvous: Option<usize>,
     pub(crate) semaphore_wait: Option<crate::sema::Pending>,
     pub sleep_deadline: Option<u64>,
@@ -1973,14 +1994,15 @@ pub struct Proc {
     pub note_frames: Vec<NoteFrame>,
     pub last_note: Option<Note>,
     pub notified: bool,
-    pub note_group: Pid,
+    pub(crate) note_group: ProcId,
     pub stopped_from: Option<State>,
     pub stop_on_exec: bool,
+    pub stop_requested: bool,
     pub stop_on_return: bool,
     pub stop_on_syscall: bool,
     pub private_memory: bool,
     pub trace_enabled: bool,
-    pub waiting_stop: Option<(Pid, usize)>,
+    pub(crate) waiting_stop: Option<(ProcId, usize)>,
     /// User register frame (for signal handling)
     pub ureg: Option<Box<UserRegs>>,
 
@@ -2086,6 +2108,7 @@ impl Proc {
     pub fn new() -> Self {
         Self {
             pid: 0,
+            id: ProcId::default(),
             state: State::Dead,
             pri: PRI_NORMAL,
             basepri: PRI_NORMAL,
@@ -2133,9 +2156,10 @@ impl Proc {
             note_frames: Vec::new(),
             last_note: None,
             notified: false,
-            note_group: 0,
+            note_group: ProcId::default(),
             stopped_from: None,
             stop_on_exec: false,
+            stop_requested: false,
             stop_on_return: false,
             stop_on_syscall: false,
             private_memory: false,
@@ -2538,47 +2562,6 @@ impl Proc {
         self.exec_argc = 0;
     }
 
-    /// Create a new address space (page table) for this process
-    ///
-    /// Allocates a new PML4 table and copies kernel mappings from the
-    /// current page table. User space starts empty.
-    ///
-    /// # Safety
-    /// Should only be called during process creation
-    pub fn setup_page_table(&mut self) -> bool {
-        use crate::plan9_arch::hal::mmu::cr3_read;
-//         use crate::plan9_common::types::PhysAddr;
-        use crate::vm::frame_allocator;
-        use crate::plan9_arch::hal::paging::PHYS_MEMORY_VIRT;
-
-        // Allocate a new PML4 page
-        let pml4_frame = match frame_allocator().alloc_frame() {
-            Some(frame) => frame,
-            None => return false,
-        };
-
-        // Clear the PML4 (all 512 entries to 0)
-        let pml4_virt = (PHYS_MEMORY_VIRT | pml4_frame.as_u64()) as *mut u64;
-        unsafe {
-            core::ptr::write_bytes(pml4_virt, 0, 512);
-        }
-
-        // Copy kernel mappings (PML4 entries 256-511) from current PML4
-        // These entries cover the upper half of virtual address space (kernel space)
-        let current_pml4 = cr3_read();
-        let current_pml4_virt = (PHYS_MEMORY_VIRT | current_pml4.as_u64()) as *const u64;
-
-        for i in 256..512 {
-            let entry = unsafe { core::ptr::read(current_pml4_virt.add(i)) };
-            if entry != 0 {
-                // Copy the entry as-is (keep same physical address, same flags)
-                unsafe { core::ptr::write(pml4_virt.add(i), entry) };
-            }
-        }
-
-        self.mmupdb = pml4_frame;
-        true
-    }
 
     /// Increment delay sched counter
     pub fn delay_sched(&mut self) {
@@ -2598,14 +2581,39 @@ impl Proc {
     }
 }
 
-/// Global process table
+impl Proc {
+    pub(crate) fn id(&self) -> ProcId {
+        self.id
+    }
+
+    pub(crate) fn parent_pid(&self) -> Pid {
+        self.parent.map_or(0, ProcId::pid)
+    }
+
+    fn reserves_pid(&self, pid: Pid) -> bool {
+        if self.thread_group == pid || self.note_group.pid() == pid {
+            return true;
+        }
+        let mut entry = self.waitq.as_deref();
+        while let Some(status) = entry {
+            if status.pid == pid {
+                return true;
+            }
+            entry = status.next.as_deref();
+        }
+        false
+    }
+}
+
+/// Process registry. On SMP, the user trap and dispatch paths serialize
+/// registry operations with the platform's kernel entry lock. Lookups must
+/// be repeated using the identity after blocking or releasing that lock.
 pub struct ProcTable {
     /// Array of all processes
     processes: [Option<Box<Proc>>; NPROC],
     /// Next PID to allocate
     next_pid: Pid,
-    /// Lock protecting process table
-    lock: Spinlock<()>,
+    pid_generation: u32,
 }
 
 impl ProcTable {
@@ -2614,15 +2622,29 @@ impl ProcTable {
         Self {
             processes: [const { None }; NPROC],
             next_pid: 1,
-            lock: Spinlock::new(()),
+            pid_generation: 0,
         }
     }
 
-    /// Allocate a new PID
-    pub fn alloc_pid(&mut self) -> Option<Pid> {
+    pub(crate) fn assign_id(&mut self, proc: &mut Proc) -> Option<Pid> {
+        let id = self.alloc_id()?;
+        proc.id = id;
+        proc.pid = id.pid();
+        proc.note_group = id;
+        Some(proc.pid)
+    }
+
+    /// Allocate a PID and advance the generation each time the numeric
+    /// range wraps. Exhaustion fails closed so an old Qid cannot recur.
+    fn alloc_id(&mut self) -> Option<ProcId> {
         for _ in 0..NPROC {
+            if self.pid_generation == 1 << 24 {
+                return None;
+            }
             let pid = self.next_pid;
+            let id = ProcId((u64::from(self.pid_generation) << 32) | u64::from(pid));
             self.next_pid = if self.next_pid >= i32::MAX as Pid {
+                self.pid_generation += 1;
                 1
             } else {
                 self.next_pid + 1
@@ -2631,10 +2653,10 @@ impl ProcTable {
             // Check if PID is in use
             let index = (pid % NPROC as Pid) as usize;
             if self.processes[index].is_none()
-                && !self.iter().any(|proc| proc.thread_group == pid)
+                && !self.iter().any(|proc| proc.reserves_pid(pid))
                 && !crate::syscall::thread_tid_reserved(pid)
             {
-                return Some(pid);
+                return Some(id);
             }
 
         }
@@ -2668,6 +2690,20 @@ impl ProcTable {
     /// Get a mutable process by PID, returning a reference to the inner Proc
     pub fn get_mut_proc(&mut self, pid: Pid) -> Option<&mut Proc> {
         self.get_mut(pid).map(Box::as_mut)
+    }
+
+    pub(crate) fn get_by_id(&self, id: ProcId) -> Option<&Proc> {
+        self.get(id.pid()).map(Box::as_ref).filter(|proc| proc.id == id)
+    }
+
+    pub(crate) fn get_mut_by_id(&mut self, id: ProcId) -> Option<&mut Proc> {
+        self.get_mut_proc(id.pid()).filter(|proc| proc.id == id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restart_pid_range_for_test(&mut self) {
+        self.next_pid = i32::MAX as Pid;
+        let _ = self.alloc_id();
     }
 
     /// Remove a process from the table
@@ -4554,19 +4590,14 @@ impl Default for ForkOptions {
 }
 
 /// Enhanced fork implementation
-pub fn do_fork(parent: &Proc, _options: ForkOptions) -> Option<ForkResult> {
+pub fn do_fork(_parent: &Proc, _options: ForkOptions) -> Option<ForkResult> {
     // This implements the Plan 9 rfork semantics:
     // - Without FLAGFPROC: runs in same address space
     // - With FLAGFPROC: creates new process
     // - Without FLAGFMEM: COW fork (copy-on-write)
     // - With FLAGFMEM: shares memory
 
-    let child_pid = if let Some(_p) = parent.parent {
-        // Allocate new PID
-        proctable_mut().alloc_pid()
-    } else {
-        proctable_mut().alloc_pid()
-    }?;
+    let child_pid = proctable_mut().alloc_id()?.pid();
 
     // Build ForkResult - in actual implementation this would be returned
     // from the forked child with child_pid = 0

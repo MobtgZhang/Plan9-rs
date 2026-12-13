@@ -7,7 +7,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use crate::proc::{
     Proc, State, NPRIQ, PRI_NORMAL, PRI_KPROC, Pid,
-    ProcTable, set_curproc, KSTACK_SIZE,
+    ProcId, ProcTable, set_curproc, KSTACK_SIZE,
     EdfScheduler,
 };
 use crate::proc::rfork;
@@ -215,8 +215,7 @@ impl Scheduler {
     /// Create the idle process
     fn create_idle(&mut self) {
         let mut proc = Box::new(Proc::new());
-        proc.pid = self.procs.alloc_pid().unwrap_or(1);
-        proc.note_group = proc.pid;
+        let pid = self.procs.assign_id(&mut proc).expect("initial process identity");
         proc.state = State::Ready;
         proc.pri = PRI_KPROC;
         proc.basepri = PRI_KPROC;
@@ -228,13 +227,12 @@ impl Scheduler {
         // syscalls such as open/read/write have a valid file-descriptor group.
         proc.fork_groups(None, 0);
         
-        let proc_owned: &'static mut Proc = Box::leak(proc);
-        let proc_ptr: *mut Proc = proc_owned;
-        self.procs.add(unsafe { Box::from_raw(proc_ptr) });
+        self.procs.add(proc).expect("register initial process");
+        let proc_ptr = self.procs.get_mut_proc(pid).expect("registered initial process") as *mut Proc;
 
         // Make the idle process the current process so kernel syscalls have
         // a valid context when user mode is entered.
-        set_curproc(proc_owned);
+        set_curproc(unsafe { &mut *proc_ptr });
 
         // Plan 9's init starts with fds 0, 1 and 2 bound to /dev/console.
         // Establish those standard descriptors here, after the namespace
@@ -758,9 +756,8 @@ impl Scheduler {
         }
 
         // Wakeup waiting parent
-        if let Some(parent_pid) = proc.parent {
-            if let Some(parent_box) = self.procs.get_mut(parent_pid) {
-                let parent = parent_box.as_mut();
+        if let Some(parent_id) = proc.parent {
+            if let Some(parent) = self.procs.get_mut_by_id(parent_id) {
                 if parent.nwait > 0 {
                     parent.nwait -= 1;
                     // Add to wait queue
@@ -855,164 +852,94 @@ impl Scheduler {
         }
     }
 
-    /// Create a new process (fork)
-    ///
-    /// Creates a new process with its own address space.
-    /// The child receives a separate page table.
-    ///
-    /// # Arguments
-    /// * `parent` - The parent process to fork from
-    /// * `entry` - Entry function for the child (0 means copy parent context)
-    /// * `flags` - Rfork flags controlling what is shared/copied
-    ///
-    /// # Flags (rfork::)
-    /// - FLAGFPROC: Create a new process
-    /// - FLAGFDG: Share file descriptors
-    /// - FLAGFMEM: Share memory
-    /// - FLAGFSIGNA: Share signals
-    /// - etc.
-    pub fn fork(&mut self, parent: Option<&Proc>, entry: fn(), flags: u32) -> Option<Pid> {
+    /// Prepare a user child and its groups under the process table's
+    /// serialization boundary, then publish it to the user scheduler.
+    pub(crate) fn fork(
+        &mut self,
+        parent: ProcId,
+        flags: u32,
+        configure: impl FnOnce(&mut Proc) -> crate::syscall::Result<()>,
+    ) -> crate::syscall::Result<Pid> {
+        use crate::syscall::Error;
+
         let mut proc = Box::new(Proc::new());
         proc.wtime = plan9_arch::hal::timer::ms_since_boot();
 
         // Allocate PID
-        proc.pid = self.procs.alloc_pid()?;
-        proc.note_group = proc.pid;
+        let pid = self.procs.assign_id(&mut proc).ok_or(Error::Eagain)?;
 
-        // Copy parent info
-        proc.parent = parent.map(|p| p.pid);
-        if let Some(p) = parent {
-            proc.text = p.text;
-            proc.note_group = p.note_group;
-            proc.notify = p.notify;
-            proc.notified = p.notified;
-            proc.note_frames = p.note_frames.clone();
-            proc.last_note = p.last_note;
-            proc.private_memory = p.private_memory;
-            proc.pri = p.basepri;
-            proc.basepri = p.basepri;
-            proc.fixedpri = p.fixedpri;
-            proc.wired = p.wired.clone();
+        proc.parent = Some(parent);
+        let p = self.procs.get_by_id(parent).ok_or(Error::Ebadpid)?;
+        let mut child_frame = p.user_frame.ok_or(Error::Eperm)?;
+        if p.mmupdb.as_u64() == 0 {
+            return Err(Error::Eperm);
+        }
+        proc.text = p.text;
+        proc.note_group = p.note_group;
+        proc.notify = p.notify;
+        proc.notified = p.notified;
+        proc.note_frames = p.note_frames.clone();
+        proc.last_note = p.last_note;
+        proc.private_memory = p.private_memory;
+        proc.pri = p.basepri;
+        proc.basepri = p.basepri;
+        proc.fixedpri = p.fixedpri;
+        proc.wired = p.wired.clone();
 
-            // Fork process groups based on flags
-            proc.fork_groups(Some(p), flags);
+        // Fork process groups based on flags
+        proc.fork_groups(Some(p), flags);
 
-            // Inherit the textual working-directory path (`dot` itself is
-            // per-process; userland's `pwd` reads this through GETCWD).
-            proc.cwd_path = p.cwd_path.clone();
-            proc.exec_image = p.exec_image.as_ref().map(crate::dev::Chan::dup);
-            proc.native_plan9 = p.native_plan9;
-            #[cfg(plan9_aout)]
-            { proc.native_image = p.native_image.clone(); }
+        // Inherit the textual working-directory path (`dot` itself is
+        // per-process; userland's `pwd` reads this through GETCWD).
+        proc.cwd_path = p.cwd_path.clone();
+        proc.exec_image = p.exec_image.as_ref().map(crate::dev::Chan::dup);
+        proc.native_plan9 = p.native_plan9;
+        #[cfg(plan9_aout)]
+        { proc.native_image = p.native_image.clone(); }
 
-            for (i, seg) in p.seg.iter().enumerate() {
-                if let Some(s) = seg {
-                    proc.set_segment_info(i, s.segtype, s.base, s.top);
-                    let segment = proc.seg[i].as_mut()?;
-                    segment.fstart = s.fstart;
-                    segment.flen = s.flen;
-                    if let Some(attachment) = &s.attachment {
-                        let share = s.segtype == SegType::Shared || (flags & rfork::FLAGFMEM != 0
-                            && matches!(s.segtype, SegType::Data | SegType::Bss));
-                        segment.attachment = Some(attachment.fork(share)?);
-                    }
+        for (i, seg) in p.seg.iter().enumerate() {
+            if let Some(s) = seg {
+                proc.set_segment_info(i, s.segtype, s.base, s.top);
+                let segment = proc.seg[i].as_mut().ok_or(Error::Eagain)?;
+                segment.fstart = s.fstart;
+                segment.flen = s.flen;
+                if let Some(attachment) = &s.attachment {
+                    let share = s.segtype == SegType::Shared || (flags & rfork::FLAGFMEM != 0
+                        && matches!(s.segtype, SegType::Data | SegType::Bss));
+                    segment.attachment = Some(attachment.fork(share).ok_or(Error::Eagain)?);
                 }
-            }
-
-            if p.mmupdb.as_u64() != 0 {
-                let child_root = crate::frame_alloc::frame_alloc_zeroed()?;
-                let share_elf = !p.native_plan9 && flags & rfork::FLAGFMEM != 0;
-                unsafe {
-                    if crate::init_loader::copy_kernel_pml4_into(child_root).is_none()
-                        || crate::init_loader::copy_user_mappings(p, child_root, share_elf).is_none()
-                    {
-                        crate::init_loader::release_user_root(child_root);
-                        return None;
-                    }
-                }
-                proc.mmupdb = child_root;
-            } else if !proc.setup_page_table() {
-                return None;
-            }
-
-            // Copy the parent's ring-3 frame so the child resumes at the
-            // fork syscall return point with RAX = 0.
-            if let Some(parent_frame) = p.user_frame {
-                let mut child_frame = parent_frame;
-                child_frame.set_abi_ret(p.native_plan9, 0);
-                proc.user_frame = Some(child_frame);
-                #[cfg(not(target_arch = "aarch64"))]
-                proc.user_fp.data.copy_from_slice(&p.user_fp.data);
-            }
-        } else {
-            proc.pri = PRI_NORMAL;
-            proc.basepri = PRI_NORMAL;
-            proc.fork_groups(None, 0);
-            // Create new page table for init process
-            if !proc.setup_page_table() {
-                return None;
             }
         }
 
-        proc.state = State::Ready;
+        let child_root = crate::init_loader::alloc_user_root().ok_or(Error::Eagain)?;
+        let share_elf = !p.native_plan9 && flags & rfork::FLAGFMEM != 0;
+        if unsafe { crate::init_loader::copy_user_mappings(p, child_root, share_elf) }.is_none() {
+            crate::init_loader::release_user_root(child_root);
+            return Err(Error::Eagain);
+        }
+        proc.mmupdb = child_root;
+
+        child_frame.set_abi_ret(p.native_plan9, 0);
+        proc.user_frame = Some(child_frame);
         proc.kstack_size = KSTACK_SIZE;
+        #[cfg(not(target_arch = "aarch64"))]
+        proc.user_fp.data.copy_from_slice(&p.user_fp.data);
 
-        // Allocate kernel stack for the new process
-        use crate::vm::alloc_frames;
-        if proc.user_frame.is_none() {
-            if let Some(kstack_phys) = alloc_frames(KSTACK_SIZE.div_ceil(crate::segment::PAGE_SIZE as usize)) {
-                proc.kstack = crate::plan9_arch::hal::paging::phys_to_virt(kstack_phys).as_u64();
-            } else {
-                return None;
-            }
+        if let Err(error) = configure(&mut proc) {
+            crate::init_loader::release_user_root(child_root);
+            return Err(error);
         }
 
-        // Set up initial scheduler context for child.  A user fork child
-        // resumes through its copied SavedUserFrame instead of a kernel entry.
-        let child_entry = entry as u64;
-        if proc.user_frame.is_none() && child_entry != 0 {
-            // Set up context for child to start at entry point
-            let stack_top = proc.kstack + KSTACK_SIZE as u64;
-//             use crate::plan9_arch::hal::context::Context;
-            proc.sched = crate::proc::Label {
-                sp: stack_top - 8,  // Leave room for return address
-                pc: child_entry,
-                rbx: 0,
-                rbp: 0,
-                r12: 0,
-                r13: 0,
-                r14: 0,
-                r15: 0,
-                r25: 0,
-                r26: 0,
-                r27: 0,
-                r28: 0,
-                ..Default::default()
-            };
-        }
-
-        // Leak the box to get static reference
-        let static_ref: &Proc = Box::leak(proc);
-
-        // Add to process table
-        self.procs.add(unsafe {
-            let b: Box<Proc> = Box::from_raw(core::ptr::addr_of!(*static_ref) as *mut Proc);
-            b
-        });
+        let parent = proc.parent;
+        proc.state = State::Ready;
+        self.procs.add(proc).expect("register allocated process");
 
         // Add to parent's child count
-        if let Some(p) = parent {
-            if let Some(p_mut) = self.procs.get_mut(p.pid) {
-                p_mut.nchild += 1;
-            }
+        if let Some(parent) = parent.and_then(|id| self.procs.get_mut_by_id(id)) {
+            parent.nchild += 1;
         }
 
-        // Add to ready queue
-        if static_ref.user_frame.is_none() {
-            self.ready(static_ref);
-        }
-
-        Some(static_ref.pid)
+        Ok(pid)
     }
 
     /// Terminate current process

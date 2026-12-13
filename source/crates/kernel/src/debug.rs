@@ -89,7 +89,7 @@ pub fn dump_proc(proc: &Proc) {
         State::Stopped => "Stopped",
     };
 
-    let ppid = proc.parent.unwrap_or(0);
+    let ppid = proc.parent_pid();
 
     debug_printf!("{:4}  {:4}  {:13}  {:4}  {:5}  {:6}  {:016x}\n",
         proc.pid,
@@ -128,7 +128,7 @@ pub fn dump_proc_detailed(proc: &Proc) {
         State::Stopped => "Stopped",
     };
 
-    let ppid = proc.parent.unwrap_or(0);
+    let ppid = proc.parent_pid();
 
     debug_puts("\n=== Process Detail ===\n");
     debug_printf!("PID:        {}\n", proc.pid);
