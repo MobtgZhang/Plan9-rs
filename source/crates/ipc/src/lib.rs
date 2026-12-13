@@ -52,7 +52,9 @@ pub use note::{
 };
 
 // Re-export scheduler and context primitives
-pub use context::{ThreadContext, thread_context_save, thread_context_restore};
+pub use context::ThreadContext;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
+pub use context::{thread_context_save, thread_context_restore};
 pub use sched_impl::{sched_enter, sched_yield, sched_sleep, sched_wake};
 pub use proc::ThreadProc;
 pub use stack::ThreadStack;

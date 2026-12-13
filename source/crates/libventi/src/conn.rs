@@ -60,9 +60,14 @@ impl Session {
                 _ => return Err(VentiError::protocol("invalid Venti banner")),
             }
         }
-        let (versions, _) = banner
+        let versions = banner
             .strip_prefix(b"venti-")
-            .and_then(|suffix| suffix.split_once(|byte| *byte == b'-'))
+            .and_then(|suffix| {
+                suffix
+                    .iter()
+                    .position(|byte| *byte == b'-')
+                    .map(|separator| &suffix[..separator])
+            })
             .ok_or_else(|| VentiError::protocol("invalid Venti banner"))?;
         let version = versions
             .split(|byte| *byte == b':')

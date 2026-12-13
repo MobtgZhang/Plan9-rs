@@ -48,7 +48,9 @@ enter_sparc64_kernel:
 .equ SPARC_DMMU_DEMAP, 0x5f
 .equ SPARC_CONTEXT, 0x08
 .equ SPARC_TAG_ACCESS, 0x30
+.equ SPARC_DEMAP_NUCLEUS, 0x20
 .equ SPARC_TTE_VALID, 0x8000000000000000
+.equ SPARC_TTE_LOCKED, 0x40
 .equ SPARC_TTE_CACHE, 0x30
 .equ SPARC_TTE_WRITE, 2
 .equ SPARC_TTE_PRIVILEGED, 4
@@ -85,7 +87,9 @@ sparc64_platform_probe:
     set SPARC_TRAP_BASE, %o2
     stxa %o2, [%o0] SPARC_IMMU
     stxa %o2, [%o0] SPARC_DMMU
-    setx SPARC_TTE_VALID | SPARC_TTE_512K | SPARC_IMAGE_PHYS | SPARC_TTE_CACHE | SPARC_TTE_PRIVILEGED, %o3, %o4
+    ! OpenBIOS may leave the DTLB full. Keep all probe mappings resident until
+    ! the explicit page demaps in sparc_probe_finish.
+    setx SPARC_TTE_VALID | SPARC_TTE_512K | SPARC_IMAGE_PHYS | SPARC_TTE_CACHE | SPARC_TTE_PRIVILEGED | SPARC_TTE_LOCKED, %o3, %o4
     stxa %o4, [%g0] SPARC_IMMU_INSERT
     or %o4, SPARC_TTE_WRITE, %o4
     stxa %o4, [%g0] SPARC_DMMU_INSERT
@@ -103,7 +107,7 @@ sparc64_platform_probe:
     set sparc_probe_user, %o3
     set SPARC_IMAGE_DELTA, %o4
     sub %o3, %o4, %o3
-    setx SPARC_TTE_VALID | SPARC_TTE_CACHE, %o5, %o4
+    setx SPARC_TTE_VALID | SPARC_TTE_CACHE | SPARC_TTE_LOCKED, %o5, %o4
     or %o3, %o4, %o3
     stxa %o3, [%g0] SPARC_IMMU_INSERT
     stxa %o3, [%g0] SPARC_DMMU_INSERT
@@ -157,7 +161,7 @@ sparc64_platform_probe:
 sparc_probe_finish:
     wrpr %l4, 0, %pstate
     wrpr %l2, 0, %tba
-    set SPARC_TRAP_BASE, %o1
+    set SPARC_TRAP_BASE | SPARC_DEMAP_NUCLEUS, %o1
     stxa %g0, [%o1] SPARC_IMMU_DEMAP
     stxa %g0, [%o1] SPARC_DMMU_DEMAP
     set SPARC_USER_TEXT, %o1

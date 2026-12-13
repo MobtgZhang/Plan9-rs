@@ -43,6 +43,7 @@ impl ThreadContext {
 /// Save the current thread context.
 ///
 /// Returns 0 on first call, non-zero when returning via `thread_context_restore`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
 pub fn thread_context_save(ctx: &mut ThreadContext) -> usize {
     unsafe { thread_context_save_asm(ctx) }
 }
@@ -50,6 +51,7 @@ pub fn thread_context_save(ctx: &mut ThreadContext) -> usize {
 /// Restore a saved thread context.
 ///
 /// This does not return to the caller; execution resumes at the saved `rip`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
 pub unsafe fn thread_context_restore(ctx: &ThreadContext) -> ! {
     thread_context_restore_asm(ctx);
     core::hint::unreachable_unchecked()
