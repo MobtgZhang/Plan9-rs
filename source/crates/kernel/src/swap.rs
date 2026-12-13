@@ -122,14 +122,13 @@ impl SwapAlloc {
         };
 
         let idx = daddr / BY2PG;
-        if idx >= self.top {
+        if idx >= self.top || swmap[idx] == 0 {
             return;
         }
 
-        if swmap[idx] > 0 {
-            swmap[idx] -= 1;
+        swmap[idx] -= 1;
+        if swmap[idx] == 0 {
             self.free += 1;
-            
             // Update last pointer if we freed a slot before current last
             if idx < self.last {
                 self.last = idx;
@@ -137,17 +136,19 @@ impl SwapAlloc {
         }
     }
 
-    /// Increment reference count on a swap slot
-    pub fn inc_ref(&mut self, daddr: usize) {
+    /// Acquire a reference to an allocated slot, if its count can grow.
+    pub fn inc_ref(&mut self, daddr: usize) -> bool {
         let swmap = match &mut self.swmap {
             Some(m) => m,
-            None => return,
+            None => return false,
         };
 
         let idx = daddr / BY2PG;
-        if idx < self.top && swmap[idx] < 255 {
-            swmap[idx] += 1;
+        if idx >= self.top || swmap[idx] == 0 || swmap[idx] == u8::MAX {
+            return false;
         }
+        swmap[idx] += 1;
+        true
     }
 
     /// Get reference count on a swap slot
@@ -1187,19 +1188,17 @@ pub fn write_page_to_swap(phys_addr: u64, swap_offset: usize) -> Result<(), ()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
-    use alloc::vec::Vec;
 
-    #[test]
+    #[test_case]
     fn test_swap_alloc_basic() {
-        let mut alloc = SwapAlloc::new(100);
+        let alloc = SwapAlloc::new(100);
         
         // Should start with all free slots
         assert_eq!(alloc.free_count(), 100);
         assert!(alloc.is_initialized());
     }
 
-    #[test]
+    #[test_case]
     fn test_swap_alloc_and_free() {
         let mut alloc = SwapAlloc::new(100);
         
@@ -1218,7 +1217,7 @@ mod tests {
         assert_eq!(alloc.free_count(), 99);
     }
 
-    #[test]
+    #[test_case]
     fn test_swap_alloc_full() {
         let mut alloc = SwapAlloc::new(2);
         
@@ -1234,29 +1233,33 @@ mod tests {
         assert_eq!(slot3, usize::MAX);
     }
 
-    #[test]
+    #[test_case]
     fn test_swap_alloc_ref_count() {
-        let mut alloc = SwapAlloc::new(10);
-        
-        // Allocate and increment refcount
+        let mut alloc = SwapAlloc::new(1);
+        assert!(!alloc.inc_ref(0));
         let slot = alloc.alloc();
         assert_ne!(slot, usize::MAX);
-        
-        alloc.inc_ref(slot);
-        assert_eq!(alloc.ref_count(slot), 2);
-        
-        // Free once
-        alloc.free(slot);
+        for _ in 1..u8::MAX {
+            assert!(alloc.inc_ref(slot));
+        }
+        assert!(!alloc.inc_ref(slot));
+        assert_eq!(alloc.ref_count(slot), u8::MAX);
+
+        for _ in 1..u8::MAX {
+            alloc.free(slot);
+        }
         assert_eq!(alloc.ref_count(slot), 1);
-        assert_eq!(alloc.free_count(), 0); // Not freed yet
-        
-        // Free again
+        assert_eq!(alloc.free_count(), 0);
+        assert_eq!(alloc.alloc(), usize::MAX);
+
+        alloc.free(slot);
         alloc.free(slot);
         assert_eq!(alloc.ref_count(slot), 0);
         assert_eq!(alloc.free_count(), 1);
+        assert_eq!(alloc.alloc(), slot);
     }
 
-    #[test]
+    #[test_case]
     fn test_swap_device_init() {
         let device = SwapDevice::new();
         assert!(!device.is_ready()); // Not initialized
@@ -1273,7 +1276,7 @@ mod tests {
         assert!(device.is_ready());
     }
 
-    #[test]
+    #[test_case]
     fn test_ram_block_device() {
         let mut device = RamBlockDevice::new(512, 10);
 
@@ -1289,7 +1292,7 @@ mod tests {
         assert_eq!(&read_buf[..], &data[..]);
     }
 
-    #[test]
+    #[test_case]
     fn test_ram_block_device_out_of_bounds() {
         let mut device = RamBlockDevice::new(512, 10);
 
@@ -1298,7 +1301,7 @@ mod tests {
         assert!(device.write_block(100, &buf).is_err());
     }
 
-    #[test]
+    #[test_case]
     fn test_swap_device_with_ram_block() {
         // Create RAM block device with 4KB blocks
         let ram_dev = Box::new(RamBlockDevice::new(4096, 100));
@@ -1321,7 +1324,7 @@ mod tests {
         assert_eq!(&read_buf[..], &page[..]);
     }
 
-    #[test]
+    #[test_case]
     fn test_swap_manager_stats() {
         let manager = SwapManager::new(100);
         let stats = manager.stats();
@@ -1332,7 +1335,7 @@ mod tests {
         assert_eq!(stats.swapped_in, 0);
     }
 
-    #[test]
+    #[test_case]
     fn test_swap_manager_alloc_free() {
         let manager = SwapManager::new(100);
         
@@ -1347,7 +1350,7 @@ mod tests {
         assert_eq!(stats.free, 100);
     }
 
-    #[test]
+    #[test_case]
     fn test_gen_state_tick() {
         let mut gen = GenState::default();
         
@@ -1361,7 +1364,7 @@ mod tests {
         assert_eq!(gen.genclock, 2);
     }
 
-    #[test]
+    #[test_case]
     fn test_gen_state_page_age() {
         let mut gen = GenState::default();
         
@@ -1378,7 +1381,7 @@ mod tests {
         assert_eq!(gen.page_age(8), 2);
     }
 
-    #[test]
+    #[test_case]
     fn test_gen_state_should_pageout() {
         let mut gen = GenState::default();
         
@@ -1392,7 +1395,7 @@ mod tests {
         assert!(!gen.should_pageout(60));
     }
 
-    #[test]
+    #[test_case]
     fn test_gen_state_record_age() {
         let mut gen = GenState::default();
         
@@ -1411,7 +1414,7 @@ mod tests {
         assert_eq!(gen.gencount, 0);
     }
 
-    #[test]
+    #[test_case]
     fn test_swap_page_creation() {
         let page = SwapPage::new(0x1000, 0x10000);
         
@@ -1422,7 +1425,7 @@ mod tests {
         assert_eq!(page.gen, 0);
     }
 
-    #[test]
+    #[test_case]
     fn test_swap_page_flags() {
         let mut page = SwapPage::new(0x1000, 0);
         
@@ -1440,9 +1443,9 @@ mod tests {
         assert!(!page.is_referenced());
     }
 
-    #[test]
+    #[test_case]
     fn test_swap_page_on_swap() {
-        let mut page = SwapPage::new(0x1000, PG_ONSWAP | 0x1000);
+        let page = SwapPage::new(0x1000, PG_ONSWAP | 0x1000);
         
         assert!(page.is_on_swap());
         
@@ -1451,7 +1454,7 @@ mod tests {
         assert!(!page2.is_on_swap());
     }
 
-    #[test]
+    #[test_case]
     fn test_pager_basic() {
         let pager = Pager::new(100);
         
@@ -1468,23 +1471,19 @@ mod tests {
         assert_eq!(pager.iolist_len(), 1);
     }
 
-    #[test]
-    fn test_pager_iplist_full() {
-        let pager = Pager::new(10); // Small number of pages
-        
-        // Fill the iolist
-        for i in 0..10 {
+    #[test_case]
+    fn test_pager_iolist_full() {
+        let pager = Pager::new(MAX_SWAP_PAGES);
+        for i in 0..MAX_SWAP_PAGES {
             let page = SwapPage::new(i * 0x1000, i * 0x10000);
             assert!(pager.add_page(page), "Should add page {}", i);
         }
-        
-        // Now it should be full
         let page = SwapPage::new(0x10000, 0x100000);
         assert!(!pager.add_page(page), "Should not add page when full");
-        assert_eq!(pager.iolist_len(), 10);
+        assert_eq!(pager.iolist_len(), MAX_SWAP_PAGES);
     }
 
-    #[test]
+    #[test_case]
     fn test_scan_page_info() {
         let info = ScanPageInfo {
             phys_addr: 0x1000,

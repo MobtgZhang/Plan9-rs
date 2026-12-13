@@ -243,82 +243,52 @@ impl QLock {
 /// Read-write lock
 ///
 /// Writers are mutually exclusive with both readers and other writers.
-/// Implementation notes:
-///
-/// * A reader reserves its slot in `readers` with a CAS so that the
-///   CAS only succeeds when there is no active writer. This closes the
-///   race in the previous "fetch then undo" design, where a reader
-///   could be counted twice if it lost the race and undid its
-///   increment while another reader was already running.
-/// * `writers` counts waiters so a newly arriving writer can know
-///   whether to give way to other waiting writers (fairness).
+/// The high bit of the state denotes an active writer. The other
+/// bits count active readers.
 #[derive(Debug, Default)]
 pub struct RWLock {
-    readers: AtomicU32,
-    writer: AtomicU32,
-    writers: AtomicU32,
+    state: AtomicU32,
 }
 
 impl RWLock {
+    const WRITER: u32 = 1 << 31;
+
     pub const fn new() -> Self {
-        Self {
-            readers: AtomicU32::new(0),
-            writer: AtomicU32::new(0),
-            writers: AtomicU32::new(0),
-        }
+        Self { state: AtomicU32::new(0) }
     }
 
     /// Acquire read lock
     pub fn rlock(&self) {
         loop {
-            // Wait for any active writer.
-            while self.writer.load(Ordering::Acquire) != 0 {
-                core::hint::spin_loop();
-            }
-            // Reserve a reader slot only if no writer has appeared in
-            // the meantime. CAS-based reservation is atomic: we either
-            // commit or observe a writer and retry.
-            let prev = self.readers.fetch_add(1, Ordering::Acquire);
-            if self.writer.load(Ordering::Acquire) == 0 {
+            let readers = self.state.load(Ordering::Relaxed);
+            if readers < Self::WRITER - 1
+                && self.state.compare_exchange_weak(
+                    readers, readers + 1, Ordering::Acquire, Ordering::Relaxed,
+                ).is_ok()
+            {
                 return;
             }
-            // A writer has appeared; undo our reservation and retry.
-            self.readers.fetch_sub(1, Ordering::Release);
-            // When readers see a writer, they wait so the writer is not
-            // starved by an endless stream of new readers.
-            while self.writer.load(Ordering::Acquire) != 0 {
-                core::hint::spin_loop();
-            }
-            // Re-attempt reservation; the compiler may warn about an
-            // unused `prev`, but reading it documents the load ordering.
-            let _ = prev;
+            core::hint::spin_loop();
         }
     }
 
     /// Release read lock
     pub fn runlock(&self) {
-        self.readers.fetch_sub(1, Ordering::Release);
+        self.state.fetch_sub(1, Ordering::Release);
     }
 
     /// Acquire write lock
     pub fn wlock(&self) {
-        self.writers.fetch_add(1, Ordering::Acquire);
-        // Wait for any readers.
-        while self.readers.load(Ordering::Acquire) != 0 {
+        while self.state.compare_exchange_weak(
+            0, Self::WRITER, Ordering::Acquire, Ordering::Relaxed,
+        ).is_err() {
             core::hint::spin_loop();
         }
-        // Try to become the writer. Other writers spin on the same
-        // atomic, so order is preserved by CAS failure ordering.
-        while self.writer.swap(1, Ordering::Acquire) != 0 {
-            core::hint::spin_loop();
-        }
-        // Writers waiting behind us may now proceed in arrival order.
-        let _ = self.writers.fetch_sub(1, Ordering::Release);
     }
 
     /// Release write lock
     pub fn wunlock(&self) {
-        self.writer.store(0, Ordering::Release);
+        self.state.store(0, Ordering::Release);
     }
 }
 
@@ -1264,6 +1234,8 @@ impl<T> core::ops::DerefMut for MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
 
     #[test]
@@ -1305,6 +1277,42 @@ mod tests {
         // Writer should work
         lock.wlock();
         lock.wunlock();
+    }
+
+    #[test]
+    fn rwlock_excludes_writers_during_concurrent_reads() {
+        let lock = RWLock::new();
+        let active = AtomicU32::new(0);
+        let start = std::sync::Barrier::new(4);
+        const WRITER: u32 = 1 << 31;
+
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..50_000 {
+                        lock.rlock();
+                        let previous = active.fetch_add(1, Ordering::SeqCst);
+                        core::hint::spin_loop();
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        lock.runlock();
+                        assert_eq!(previous & WRITER, 0);
+                    }
+                });
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..50_000 {
+                        lock.wlock();
+                        let previous = active.fetch_add(WRITER, Ordering::SeqCst);
+                        core::hint::spin_loop();
+                        active.fetch_sub(WRITER, Ordering::SeqCst);
+                        lock.wunlock();
+                        assert_eq!(previous, 0);
+                    }
+                });
+            }
+        });
+        assert_eq!(active.load(Ordering::Relaxed), 0);
     }
 
     #[test]

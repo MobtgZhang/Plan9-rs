@@ -7,262 +7,116 @@
 //! ## Reference
 //! - Plan 9: `/sys/src/9/port/kmesg.c`
 
-use core::sync::atomic::{AtomicUsize, Ordering};
-use alloc::boxed::Box;
+use core::fmt::Write;
+use spin::Mutex;
 
-use crate::dev::{Chan, Qid, Error, devtype, qidtype, Dev, DirEntry};
+use crate::dev::{Chan, Dev, DirEntry, Error, Qid, devtype, qidtype};
 
 /// Size of the kernel message buffer (16KB)
 pub const KMESG_SIZE: usize = 16384;
 
-/// Kernel message buffer
+struct Ring {
+    bytes: [u8; KMESG_SIZE],
+    read: usize,
+    write: usize,
+    overruns: usize,
+}
+
+impl Ring {
+    fn available(&self) -> usize {
+        (self.write + KMESG_SIZE - self.read) % KMESG_SIZE
+    }
+
+    fn put(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.bytes[self.write] = byte;
+            self.write = (self.write + 1) % KMESG_SIZE;
+            if self.write == self.read {
+                self.read = (self.read + 1) % KMESG_SIZE;
+                self.overruns = self.overruns.wrapping_add(1);
+            }
+        }
+    }
+}
+
 pub struct KMesg {
-    /// Circular buffer
-    buf: [u8; KMESG_SIZE],
-    /// Read pointer
-    rptr: AtomicUsize,
-    /// Write pointer
-    wptr: AtomicUsize,
-    /// Number of times the buffer has wrapped
-    seq: AtomicUsize,
+    ring: Mutex<Ring>,
 }
 
 impl KMesg {
-    /// Create a new kernel message buffer
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            buf: [0u8; KMESG_SIZE],
-            rptr: AtomicUsize::new(0),
-            wptr: AtomicUsize::new(0),
-            seq: AtomicUsize::new(0),
+            ring: Mutex::new(Ring {
+                bytes: [0; KMESG_SIZE],
+                read: 0,
+                write: 0,
+                overruns: 0,
+            }),
         }
     }
 
-    /// Write a byte to the buffer
-    /// Returns the number of bytes written (1)
-    pub fn putc(&self, c: u8) {
-        let w = self.wptr.load(Ordering::Relaxed);
-        let r = self.rptr.load(Ordering::Relaxed);
-
-        // Calculate available space
-        let space = if w >= r {
-            KMESG_SIZE - (w - r) - 1
-        } else {
-            r - w - 1
-        };
-
-        if space == 0 {
-            // Buffer full, advance read pointer to make room
-            let new_r = (r + 1) % KMESG_SIZE;
-            self.rptr.store(new_r, Ordering::Relaxed);
-            self.seq.fetch_add(1, Ordering::Relaxed);
-        }
-
-        let w = self.wptr.load(Ordering::Relaxed);
-        // Write byte using raw pointer to bypass borrow checker
-        unsafe {
-            let buf_ptr = &self.buf as *const [u8; KMESG_SIZE] as *mut u8;
-            buf_ptr.add(w).write(c);
-        }
-        self.wptr.store((w + 1) % KMESG_SIZE, Ordering::Relaxed);
+    pub fn putc(&self, byte: u8) {
+        self.puts(&[byte]);
     }
 
-    /// Write a string to the buffer
-    pub fn puts(&self, s: &[u8]) {
-        for &c in s {
-            self.putc(c);
+    /// Diagnostic output can run in an interrupt or panic while the lock is held.
+    pub fn puts(&self, bytes: &[u8]) {
+        if let Some(mut ring) = self.ring.try_lock() {
+            ring.put(bytes);
         }
     }
 
-    /// Read from the buffer
-    /// Returns the number of bytes read
-    pub fn read(&self, buf: &mut [u8]) -> usize {
-        let mut count = 0;
-        let r = self.rptr.load(Ordering::Relaxed);
-        let w = self.wptr.load(Ordering::Relaxed);
-
-        // Buffer is empty if r == w
-        if r == w {
-            return 0;
-        }
-
-        // Calculate number of bytes available
-        let available = if w > r {
-            w - r
-        } else {
-            KMESG_SIZE - r + w
-        };
-
-        for byte in buf.iter_mut() {
-            if count >= available {
-                break;
-            }
-            // Read byte using raw pointer to bypass borrow checker
-            unsafe {
-                let buf_ptr = &self.buf as *const [u8; KMESG_SIZE] as *const u8;
-                *byte = buf_ptr.add(r).read();
-            }
-            count += 1;
-            self.rptr.store((r + 1) % KMESG_SIZE, Ordering::Relaxed);
-            // Safe to re-read r now that we've updated it
-            let new_r = self.rptr.load(Ordering::Relaxed);
-            // Check if we've caught up to writer
-            if new_r == w && count < available {
-                // Writer may have written more, but we can't safely read it without locking
-                break;
-            }
-        }
-
+    pub fn read(&self, output: &mut [u8]) -> usize {
+        let mut ring = self.ring.lock();
+        let count = output.len().min(ring.available());
+        let first = count.min(KMESG_SIZE - ring.read);
+        output[..first].copy_from_slice(&ring.bytes[ring.read..ring.read + first]);
+        output[first..count].copy_from_slice(&ring.bytes[..count - first]);
+        ring.read = (ring.read + count) % KMESG_SIZE;
         count
     }
 
-    /// Get the number of bytes available to read
     pub fn available(&self) -> usize {
-        let r = self.rptr.load(Ordering::Relaxed);
-        let w = self.wptr.load(Ordering::Relaxed);
-
-        if r == w {
-            0
-        } else if w > r {
-            w - r
-        } else {
-            KMESG_SIZE - r + w
-        }
+        self.ring.lock().available()
     }
 
-    /// Get the sequence number (number of times buffer wrapped)
     pub fn sequence(&self) -> usize {
-        self.seq.load(Ordering::Relaxed)
+        self.ring.lock().overruns
     }
 
-    /// Clear the buffer
     pub fn clear(&self) {
-        self.rptr.store(0, Ordering::Relaxed);
-        self.wptr.store(0, Ordering::Relaxed);
-        self.seq.store(0, Ordering::Relaxed);
-        // Note: We don't zero the buffer for performance
+        let mut ring = self.ring.lock();
+        ring.read = 0;
+        ring.write = 0;
+        ring.overruns = 0;
     }
 }
 
-// ============================================================================
-// Global Kernel Message Buffer
-// ============================================================================
+static KMESG: KMesg = KMesg::new();
 
-use core::sync::atomic::AtomicPtr;
-
-static KMESG: AtomicPtr<KMesg> = AtomicPtr::new(core::ptr::null_mut());
-
-/// Initialize the kernel message buffer
-pub fn init_kmesg() {
-    let km = Box::new(KMesg::new());
-    KMESG.store(Box::into_raw(km), Ordering::SeqCst);
-}
-
-/// Get the global kernel message buffer
 pub fn kmesg() -> &'static KMesg {
-    unsafe { &*KMESG.load(Ordering::SeqCst) }
+    &KMESG
 }
 
-/// Write a character to the kernel message buffer
 pub fn kmesg_putc(c: u8) {
     kmesg().putc(c);
 }
 
-/// Write a string to the kernel message buffer
 pub fn kmesg_puts(s: &[u8]) {
     kmesg().puts(s);
 }
 
-/// KmesgWriter implements core::fmt::Write to enable formatted output
-struct KmesgWriter;
+struct KMesgWriter<'a>(&'a KMesg);
 
-impl core::fmt::Write for KmesgWriter {
+impl Write for KMesgWriter<'_> {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        // Write each byte to the kmesg buffer using raw pointer to avoid borrow conflicts
-        let kbuf_ptr = crate::kmesg::KMESG.load(Ordering::SeqCst);
-        if kbuf_ptr.is_null() {
-            return Ok(());
-        }
-        for c in s.bytes() {
-            // Use raw pointer and direct buffer access to bypass borrow checker
-            unsafe {
-                let kbuf = &mut *kbuf_ptr;
-                let w = kbuf.wptr.load(Ordering::Relaxed);
-                let r = kbuf.rptr.load(Ordering::Relaxed);
-                let space = if w >= r {
-                    crate::kmesg::KMESG_SIZE - (w - r) - 1
-                } else {
-                    r - w - 1
-                };
-                if space == 0 {
-                    let new_r = (r + 1) % crate::kmesg::KMESG_SIZE;
-                    kbuf.rptr.store(new_r, Ordering::Relaxed);
-                }
-                let w = kbuf.wptr.load(Ordering::Relaxed);
-                let buf_ptr = core::ptr::addr_of!(kbuf.buf) as *const [u8; 16384] as *mut u8;
-                buf_ptr.add(w).write(c);
-                kbuf.wptr.store((w + 1) % crate::kmesg::KMESG_SIZE, Ordering::Relaxed);
-            }
-        }
+        self.0.puts(s.as_bytes());
         Ok(())
     }
 }
 
-/// Print a formatted kernel message
-///
-/// This function provides formatted output similar to printf, using
-/// the kernel message buffer for output. Supports common format specifiers
-/// including integers, strings, pointers, and basic formatting options.
-///
-/// # Supported format specifiers
-/// - `{}` - Display debug format
-/// - `{:?}` - Debug formatting
-/// - `{:x}` / `{:X}` - Lower/uppercase hexadecimal
-/// - `{:p}` - Pointer address
-/// - `{:b}` - Binary
-/// - Width and alignment specifiers
-///
-/// # Example
-/// ```
-/// kmesg_printf(format_args!("Kernel panic: error code = {}\n", 0xdeadbeef));
-/// ```
-pub fn kmesg_printf(fmt: &core::fmt::Arguments) {
-    // Use the Write trait implementation to format into kmesg buffer
-    // This provides full printf-like functionality without va_list
-    // Manually format using write_str to avoid lifetime issues
-    struct FmtWriter;
-    
-    impl core::fmt::Write for FmtWriter {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            // Forward to KmesgWriter
-            KmesgWriter.write_str(s)
-        }
-    }
-    
-    let _writer = FmtWriter;
-    // write_fmt takes Arguments by value, not by reference
-    // We need to pass fmt directly. The key insight is that when called
-    // as kmesg_printf(format_args!(...)), the Arguments is created inline
-    // and lives for the duration of the call. The issue is we're taking &Arguments.
-    // Solution: use a const fn approach or restructure the call.
-    
-    // For now, let's use format! to convert to string and write directly
-    // This is less efficient but works around the lifetime issue
-    struct ArgsWriter<'a> {
-        args: &'a core::fmt::Arguments<'a>,
-    }
-    
-    impl core::fmt::Write for ArgsWriter<'_> {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            KmesgWriter.write_str(s)
-        }
-    }
-    
-    let mut writer = ArgsWriter { args: fmt };
-    // The result is intentionally discarded: a kernel message that fails
-    // to enqueue is not a fatal condition, and we cannot propagate the
-    // error out of a logging macro.
-    let _ = core::fmt::Write::write_fmt(&mut writer, *fmt);
+pub fn kmesg_printf(fmt: core::fmt::Arguments<'_>) {
+    let _ = KMesgWriter(kmesg()).write_fmt(fmt);
 }
 
 /// Print a formatted kernel message with newline
@@ -334,8 +188,7 @@ impl Dev for KmesgDev {
     }
 
     fn write(&mut self, _ch: &mut Chan, buf: &[u8], _offset: u64) -> Result<usize, Error> {
-        let km = kmesg();
-        km.puts(buf);
+        kmesg().ring.lock().put(buf);
         Ok(buf.len())
     }
 
@@ -404,62 +257,52 @@ pub fn console_puts(s: &[u8]) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_kmesg_printf_simple() {
-        let km = KMesg::new();
-        km.clear();
-
-        // Test simple string
-        kmesg_printf(format_args!("Hello"));
-        let mut buf = [0u8; 32];
-        let n = km.read(&mut buf);
-        assert_eq!(&buf[..n], b"Hello");
+    fn expect(args: core::fmt::Arguments<'_>, expected: &[u8]) {
+        let log = KMesg::new();
+        KMesgWriter(&log).write_fmt(args).unwrap();
+        let mut output = [0; 32];
+        for chunk in expected.chunks(4) {
+            assert_eq!(log.read(&mut output[..chunk.len()]), chunk.len());
+            assert_eq!(&output[..chunk.len()], chunk);
+        }
+        assert_eq!(log.read(&mut output), 0);
     }
 
-    #[test]
-    fn test_kmesg_printf_integer() {
-        let km = KMesg::new();
-        km.clear();
-
-        kmesg_printf(format_args!("Value: {}", 42));
-        let mut buf = [0u8; 32];
-        let n = km.read(&mut buf);
-        assert_eq!(&buf[..n], b"Value: 42");
+    #[test_case]
+    fn formatting_and_partial_reads() {
+        expect(format_args!("Hello"), b"Hello");
+        expect(format_args!("Value: {}", 42), b"Value: 42");
+        expect(format_args!("Hex: {:x}", 0xdeadbeefu32), b"Hex: deadbeef");
+        expect(format_args!("{} + {} = {}", 1, 2, 3), b"1 + 2 = 3");
+        expect(format_args!("Width: {:5}", 42), b"Width:    42");
     }
 
-    #[test]
-    fn test_kmesg_printf_hex() {
-        let km = KMesg::new();
-        km.clear();
+    #[test_case]
+    fn wrap_preserves_the_newest_bytes() {
+        let log = KMesg::new();
+        for n in 0..KMESG_SIZE + 6 {
+            log.putc(n as u8);
+        }
+        assert_eq!(log.available(), KMESG_SIZE - 1);
+        assert_eq!(log.sequence(), 7);
+        let mut output = [0; 8];
+        assert_eq!(log.read(&mut output), output.len());
+        assert_eq!(output, [7, 8, 9, 10, 11, 12, 13, 14]);
 
-        kmesg_printf(format_args!("Hex: {:x}", 0xDEADBEEF));
-        let mut buf = [0u8; 32];
-        let n = km.read(&mut buf);
-        assert_eq!(&buf[..n], b"Hex: deadbeef");
+        let mut rest = alloc::vec![0; KMESG_SIZE];
+        let count = log.read(&mut rest);
+        assert_eq!(count, KMESG_SIZE - 9);
+        assert_eq!(&rest[count - 7..count], &[255, 0, 1, 2, 3, 4, 5]);
+        assert_eq!(log.available(), 0);
     }
 
-    #[test]
-    fn test_kmesg_printf_multiple_args() {
-        let km = KMesg::new();
-        km.clear();
-
-        kmesg_printf(format_args!("{} + {} = {}", 1, 2, 3));
-        let mut buf = [0u8; 32];
-        let n = km.read(&mut buf);
-        assert_eq!(&buf[..n], b"1 + 2 = 3");
-    }
-
-    #[test]
-    fn test_kmesg_printf_with_formatting() {
-        let km = KMesg::new();
-        km.clear();
-
-        kmesg_printf(format_args!("Width: {:5}", 42));
-        let mut buf = [0u8; 32];
-        let n = km.read(&mut buf);
-        // Should have padded output
-        let result = &buf[..n];
-        assert!(result.starts_with(b"Width: "));
-        assert!(result.ends_with(b"   42") || result.ends_with(b" 42") || result.ends_with(b"42"));
+    #[test_case]
+    fn diagnostic_output_does_not_wait_on_the_log_lock() {
+        let log = KMesg::new();
+        {
+            let _guard = log.ring.lock();
+            log.puts(b"nested log");
+        }
+        assert_eq!(log.available(), 0);
     }
 }

@@ -129,7 +129,7 @@ impl UserQuota {
 
     /// Check if user can allocate memory
     pub fn can_alloc_memory(&self, bytes: u64) -> bool {
-        !self.memory_limit.exceeds_hard(self.memory_used + bytes)
+        self.memory_used.checked_add(bytes).is_some_and(|size| !self.memory_limit.exceeds_hard(size))
     }
 
     /// Allocate memory to user quota
@@ -149,7 +149,7 @@ impl UserQuota {
 
     /// Check if user can open another file
     pub fn can_open_file(&self) -> bool {
-        !self.open_files_limit.exceeds_hard(self.open_files as u64 + 1)
+        self.open_files.checked_add(1).is_some_and(|count| !self.open_files_limit.exceeds_hard(u64::from(count)))
     }
 
     /// Open file (increment counter)
@@ -169,7 +169,7 @@ impl UserQuota {
 
     /// Check if user can create another process
     pub fn can_fork(&self) -> bool {
-        !self.processes_limit.exceeds_hard(self.processes as u64 + 1)
+        self.processes.checked_add(1).is_some_and(|count| !self.processes_limit.exceeds_hard(u64::from(count)))
     }
 
     /// Fork (increment counter)
@@ -189,7 +189,7 @@ impl UserQuota {
 
     /// Check disk space limit
     pub fn can_use_disk(&self, bytes: u64) -> bool {
-        !self.disk_limit.exceeds_hard(self.disk_used + bytes)
+        self.disk_used.checked_add(bytes).is_some_and(|size| !self.disk_limit.exceeds_hard(size))
     }
 
     /// Use disk space
@@ -262,15 +262,12 @@ impl ProcLimits {
 
     /// Check if a file size is allowed
     pub fn can_write_file(&self, current_size: u64, write_size: u64) -> bool {
-        if self.max_file_size == u64::MAX {
-            return true;
-        }
-        current_size + write_size <= self.max_file_size
+        current_size.checked_add(write_size).is_some_and(|size| size <= self.max_file_size)
     }
 
     /// Check if memory allocation is allowed
     pub fn can_alloc_memory(&self, current: u64, additional: u64) -> bool {
-        current + additional <= self.max_memory
+        current.checked_add(additional).is_some_and(|size| size <= self.max_memory)
     }
 }
 
@@ -379,18 +376,10 @@ impl QuotaManager {
     /// Returns the index of the user's quota in the internal vector.
     /// The quota can be accessed via `user_quotas.lock()[index]`.
     pub fn user_quota_index(&self, uid: u32) -> Option<usize> {
-        // First check without mutable borrow
-        {
-            let quotas = self.user_quotas.lock();
-            for (i, quota) in quotas.iter().enumerate() {
-                if quota.uid == uid {
-                    return Some(i);
-                }
-            }
-        }
-        
-        // Create new quota
         let mut quotas = self.user_quotas.lock();
+        if let Some(index) = quotas.iter().position(|quota| quota.uid == uid) {
+            return Some(index);
+        }
         quotas.push(UserQuota::new(uid));
         Some(quotas.len() - 1)
     }
@@ -517,7 +506,7 @@ pub fn user_memory_pressure() -> bool {
 mod tests {
     use super::*;
 
-    #[test]
+    #[test_case]
     fn test_resource_limit() {
         let limit = ResourceLimit::new(100, 200);
         
@@ -528,7 +517,7 @@ mod tests {
         assert!(limit.exceeds_hard(201));
     }
 
-    #[test]
+    #[test_case]
     fn test_resource_limit_unlimited() {
         let limit = ResourceLimit::unlimited();
         
@@ -536,7 +525,7 @@ mod tests {
         assert!(!limit.exceeds_hard(u64::MAX - 1));
     }
 
-    #[test]
+    #[test_case]
     fn test_resource_limit_raise() {
         let mut limit = ResourceLimit::new(100, 200);
         
@@ -549,7 +538,7 @@ mod tests {
         assert_eq!(limit.soft, 150);
     }
 
-    #[test]
+    #[test_case]
     fn test_user_quota_memory() {
         let mut quota = UserQuota::new(1000);
         
@@ -568,12 +557,12 @@ mod tests {
         assert_eq!(quota.memory_used, 0);
     }
 
-    #[test]
+    #[test_case]
     fn test_user_quota_open_files() {
         let mut quota = UserQuota::new(1000);
         
         // Open files
-        for _ in 0..256 {
+        for _ in 0..quota.open_files_limit.hard {
             assert!(quota.open_file());
         }
         
@@ -585,16 +574,16 @@ mod tests {
         assert!(quota.open_file());
     }
 
-    #[test]
+    #[test_case]
     fn test_user_quota_processes() {
         let mut quota = UserQuota::new(1000);
         
         // Fork processes
-        for _ in 0..64 {
+        for _ in 0..quota.processes_limit.hard {
             assert!(quota.fork());
         }
         
-        // Should hit soft limit
+        // Should hit hard limit
         assert!(!quota.fork());
         
         // Exit some processes
@@ -602,7 +591,7 @@ mod tests {
         assert!(quota.fork());
     }
 
-    #[test]
+    #[test_case]
     fn test_watermark() {
         let mut wm = Watermark::new(50, 80, 100);
         
@@ -621,7 +610,7 @@ mod tests {
         assert!(wm.is_max());
     }
 
-    #[test]
+    #[test_case]
     fn test_watermark_percent() {
         let mut wm = Watermark::new(50, 80, 100);
         
@@ -635,21 +624,22 @@ mod tests {
         assert_eq!(wm.percent_used(), 0);
     }
 
-    #[test]
+    #[test_case]
     fn test_proc_limits() {
-        let limits = ProcLimits::default_limits();
-        
-        // Can write small file
-        assert!(limits.can_write_file(0, 100));
-        
-        // Can write up to limit
-        assert!(limits.can_write_file(0, limits.max_memory));
-        
-        // Cannot write over limit
-        assert!(!limits.can_write_file(0, limits.max_memory + 1));
+        let defaults = ProcLimits::default_limits();
+        assert!(defaults.can_write_file(0, u64::MAX));
+        assert!(!defaults.can_write_file(u64::MAX, 1));
+        assert!(defaults.can_alloc_memory(1, defaults.max_memory - 1));
+        assert!(!defaults.can_alloc_memory(defaults.max_memory, 1));
+        assert!(!defaults.can_alloc_memory(u64::MAX, 1));
+
+        let limited = ProcLimits { max_file_size: 1024, ..defaults };
+        assert!(limited.can_write_file(1000, 24));
+        assert!(!limited.can_write_file(1000, 25));
+        assert!(!limited.can_write_file(u64::MAX, 1));
     }
 
-    #[test]
+    #[test_case]
     fn test_quota_manager() {
         let manager = QuotaManager::new();
         
@@ -669,7 +659,9 @@ mod tests {
         assert!(!manager.kernel_memory_low());
         assert!(!manager.user_memory_low());
         
-        manager.set_kernel_memory(20 * 1024 * 1024);
+        assert_eq!(manager.user_quota_index(1000), idx);
+        assert_eq!(manager.user_quotas.lock().len(), 1);
+        manager.set_kernel_memory(manager.kernel_watermark().high);
         assert!(manager.kernel_memory_high());
     }
 }
