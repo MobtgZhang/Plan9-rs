@@ -50,6 +50,8 @@ pub const SYS_FORK: usize = 40;
 pub const SYS_SEMACQUIRE: usize = 41;
 pub const SYS_SEMRELEASE: usize = 42;
 pub const SYS_TSEMACQUIRE: usize = 43;
+pub const SYS_SYMLINK: usize = 46;
+pub const SYS_READLINK: usize = 47;
 pub const SYS_EXEC: usize = 1;
 pub const SYS_YIELD: usize = 33;
 pub const SYS_ALARM: usize = 34;
@@ -88,6 +90,7 @@ pub const SYS_THREADWAIT: usize = 86;
 pub const ENOENT: i64 = -12;
 pub const EINTR: i64 = -13;
 pub const EAGAIN: i64 = -14;
+pub const EBUSY: i64 = -25;
 
 /// Open mode bits (Plan 9): OREAD=0, OWRITE=1, ORDWR=2, OEXEC=3.
 pub const OREAD: u32 = 0;
@@ -99,6 +102,7 @@ pub const OEXCL: u32 = 0x1000;
 
 /// Plan 9 create-permission bit: create a directory instead of a file.
 pub const DMDIR: u32 = 0x8000_0000;
+pub const MCREATE: u32 = 0x04;
 
 /// "Leave this field unchanged" marker for `chown`.
 pub const NO_CHANGE: u32 = u32::MAX;
@@ -513,6 +517,14 @@ pub fn create_into(path: *const u8, mode: u32, perm: u32, destination: i64) -> i
 /// Remove a file (Plan 9 `remove`).
 pub fn remove(path: *const u8) -> i64 {
     unsafe { syscall1(SYS_REMOVE, path as u64) }
+}
+
+pub fn symlink(target: *const u8, path: *const u8) -> i64 {
+    unsafe { syscall2(SYS_SYMLINK, target as u64, path as u64) }
+}
+
+pub fn readlink(path: *const u8, output: &mut [u8]) -> i64 {
+    unsafe { syscall3(SYS_READLINK, path as u64, output.as_mut_ptr() as u64, output.len() as u64) }
 }
 
 /// Create a pipe with two bidirectional endpoints.

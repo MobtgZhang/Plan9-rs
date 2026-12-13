@@ -32,7 +32,28 @@ struct Header {
 
 struct RootDisk {
     unit: usize,
-    current: Option<Header>,
+    checkpoint: Checkpoint,
+}
+
+enum Checkpoint {
+    Empty,
+    Current(Header),
+    Unrecoverable,
+}
+
+enum Slot {
+    Empty,
+    Invalid,
+    Candidate(Header),
+}
+
+impl Slot {
+    fn generation(&self) -> Option<u64> {
+        match self {
+            Self::Candidate(header) => Some(header.generation),
+            _ => None,
+        }
+    }
 }
 
 static ROOT: Spinlock<Option<RootDisk>> = Spinlock::new(None);
@@ -71,10 +92,13 @@ impl<'a> Disk<'a> {
         (self.blocks_per_slot - 1).saturating_mul(BLOCK as u64).min(MAX_BYTES)
     }
 
-    fn header(&self, slot: u64, buffer: &mut [u8]) -> Result<Option<Header>> {
+    fn header(&self, slot: u64, buffer: &mut [u8]) -> Result<Slot> {
         self.read(self.slot_start(slot), buffer)?;
+        if buffer.iter().all(|byte| *byte == 0) {
+            return Ok(Slot::Empty);
+        }
         if buffer.get(..8) != Some(SLOT_MAGIC) || buffer[8..10] != MACHINE.to_le_bytes() {
-            return Ok(None);
+            return Ok(Slot::Invalid);
         }
         let generation = word(&buffer[16..24]);
         let length = word(&buffer[24..32]);
@@ -83,9 +107,9 @@ impl<'a> Disk<'a> {
         if generation == 0 || !(8..=self.limit()).contains(&length)
             || hash_bytes(HASH_SEED, &buffer[..40]) != header_hash
         {
-            return Ok(None);
+            return Ok(Slot::Invalid);
         }
-        Ok(Some(Header { slot, generation, length, hash }))
+        Ok(Slot::Candidate(Header { slot, generation, length, hash }))
     }
 }
 
@@ -298,15 +322,24 @@ pub(crate) fn recover(root: &RootFsDev) -> bool {
         if disk.read(0, &mut buffer).is_err() || buffer.get(..8) != Some(DISK_MAGIC) {
             continue;
         }
-        let mut headers = [disk.header(0, &mut buffer), disk.header(1, &mut buffer)];
-        if headers.iter().any(|header| header.is_err()) {
-            crate::serial::put_bytes(b"[rootdisk] checkpoint header read failed\n");
-        }
-        headers.sort_unstable_by_key(|header| {
-            core::cmp::Reverse(header.as_ref().ok().and_then(Option::as_ref).map(|value| value.generation))
+        let mut slots = [0, 1].map(|slot| {
+            disk.header(slot, &mut buffer).unwrap_or_else(|_| {
+                crate::serial::put_bytes(b"[rootdisk] checkpoint header read failed\n");
+                Slot::Invalid
+            })
         });
-        let mut restored = None;
-        for header in headers.into_iter().filter_map(|header| header.ok().flatten()) {
+        let blank = matches!(slots, [Slot::Empty, Slot::Empty]) && (0..2).all(|slot| {
+            disk.read(disk.slot_start(slot) + 1, &mut buffer).is_ok()
+                && buffer.iter().all(|byte| *byte == 0)
+        });
+        let mut checkpoint = if blank {
+            Checkpoint::Empty
+        } else {
+            Checkpoint::Unrecoverable
+        };
+        slots.sort_unstable_by_key(|slot| core::cmp::Reverse(slot.generation()));
+        for slot in slots {
+            let Slot::Candidate(header) = slot else { continue };
             let mut stream = Stream { first: disk.slot_start(header.slot) + 1, disk: Disk::new(unit).unwrap(),
                 offset: 0, limit: header.length, hash: HASH_SEED, buffer };
             if let Ok(nodes) = decode(&mut stream) {
@@ -314,15 +347,19 @@ pub(crate) fn recover(root: &RootFsDev) -> bool {
                     let next = nodes.iter().map(|node| node.id).max().unwrap_or(0) + 1;
                     *root.next_id.lock() = next;
                     *root.nodes.lock() = nodes;
-                    restored = Some(header);
+                    checkpoint = Checkpoint::Current(header);
                     break;
                 }
             }
             buffer = stream.buffer;
         }
-        let recovered = restored.is_some();
-        *ROOT.lock() = Some(RootDisk { unit: unit.unit, current: restored });
-        crate::serial::put_bytes(if recovered { b"[rootdisk] recovered checkpoint\n" } else { b"[rootdisk] using boot archive\n" });
+        let recovered = matches!(checkpoint, Checkpoint::Current(_));
+        crate::serial::put_bytes(match checkpoint {
+            Checkpoint::Empty => b"[rootdisk] using boot archive\n",
+            Checkpoint::Current(_) => b"[rootdisk] recovered checkpoint\n",
+            Checkpoint::Unrecoverable => b"[rootdisk] no valid checkpoint; rootsync disabled\n",
+        });
+        *ROOT.lock() = Some(RootDisk { unit: unit.unit, checkpoint });
         return recovered;
     }
     false
@@ -331,21 +368,22 @@ pub(crate) fn recover(root: &RootFsDev) -> bool {
 pub(crate) fn sync(unit: &SdUnit) -> Result<()> {
     let mut state = ROOT.lock();
     let root_disk = state.as_mut().filter(|disk| disk.unit == unit.unit).ok_or(Error::Enotsup)?;
+    let (slot, generation) = match &root_disk.checkpoint {
+        Checkpoint::Current(header) => (1 - header.slot, header.generation.checked_add(1).ok_or(Error::Enospace)?),
+        Checkpoint::Empty => (0, 1),
+        Checkpoint::Unrecoverable => return Err(Error::Eio),
+    };
     let disk = Disk::new(unit).ok_or(Error::Eio)?;
     let mut buffer = vec![0; BLOCK];
     disk.read(0, &mut buffer)?;
     if buffer.get(..8) != Some(DISK_MAGIC) {
         return Err(Error::Eio);
     }
-    let (slot, generation) = match &root_disk.current {
-        Some(header) => (1 - header.slot, header.generation.checked_add(1).ok_or(Error::Enospace)?),
-        None => (0, 1),
-    };
     let root = dev::devs().find_by_char('/').and_then(|index| dev::devs().get(index))
         .and_then(|device| device.as_any().downcast_ref::<RootFsDev>()).ok_or(Error::Enoent)?;
     let mut stream = Stream { first: disk.slot_start(slot) + 1, limit: disk.limit(), disk, buffer,
         offset: 0, hash: HASH_SEED };
     encode(&mut stream, &root.nodes.lock())?;
-    root_disk.current = Some(stream.finish(slot, generation)?);
+    root_disk.checkpoint = Checkpoint::Current(stream.finish(slot, generation)?);
     Ok(())
 }
