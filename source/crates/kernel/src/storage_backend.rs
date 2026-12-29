@@ -97,12 +97,12 @@ impl StorageBackend for AtaBackend {
         Ok(())
     }
 
-    #[cfg(target_arch = "sparc64")]
+    #[cfg(any(target_arch = "sparc64", target_arch = "powerpc"))]
     fn supports_checkpoint(&self) -> bool {
         self.block_size == 512
     }
 
-    #[cfg(target_arch = "sparc64")]
+    #[cfg(any(target_arch = "sparc64", target_arch = "powerpc"))]
     fn panic_write(&self, lba: u64, buf: &[u8]) -> SdResult<()> {
         let mut channel = self.channel.try_lock().ok_or(SdError::NotOnline)?;
         if buf.len() % self.block_size != 0 {
@@ -112,13 +112,13 @@ impl StorageBackend for AtaBackend {
         Ok(())
     }
 
-    #[cfg(target_arch = "sparc64")]
+    #[cfg(any(target_arch = "sparc64", target_arch = "powerpc"))]
     unsafe fn panic_write_page(&self, lba: u64, phys: u64) -> SdResult<()> {
         let addr = crate::vm::boot_memory_virt(phys).as_u64() as *const u8;
         self.panic_write(lba, unsafe { core::slice::from_raw_parts(addr, 4096) })
     }
 
-    #[cfg(target_arch = "sparc64")]
+    #[cfg(any(target_arch = "sparc64", target_arch = "powerpc"))]
     fn panic_flush(&self) -> SdResult<()> {
         self.flush()
     }
@@ -669,7 +669,7 @@ impl StorageBackend for NvmeBackend {
 // ============================================================================
 
 
-#[cfg(any(target_arch = "x86_64", target_arch = "sparc64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "sparc64", target_arch = "powerpc"))]
 fn probe_ata_channel(mut channel: AtaChannel, backends: &mut Vec<Arc<dyn StorageBackend>>) {
     use plan9_drivers::storage::AtaDeviceType;
 
@@ -832,6 +832,13 @@ pub fn probe_all() -> Vec<Arc<dyn StorageBackend>> {
     let mut out = Vec::new();
     #[cfg(target_arch = "sparc64")]
     probe_sabre_ata(&mut out);
+    #[cfg(target_arch = "powerpc")]
+    for base in crate::power32::ata_channels() {
+        // The loader validated the physical Mac I/O window before handoff.
+        let mut channel = unsafe { AtaChannel::macio(base) };
+        channel.disable_interrupts();
+        probe_ata_channel(channel, &mut out);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         let mut channel = AtaChannel::primary();

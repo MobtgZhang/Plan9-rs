@@ -18,7 +18,7 @@
 extern crate plan9_common;
 
 
-use crate::write_sysreg;
+use plan9_common::types::PhysAddr;
 
 /// Initial user PSTATE: EL0 with SP_EL0, all DAIF inherited cleared
 /// (interrupts enabled). Bits: [3:0]=0b0100 EL0h, [9:6]=0 DAIF clear.
@@ -70,14 +70,9 @@ pub unsafe fn build_user_frame(
 /// Never returns; the CPU leaves EL1 via `eret`.
 pub unsafe fn switch_to_user_trampoline(pml4_phys: u64, frame_ptr: u64) -> ! {
     // 1. Install the user root table.
-    write_sysreg!("TTBR0_EL1", pml4_phys);
-    super::cpu::dsb_sy();
-    // The kernel runs without ASIDs, so every root-table switch MUST be
-    // followed by a full TLB invalidate: stale entries tagged by the old
-    // root (e.g. a forked parent's stack pages) would otherwise keep
-    // translating user VAs to the *previous* process's frames.
-    super::mmu::flush_tlb();
-    super::cpu::isb();
+    // The MMU switch also invalidates translations from the previous root
+    // because each CPU reuses its ASID across processes.
+    super::mmu::switch_page_table(PhysAddr::new(pml4_phys));
 
     // 2. Load the frame contents.
     let fp = frame_ptr as *const u64;
@@ -107,17 +102,18 @@ pub unsafe fn switch_to_user_trampoline(pml4_phys: u64, frame_ptr: u64) -> ! {
 /// # Safety
 /// Never returns.
 pub unsafe fn kernel_resume_user(frame_ptr: u64, pml4_phys: u64) -> ! {
+    super::mmu::switch_page_table(PhysAddr::new(pml4_phys));
+    resume_installed_user(frame_ptr)
+}
+
+/// Restore the caller's local frame after its translation root is installed.
+///
+/// # Safety
+/// `frame_ptr` must address a complete trap frame and TTBR0 must already
+/// select the process that owns it. Interrupts must be masked.
+pub unsafe fn resume_installed_user(frame_ptr: u64) -> ! {
     unsafe extern "C" {
         fn aarch64_resume_frame(frame: u64) -> !;
     }
-    write_sysreg!("TTBR0_EL1", pml4_phys);
-    super::cpu::dsb_sy();
-    // Same constraint as `switch_to_user_trampoline`: no ASIDs means a
-    // root-table switch is only safe after a full TLB invalidate. This
-    // is the exact path a forked child takes for its first user-mode
-    // resume, where stale parent entries would redirect the child's
-    // stack writes into the parent's frames.
-    super::mmu::flush_tlb();
-    super::cpu::isb();
     aarch64_resume_frame(frame_ptr)
 }

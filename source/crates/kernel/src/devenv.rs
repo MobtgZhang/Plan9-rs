@@ -1,4 +1,4 @@
-use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 
 use crate::chan::chanflag::CRCLOSE;
 use crate::dev::{devtype, qidtype, read_bytes, Chan, Dev, DirEntry, Error, Qid};
@@ -9,7 +9,7 @@ const MAX_VALUE: usize = MAX_GROUP_BYTES / 2;
 const MAX_NAME: usize = 127;
 const DMDIR: u32 = 0x8000_0000;
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct Variable {
     id: u64,
     version: u32,
@@ -22,12 +22,12 @@ impl Variable {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct Variables {
     next_id: u64,
     version: u32,
     used: usize,
-    entries: BTreeMap<String, Variable>,
+    entries: Vec<(String, Variable)>,
 }
 
 impl Variables {
@@ -35,18 +35,25 @@ impl Variables {
         core::mem::size_of::<(String, Variable)>() + name.len() + 1
     }
 
+    fn name_index(&self, name: &str) -> Result<usize, usize> {
+        self.entries.binary_search_by(|(key, _)| key.as_str().cmp(name))
+    }
+
     fn insert(&mut self, name: &str, value: Vec<u8>, limited: bool) -> Result<Qid, Error> {
-        if self.entries.contains_key(name) {
-            return Err(Error::Eexists);
-        }
+        let index = match self.name_index(name) {
+            Ok(_) => return Err(Error::Eexists),
+            Err(index) => index,
+        };
         let charge = Self::entry_bytes(name) + value.len();
         if limited && self.used + charge > MAX_GROUP_BYTES {
             return Err(Error::Enomem);
         }
+        self.entries.try_reserve(1).map_err(|_| Error::Enomem)?;
+        let name = copy_name(name)?;
         self.next_id += 1;
         let var = Variable { id: self.next_id, version: 0, value };
         let qid = var.qid();
-        self.entries.insert(String::from(name), var);
+        self.entries.insert(index, (name, var));
         self.used += charge;
         self.version = self.version.wrapping_add(1);
         Ok(qid)
@@ -65,7 +72,7 @@ impl Variables {
     }
 
     fn variable_mut(&mut self, id: u64) -> Result<&mut Variable, Error> {
-        self.entries.values_mut().find(|var| var.id == id).ok_or(Error::Enoent)
+        self.entries.iter_mut().map(|(_, var)| var).find(|var| var.id == id).ok_or(Error::Enoent)
     }
 }
 
@@ -78,18 +85,34 @@ impl Default for EnvGroup {
     }
 }
 
+fn copy_name(name: &str) -> Result<String, Error> {
+    let mut copy = String::new();
+    copy.try_reserve_exact(name.len()).map_err(|_| Error::Enomem)?;
+    copy.push_str(name);
+    Ok(copy)
+}
+
+fn copy_value(value: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(value.len()).map_err(|_| Error::Enomem)?;
+    copy.extend_from_slice(value);
+    Ok(copy)
+}
+
 impl EnvGroup {
-    pub(crate) fn copy(group: &Self) -> Self {
-        let mut vars = group.0.lock().clone();
-        vars.version = 0;
-        for var in vars.entries.values_mut() {
-            var.version = 0;
+    pub(crate) fn try_copy(group: &Self) -> Result<Self, Error> {
+        let source = group.0.lock();
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(source.entries.len()).map_err(|_| Error::Enomem)?;
+        for (name, var) in &source.entries {
+            entries.push((copy_name(name)?, Variable { id: var.id, version: 0, value: copy_value(&var.value)? }));
         }
-        Self(Mutex::new(vars))
+        Ok(Self(Mutex::new(Variables { next_id: source.next_id, used: source.used, version: 0, entries })))
     }
 
-    pub(crate) fn set_boot_value(&self, name: &str, value: &[u8]) {
-        let _ = self.0.lock().insert(name, value.to_vec(), false);
+    pub(crate) fn set_boot_value(&self, name: &str, value: &[u8]) -> Result<(), Error> {
+        self.0.lock().insert(name, copy_value(value)?, false)?;
+        Ok(())
     }
 }
 
@@ -107,6 +130,8 @@ pub(crate) const CPU_TYPE: &[u8] = if cfg!(target_arch = "x86_64") {
     b"sparc64"
 } else if cfg!(target_arch = "powerpc64") {
     b"power64"
+} else if cfg!(target_arch = "powerpc") {
+    b"ppc32"
 } else {
     b"loongarch64"
 };
@@ -118,9 +143,9 @@ pub(crate) struct EnvDev {
 impl EnvDev {
     pub(crate) fn new(boot_arch: Option<&str>) -> Self {
         let config = Arc::new(EnvGroup::default());
-        config.set_boot_value("cputype", CPU_TYPE);
+        config.set_boot_value("cputype", CPU_TYPE).expect("set boot CPU type");
         if let Some(boot_arch) = boot_arch {
-            config.set_boot_value("bootarch", boot_arch.as_bytes());
+            config.set_boot_value("bootarch", boot_arch.as_bytes()).expect("set boot architecture");
         }
         Self { config }
     }
@@ -151,9 +176,8 @@ impl EnvDev {
 
     fn remove_variable(group: &EnvGroup, id: u64) -> Result<(), Error> {
         let mut vars = group.0.lock();
-        let name = vars.entries.iter().find(|(_, var)| var.id == id)
-            .map(|(name, _)| name.clone()).ok_or(Error::Enoent)?;
-        let var = vars.entries.remove(&name).ok_or(Error::Enoent)?;
+        let index = vars.entries.iter().position(|(_, var)| var.id == id).ok_or(Error::Enoent)?;
+        let (name, var) = vars.entries.remove(index);
         vars.used -= Variables::entry_bytes(&name) + var.value.len();
         vars.version = vars.version.wrapping_add(1);
         Ok(())
@@ -180,8 +204,8 @@ impl Dev for EnvDev {
         }
         let group = Self::group(channel)?;
         let vars = group.0.lock();
-        let var = vars.entries.get(name).ok_or(Error::Enoent)?;
-        channel.qid = var.qid();
+        let index = vars.name_index(name).map_err(|_| Error::Enoent)?;
+        channel.qid = vars.entries[index].1.qid();
         Ok(Some(channel.qid))
     }
 
@@ -239,13 +263,14 @@ impl Dev for EnvDev {
         let vars = group.0.lock();
         if channel.qid.path == 0 {
             let mut names = String::new();
-            for name in vars.entries.keys() {
+            for (name, _) in &vars.entries {
+                names.try_reserve(name.len() + 1).map_err(|_| Error::Enomem)?;
                 names.push_str(name);
                 names.push('\n');
             }
             return Ok(read_bytes(names.as_bytes(), buf, offset));
         }
-        let var = vars.entries.values().find(|var| var.id == channel.qid.path).ok_or(Error::Enoent)?;
+        let var = vars.entries.iter().map(|(_, var)| var).find(|var| var.id == channel.qid.path).ok_or(Error::Enoent)?;
         Ok(read_bytes(&var.value, buf, offset))
     }
 
@@ -296,13 +321,13 @@ impl Dev for EnvDev {
         let vars = group.0.lock();
         let (name, length, mode) = if channel.qid.path == 0 {
             channel.qid.vers = vars.version;
-            (b"env".to_vec(), 0, DMDIR | 0o775)
+            (copy_value(b"env")?, 0, DMDIR | 0o775)
         } else {
             let (name, var) = vars.entries.iter().find(|(_, var)| var.id == channel.qid.path)
                 .ok_or(Error::Enoent)?;
             channel.qid = var.qid();
             let mode = if Self::is_current_group(&group) { 0o666 } else { 0o664 };
-            (name.as_bytes().to_vec(), var.value.len() as u64, mode)
+            (copy_value(name.as_bytes())?, var.value.len() as u64, mode)
         };
         Ok(DirEntry {
             dev: channel.dev, qid: channel.qid, mode, atime: 0, mtime: 0,

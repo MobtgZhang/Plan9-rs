@@ -26,10 +26,17 @@ const MAX_CONVERSATIONS: usize = 64;
 const MAX_USER_CONVERSATIONS: usize = 16;
 const TCP_BUFFER: usize = 8192;
 const PACKET_BUFFER: usize = 4096;
+const MAX_SOCKET_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+const MAX_USER_SOCKET_BUFFER_BYTES: usize = 128 * 1024;
 const PACKET_SLOTS: usize = 8;
+const MAX_PACKET_QUEUE_BYTES: usize = 1024 * 1024;
+const MAX_USER_PACKET_QUEUE_BYTES: usize = 128 * 1024;
+const DATAGRAM_QUEUE_BYTES: usize = PACKET_SLOTS * PACKET_BUFFER;
+const IPMUX_ADDRESS_BYTES: usize = 16;
 const CLOSE_TIMEOUT: u64 = 10_000;
 pub const IO_TIMEOUT: u64 = 5_000;
 const UDP_HEADER: usize = 52;
+pub(crate) const MAX_DATAGRAM_IO: usize = PACKET_BUFFER + UDP_HEADER;
 const GRE_PROTOCOL: IpProtocol = IpProtocol::Unknown(47);
 pub const LOOPBACK: usize = 1;
 
@@ -73,14 +80,19 @@ pub fn init() {
         local,
         conversations: Vec::new(),
         conversations_refused: 0,
+        socket_buffers_refused: 0,
+        packet_queues_refused: 0,
         next_id: 0,
         next_port: 49152 + (plan9_arch::hal::timer::counter() % 16384) as u16,
+        next_tcp_connect: 0,
         stats: [Traffic::default(); 8],
         next_spi: 256,
         next_generation: (plan9_arch::hal::timer::counter() as u32).clamp(1, u32::MAX - 1),
         forwarding: false,
         forwarded: 0,
         transit: VecDeque::new(),
+        transit_refused: 0,
+        transit_expired: 0,
         last_forward_error: None,
     });
     poll();
@@ -100,7 +112,6 @@ pub fn with_network<T>(
     let mut slot = NETWORK.lock();
     let network = slot.as_mut().ok_or(Error::Eio)?;
     network.poll();
-    network.reap();
     operation(network)
 }
 
@@ -388,12 +399,7 @@ impl Medium {
         }
         let Some((index, _)) = chosen else { return false; };
         let queue = &mut conversations[index].packets;
-        if queue.len() < PACKET_SLOTS {
-            let mut message = Vec::with_capacity(16 + usize::from(packet.total_len()));
-            message.extend_from_slice(&address.to_ipv6_mapped().octets());
-            message.extend_from_slice(&bytes[..usize::from(packet.total_len())]);
-            queue.push_back(message);
-        }
+        enqueue_packet(queue, &address.to_ipv6_mapped().octets(), &bytes[..usize::from(packet.total_len())]);
         true
     }
 
@@ -467,6 +473,25 @@ pub enum Protocol {
     Esp,
 }
 
+impl Protocol {
+    fn socket_buffer_bytes(self) -> usize {
+        match self {
+            Self::Tcp => 2 * TCP_BUFFER,
+            Self::Ipmux => 0,
+            _ => 2 * PACKET_BUFFER,
+        }
+    }
+
+    fn packet_queue_bytes(self) -> usize {
+        match self {
+            Self::Udp => DATAGRAM_QUEUE_BYTES,
+            Self::Rudp => DATAGRAM_QUEUE_BYTES + rudp::MAX_PAYLOAD,
+            Self::Ipmux => PACKET_SLOTS * (PACKET_BUFFER + IPMUX_ADDRESS_BYTES),
+            _ => 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Binding {
     handle: SocketHandle,
@@ -493,6 +518,36 @@ struct Conversation {
     rudp: Option<rudp::Flow>,
     esp: Option<esp::Association>,
     owner: u32,
+    tcp_connect: Option<u64>,
+}
+
+impl Conversation {
+    fn packet_queue_bytes(&self) -> usize {
+        let queued = match self.protocol {
+            Protocol::Udp => self.binding.is_some_and(|binding| binding.announced && !binding.udp_headers)
+                || self.udp_parent.is_some(),
+            Protocol::Rudp => self.binding.is_some(),
+            Protocol::Ipmux => self.filter.is_some(),
+            _ => false,
+        };
+        if queued { self.protocol.packet_queue_bytes() } else { 0 }
+    }
+}
+
+fn enqueue_packet(queue: &mut VecDeque<Vec<u8>>, prefix: &[u8], bytes: &[u8]) -> bool {
+    if bytes.len() > PACKET_BUFFER || queue.len() >= PACKET_SLOTS
+        || queue.try_reserve_exact(1).is_err()
+    {
+        return false;
+    }
+    let mut packet = Vec::new();
+    if packet.try_reserve_exact(prefix.len() + bytes.len()).is_err() {
+        return false;
+    }
+    packet.extend_from_slice(prefix);
+    packet.extend_from_slice(bytes);
+    queue.push_back(packet);
+    true
 }
 
 struct Datagram {
@@ -528,14 +583,19 @@ pub struct Network {
     local: Medium,
     conversations: Vec<Conversation>,
     conversations_refused: u64,
+    socket_buffers_refused: u64,
+    packet_queues_refused: u64,
     next_id: u32,
     next_port: u16,
+    next_tcp_connect: u64,
     stats: [Traffic; 8],
     next_spi: u32,
     next_generation: u32,
     forwarding: bool,
     forwarded: u64,
     transit: VecDeque<Transit>,
+    transit_refused: u64,
+    transit_expired: u64,
     last_forward_error: Option<Instant>,
 }
 
@@ -550,6 +610,7 @@ struct Transit {
 }
 
 const TRANSIT_LIMIT: usize = 32;
+const TRANSIT_BYTES: usize = TRANSIT_LIMIT * 1500;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TransitKind {
@@ -560,6 +621,7 @@ enum TransitKind {
 
 impl Network {
     fn poll(&mut self) {
+        self.reap();
         let time = timestamp();
         let mut packets = Vec::new();
         for (index, ethernet) in self.ethernet.iter_mut().enumerate() {
@@ -596,15 +658,14 @@ impl Network {
                     if conversation.rudp.is_none() {
                         let generation = take_generation(&mut self.next_generation);
                         let mut flow = rudp::Flow::new(message.destination, message.source, binding.interface, generation);
-                        if flow.receive(&message, true) {
+                        if flow.receive(&message, |payload| enqueue_packet(&mut conversation.packets, &[], payload)) {
                             conversation.rudp = Some(flow);
-                            conversation.packets.push_back(message.payload.to_vec());
                         }
                     } else if let Some(flow) = conversation.rudp.as_mut() {
                         if !flow.closed && flow.interface == binding.interface && flow.local == message.destination
-                            && flow.peer == message.source && flow.receive(&message, conversation.packets.len() < PACKET_SLOTS)
+                            && flow.peer == message.source
                         {
-                            conversation.packets.push_back(message.payload.to_vec());
+                            flow.receive(&message, |payload| enqueue_packet(&mut conversation.packets, &[], payload));
                         }
                     }
                 }
@@ -624,10 +685,19 @@ impl Network {
     }
 
     pub fn interface_stats(&self) -> String {
+        let owner = Self::current_owner();
+        let (socket_bytes, user_socket_bytes) = self.socket_buffer_usage(owner);
+        let (packet_bytes, user_packet_bytes) = self.packet_queue_usage(owner);
         format!(
-            "Forwarding: {}\nDefaultTTL: 64\nForwDatagrams: {}\nConversations: {}\nConversationLimit: {}\nUserConversationLimit: {}\nConversationsRefused: {}\n",
+            "Forwarding: {}\nDefaultTTL: 64\nForwDatagrams: {}\nConversations: {}\nConversationLimit: {}\nUserConversationLimit: {}\nConversationsRefused: {}\nTransitPackets: {}\nTransitBytes: {}\nTransitByteLimit: {}\nTransitRefused: {}\nTransitExpired: {}\nSocketBufferBytes: {}\nSocketBufferLimit: {}\nUserSocketBufferBytes: {}\nUserSocketBufferLimit: {}\nSocketBuffersRefused: {}\nPacketQueueBytes: {}\nPacketQueueLimit: {}\nUserPacketQueueBytes: {}\nUserPacketQueueLimit: {}\nPacketQueuesRefused: {}\n",
             u8::from(self.forwarding), self.forwarded, self.conversations.len(),
             MAX_CONVERSATIONS, MAX_USER_CONVERSATIONS, self.conversations_refused,
+            self.transit.len(), self.transit_bytes(), TRANSIT_BYTES,
+            self.transit_refused, self.transit_expired,
+            socket_bytes, MAX_SOCKET_BUFFER_BYTES, user_socket_bytes, MAX_USER_SOCKET_BUFFER_BYTES,
+            self.socket_buffers_refused,
+            packet_bytes, MAX_PACKET_QUEUE_BYTES, user_packet_bytes, MAX_USER_PACKET_QUEUE_BYTES,
+            self.packet_queues_refused,
         )
     }
 
@@ -755,19 +825,34 @@ impl Network {
         self.queue_transit(interface, next_hop, source.into(), bytes, TransitKind::ForwardingError, time);
     }
 
-    fn queue_transit(&mut self, interface: usize, next_hop: IpAddress, source: IpAddress, bytes: Vec<u8>, kind: TransitKind, time: Instant) {
-        if self.transit.len() >= TRANSIT_LIMIT { return; }
+    fn transit_bytes(&self) -> usize {
+        self.transit.iter().map(|packet| packet.bytes.len()).sum()
+    }
+
+    fn queue_transit(&mut self, interface: usize, next_hop: IpAddress, source: IpAddress, bytes: Vec<u8>, kind: TransitKind, time: Instant) -> bool {
+        if self.transit.len() >= TRANSIT_LIMIT
+            || bytes.len() > TRANSIT_BYTES - self.transit_bytes()
+            || self.transit.try_reserve(1).is_err()
+        {
+            self.transit_refused = self.transit_refused.saturating_add(1);
+            return false;
+        }
         self.transit.push_back(Transit {
             interface, next_hop, source, bytes, kind, probe: time,
             expires: time + smoltcp::time::Duration::from_secs(3),
         });
+        true
     }
 
     fn poll_transit(&mut self, time: Instant) {
         for _ in 0..self.transit.len() {
             let Some(mut packet) = self.transit.pop_front() else { break; };
             let medium = &mut self.ethernet[packet.interface];
-            if !medium.enabled || time >= packet.expires { continue; }
+            if time >= packet.expires {
+                self.transit_expired = self.transit_expired.saturating_add(1);
+                continue;
+            }
+            if !medium.enabled { continue; }
             match medium.link.forward_ip(packet.next_hop, &packet.bytes, time) {
                 Some(true) => {
                     if packet.kind == TransitKind::Forwarded {
@@ -819,8 +904,11 @@ impl Network {
                         })
                     }).unwrap_or(index);
                     let queue = &mut conversations[peer].datagrams;
-                    if queue.len() < PACKET_SLOTS {
-                        queue.push_back(Datagram { interface: binding.interface, remote: metadata.endpoint, local: destination, data: packet.to_vec() });
+                    if queue.len() < PACKET_SLOTS && queue.try_reserve_exact(1).is_ok() {
+                        let mut data = Vec::new();
+                        if data.try_reserve_exact(packet.len()).is_err() { continue; }
+                        data.extend_from_slice(packet);
+                        queue.push_back(Datagram { interface: binding.interface, remote: metadata.endpoint, local: destination, data });
                     }
                 }
             }
@@ -915,8 +1003,59 @@ impl Network {
         }
     }
 
+    fn current_owner() -> u32 {
+        crate::proc::curproc().map_or(0, |process| process.uid)
+    }
+
+    fn socket_buffer_usage(&self, owner: u32) -> (usize, usize) {
+        let mut total = 0;
+        let mut user = 0;
+        for conversation in self.conversations.iter().filter(|conv| conv.udp_parent.is_none()) {
+            let sockets = usize::from(conversation.binding.is_some()) + conversation.listeners.len();
+            let bytes = sockets * conversation.protocol.socket_buffer_bytes();
+            total += bytes;
+            if conversation.owner == owner {
+                user += bytes;
+            }
+        }
+        (total, user)
+    }
+
+    fn require_socket_buffers(&mut self, owner: u32, protocol: Protocol, sockets: usize) -> Result<(), Error> {
+        let (total, user) = self.socket_buffer_usage(owner);
+        let bytes = sockets * protocol.socket_buffer_bytes();
+        if total + bytes > MAX_SOCKET_BUFFER_BYTES || (owner != 0 && user + bytes > MAX_USER_SOCKET_BUFFER_BYTES) {
+            self.socket_buffers_refused = self.socket_buffers_refused.saturating_add(1);
+            return Err(Error::Enospace);
+        }
+        Ok(())
+    }
+
+    fn packet_queue_usage(&self, owner: u32) -> (usize, usize) {
+        let mut total = 0;
+        let mut user = 0;
+        for conversation in &self.conversations {
+            let bytes = conversation.packet_queue_bytes();
+            total += bytes;
+            if conversation.owner == owner {
+                user += bytes;
+            }
+        }
+        (total, user)
+    }
+
+    fn require_packet_queue(&mut self, owner: u32, protocol: Protocol) -> Result<(), Error> {
+        let (total, user) = self.packet_queue_usage(owner);
+        let bytes = protocol.packet_queue_bytes();
+        if total + bytes > MAX_PACKET_QUEUE_BYTES || (owner != 0 && user + bytes > MAX_USER_PACKET_QUEUE_BYTES) {
+            self.packet_queues_refused = self.packet_queues_refused.saturating_add(1);
+            return Err(Error::Enospace);
+        }
+        Ok(())
+    }
+
     pub fn allocate(&mut self, protocol: Protocol) -> Result<(u32, Arc<()>), Error> {
-        let owner = crate::proc::curproc().map_or(0, |process| process.uid);
+        let owner = Self::current_owner();
         if self.conversations.len() >= MAX_CONVERSATIONS
             || (owner != 0 && self.conversations.iter().filter(|conv| conv.owner == owner).count() >= MAX_USER_CONVERSATIONS)
         {
@@ -924,9 +1063,9 @@ impl Network {
             return Err(Error::Enospace);
         }
         self.conversations.try_reserve(1).map_err(|_| Error::Enomem)?;
+        let reference = Arc::try_new(()).map_err(|_| Error::Enomem)?;
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or(Error::Enospace)?;
-        let reference = Arc::new(());
         self.conversations.push(Conversation {
             id,
             protocol,
@@ -943,6 +1082,7 @@ impl Network {
             rudp: None,
             esp: None,
             owner,
+            tcp_connect: None,
         });
         Ok((id, reference))
     }
@@ -1103,6 +1243,13 @@ impl Network {
             return Err(Error::Eexists);
         }
 
+        let owner = self.conversations[index].owner;
+        self.require_socket_buffers(owner, protocol, 1 + additional.len())?;
+        if protocol == Protocol::Rudp || (protocol == Protocol::Udp && remote.is_none()) {
+            self.require_packet_queue(owner, protocol)?;
+        }
+        let mut listeners: Vec<Binding> = Vec::new();
+        listeners.try_reserve_exact(additional.len()).map_err(|_| Error::Enomem)?;
         let medium = self.medium(interface)?;
         let handle = medium.add_socket(protocol);
         let result = match (protocol, remote) {
@@ -1146,7 +1293,6 @@ impl Network {
             announced: remote.is_none(),
             udp_headers: false,
         };
-        let mut listeners: Vec<Binding> = Vec::new();
         for candidate in additional {
             let medium = self.medium(candidate)?;
             let handle = medium.add_socket(protocol);
@@ -1187,9 +1333,12 @@ impl Network {
             return Err(Error::Einval);
         }
         if self.udp_children(index) { return Err(Error::Eexists); }
+        if !enabled && binding.udp_headers {
+            self.require_packet_queue(self.conversations[index].owner, Protocol::Udp)?;
+        }
         self.conversations[index].binding = Some(Binding { udp_headers: enabled, ..binding });
         for listener in &mut self.conversations[index].listeners { listener.udp_headers = enabled; }
-        self.conversations[index].datagrams.clear();
+        self.conversations[index].datagrams = VecDeque::new();
         Ok(())
     }
 
@@ -1210,10 +1359,12 @@ impl Network {
         let (interface, remote, local) = (first.interface, first.remote, first.local);
         let binding = self.conversations[index].binding.iter().chain(&self.conversations[index].listeners)
             .find(|binding| binding.interface == interface).copied().ok_or(Error::Eio)?;
+        self.require_packet_queue(Self::current_owner(), Protocol::Udp)?;
         let parent = self.reference(Protocol::Udp, id)?;
+        let mut matched = VecDeque::new();
+        matched.try_reserve_exact(self.conversations[index].datagrams.len()).map_err(|_| Error::Enomem)?;
         let accepted = self.allocate(Protocol::Udp)?;
         let child = self.index(Protocol::Udp, accepted.0)?;
-        let mut matched = VecDeque::new();
         let queue = &mut self.conversations[index].datagrams;
         for _ in 0..queue.len() {
             let packet = queue.pop_front().ok_or(Error::Eio)?;
@@ -1291,6 +1442,38 @@ impl Network {
         }
     }
 
+    pub fn start_tcp_connect(&mut self, id: u32, local: IpListenEndpoint, remote: IpEndpoint) -> Result<Option<u64>, Error> {
+        let index = self.index(Protocol::Tcp, id)?;
+        let ticket = self.next_tcp_connect;
+        let next = ticket.checked_add(1).ok_or(Error::Enospace)?;
+        if !self.start(Protocol::Tcp, id, local, Some(remote))? {
+            return Ok(None);
+        }
+        self.next_tcp_connect = next;
+        self.conversations[index].tcp_connect = Some(ticket);
+        Ok(Some(ticket))
+    }
+
+    pub fn poll_tcp_connect(&mut self, id: u32, ticket: u64) -> Result<Option<()>, Error> {
+        let index = self.index(Protocol::Tcp, id)?;
+        if self.conversations[index].tcp_connect != Some(ticket) {
+            return Err(Error::Eclosed);
+        }
+        let result = self.connected(id)?;
+        if result.is_some() {
+            self.conversations[index].tcp_connect = None;
+        }
+        Ok(result)
+    }
+
+    pub fn cancel_tcp_connect(&mut self, id: u32, ticket: u64) {
+        if let Ok(index) = self.live_index(Protocol::Tcp, id) {
+            if self.conversations[index].tcp_connect == Some(ticket) {
+                let _ = self.hangup_at(index);
+            }
+        }
+    }
+
     pub fn accept(&mut self, protocol: Protocol, id: u32) -> Result<Option<(u32, Arc<()>)>, Error> {
         if protocol == Protocol::Udp { return self.accept_udp(id); }
         let index = self.index(Protocol::Tcp, id)?;
@@ -1317,6 +1500,7 @@ impl Network {
         let Some((slot, binding, local, remote)) = connection else {
             return Ok(None);
         };
+        self.require_socket_buffers(Self::current_owner(), Protocol::Tcp, 1)?;
         let accepted = self.allocate(Protocol::Tcp)?;
         let medium = self.medium(binding.interface)?;
         let listener = medium.add_socket(Protocol::Tcp);
@@ -1347,10 +1531,15 @@ impl Network {
 
     pub fn hangup(&mut self, protocol: Protocol, id: u32) -> Result<(), Error> {
         let index = self.index(protocol, id)?;
+        self.hangup_at(index)
+    }
+
+    fn hangup_at(&mut self, index: usize) -> Result<(), Error> {
+        let protocol = self.conversations[index].protocol;
         self.finish_rudp(index);
         self.conversations[index].filter = None;
         self.conversations[index].esp = None;
-        self.conversations[index].packets.clear();
+        self.conversations[index].packets = VecDeque::new();
         if let Some(binding) = self.conversations[index].binding {
             if protocol == Protocol::Udp && binding.announced && self.udp_children(index) { return Err(Error::Eexists); }
         }
@@ -1369,8 +1558,9 @@ impl Network {
         for listener in core::mem::take(&mut self.conversations[index].listeners) {
             self.medium_even_disabled(listener.interface).ok_or(Error::Eio)?.sockets.remove(listener.handle);
         }
-        self.conversations[index].datagrams.clear();
+        self.conversations[index].datagrams = VecDeque::new();
         self.conversations[index].reserved = None;
+        self.conversations[index].tcp_connect = None;
         Ok(())
     }
 
@@ -1523,7 +1713,7 @@ impl Network {
             let index = self.index(protocol, id)?;
             let Some(flow) = self.conversations[index].rudp.as_mut() else { return Err(Error::Eclosed); };
             if flow.closed { return Err(Error::Eclosed); }
-            return Ok(flow.queue(buffer, timestamp()).then_some(buffer.len()));
+            return flow.queue(buffer, timestamp()).map(|queued| queued.then_some(buffer.len())).map_err(|_| Error::Enomem);
         }
         if protocol == Protocol::Ipmux {
             self.index(protocol, id)?;
@@ -1706,9 +1896,9 @@ impl Network {
 
     pub fn connect_filter(&mut self, id: u32, expression: &str) -> Result<(), Error> {
         let index = self.index(Protocol::Ipmux, id)?;
-        let conversation = &mut self.conversations[index];
-        if conversation.filter.is_some() { return Err(Error::Eexists); }
-        conversation.filter = Some(Filter::parse(expression)?);
+        if self.conversations[index].filter.is_some() { return Err(Error::Eexists); }
+        self.require_packet_queue(self.conversations[index].owner, Protocol::Ipmux)?;
+        self.conversations[index].filter = Some(Filter::parse(expression)?);
         Ok(())
     }
 
@@ -1745,6 +1935,7 @@ impl Network {
                 spi
             }
         };
+        self.require_socket_buffers(self.conversations[index].owner, Protocol::Esp, 1)?;
         let handle = self.medium(interface)?.add_socket(Protocol::Esp);
         let conversation = &mut self.conversations[index];
         conversation.binding = Some(Binding {
@@ -1898,15 +2089,14 @@ impl Network {
             return self.medium(interface)?.send_raw(buffer);
         }
         let (interface, next_hop, source) = self.transit_route(destination, time).ok_or(Error::Enoent)?;
-        if self.transit.len() >= TRANSIT_LIMIT {
-            return Ok(None);
-        }
-        let mut bytes = buffer.to_vec();
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(buffer.len()).map_err(|_| Error::Enomem)?;
+        bytes.extend_from_slice(buffer);
         if address.is_ipv4() {
             Ipv4Packet::new_unchecked(bytes.as_mut_slice()).fill_checksum();
         }
-        self.queue_transit(interface, next_hop, source, bytes, TransitKind::RawOutput, time);
-        Ok(Some(buffer.len()))
+        let queued = self.queue_transit(interface, next_hop, source, bytes, TransitKind::RawOutput, time);
+        Ok(queued.then_some(buffer.len()))
     }
 
     pub fn set_neighbor(&mut self, ip: Ipv4Addr, mac: [u8; 6]) -> Result<(), Error> {
@@ -1947,6 +2137,9 @@ impl Network {
             medium.dns.fill(None);
             medium.dhcp = enabled.then(|| medium.sockets.add(dhcpv4::Socket::new()));
             medium.enabled = enabled;
+            if !enabled {
+                self.transit.retain(|packet| nic_interface(packet.interface) != interface);
+            }
         }
         Ok(())
     }

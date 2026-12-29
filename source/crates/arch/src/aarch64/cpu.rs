@@ -12,6 +12,11 @@ pub fn current_el() -> u32 {
     ((el >> 2) & 0x3) as u32
 }
 
+/// Logical CPU index on QEMU virt with a GICv2 and one affinity cluster.
+pub fn cpu_id() -> usize {
+    (crate::read_sysreg!("MPIDR_EL1") & 0xff) as usize
+}
+
 // ============================================================================
 // Interrupt control (DAIF flag)
 // ============================================================================

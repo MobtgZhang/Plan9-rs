@@ -8,7 +8,7 @@
 #![cfg_attr(test, test_runner(crate::tests::run))]
 #![cfg_attr(test, reexport_test_harness_main = "kernel_test_main")]
 #![allow(dead_code)]
-#![cfg_attr(any(target_arch = "mips64", target_arch = "sparc64"), feature(asm_experimental_arch))]
+#![cfg_attr(any(target_arch = "mips64", target_arch = "powerpc", target_arch = "sparc64"), feature(asm_experimental_arch))]
 
 extern crate alloc;
 
@@ -19,6 +19,11 @@ core::arch::global_asm!(include_str!("arch/x86/boot.S"));
 mod ia32;
 #[cfg(target_arch = "mips64")]
 core::arch::global_asm!(include_str!("arch/mips64/boot.S"));
+#[cfg(target_arch = "powerpc")]
+core::arch::global_asm!(include_str!("arch/power32/boot.S"));
+#[cfg(target_arch = "powerpc")]
+#[path = "arch/power32/mod.rs"]
+mod power32;
 #[cfg(target_arch = "powerpc64")]
 core::arch::global_asm!(include_str!("arch/power64/boot.S"));
 #[cfg(target_arch = "powerpc64")]
@@ -125,6 +130,7 @@ pub mod vga_ega;
 pub mod gpu;
 
 // System
+mod atomic;
 pub mod kmesg;
 pub mod profiler;
 pub mod syscall_trace;
@@ -168,9 +174,9 @@ pub const USER_BASE: u64 = 0xFFFF_8000_4000_0000;
 pub const USER_BASE: u64 = 0x0000_0080_0000_0000;
 #[cfg(not(any(target_arch = "aarch64", target_arch = "loongarch64")))]
 pub const USER_BASE: u64 = 0x0000_0000_4000_0000;
-#[cfg(any(target_arch = "mips64", target_arch = "x86", target_arch = "powerpc64", target_arch = "sparc64"))]
+#[cfg(any(target_arch = "mips64", target_arch = "x86", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
 pub const USER_ELF_BIAS: u64 = 0;
-#[cfg(not(any(target_arch = "mips64", target_arch = "x86", target_arch = "powerpc64", target_arch = "sparc64")))]
+#[cfg(not(any(target_arch = "mips64", target_arch = "x86", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
 pub const USER_ELF_BIAS: u64 = USER_BASE;
 pub const KERNEL_BASE: u64 = 0xFFFF_8000_0000_0000;
 

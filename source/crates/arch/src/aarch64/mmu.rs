@@ -38,7 +38,10 @@ pub fn kernel_root_table() -> PhysAddr {
 /// physical address of the new L0 table.
 #[inline]
 pub fn cr3_write(pml4_phys: PhysAddr) {
-    write_sysreg!("TTBR0_EL1", pml4_phys.as_u64());
+    // TCR_EL1.A1 and AS are clear, so TTBR0 supplies the 8-bit ASID.
+    // Distinct CPU ASIDs avoid aliasing user VAs on a shared TLB.
+    let asid = (super::cpu::cpu_id() as u64 + 1) & 0xff;
+    write_sysreg!("TTBR0_EL1", pml4_phys.as_u64() | (asid << 48));
     super::cpu::dsb_sy();
     super::cpu::isb();
 }
@@ -46,22 +49,22 @@ pub fn cr3_write(pml4_phys: PhysAddr) {
 /// Alias kept for `sched.rs` compatibility: switch to the address space
 /// whose root table is at `pml4_phys`.
 ///
-/// The kernel does not tag translations with ASIDs, so reusing a VA range
-/// for a new process would still hit stale entries installed while the
-/// previous mapping was resident — the new process's stores then land in
-/// freed physical frames and the old data comes back on later reads.
-/// Every switch therefore must flush the TLB, not just load TTBR0.
+/// The ASID distinguishes CPUs. A CPU reuses its ASID across address
+/// spaces, so each switch flushes the previous process's translations.
 #[inline]
 pub fn switch_page_table(pml4_phys: PhysAddr) {
-    flush_tlb();
     cr3_write(pml4_phys);
+    // Only this CPU changed its root. Mapping edits still broadcast
+    // invalidations, since multiple CPUs can run in a shared address space.
+    unsafe {
+        core::arch::asm!("tlbi vmalle1", "dsb nsh", "isb", options(nostack));
+    }
 }
 
 /// Switch with a full TLB flush (used when address spaces are torn down).
 #[inline]
 pub fn switch_page_table_safe(pml4_phys: PhysAddr) {
-    flush_tlb();
-    cr3_write(pml4_phys);
+    switch_page_table(pml4_phys);
 }
 
 // ============================================================================

@@ -6,7 +6,9 @@
 //! ## Reference
 //! - Plan 9: `/sys/src/9/port/devwd.c`, `/sys/src/9/pc/x86watchdog.c`
 
-use core::sync::atomic::{ AtomicBool, AtomicU64, Ordering };use alloc::boxed::Box;
+use alloc::boxed::Box;
+use core::sync::atomic::{AtomicBool, Ordering};
+use crate::atomic::AtomicU64;
 // use alloc::format;
 
 use crate::dev::{Chan, Qid, Error, devtype, qidtype, Dev, DirEntry};

@@ -50,7 +50,9 @@ pub const RAM_PHYS_BASE: u64 = 0x8000_0000;
 pub const KERNEL_PHYS_BASE: u64 = 0x8100_0000;
 
 /// GiB of RAM identity-mapped at boot (supervisor only).
-pub const IDENTITY_GIB: u64 = 4;
+pub const IDENTITY_GIB: u64 = 8;
+/// Exclusive physical limit of the identity and direct maps.
+pub const MAPPED_PHYS_END: u64 = RAM_PHYS_BASE + (IDENTITY_GIB << 30);
 
 // ============================================================================
 // Frame-allocator hook (kernel registers its allocator at boot)
@@ -154,20 +156,13 @@ pub fn early_init() {
 ///
 /// Early page tables come from static storage (no allocator yet).
 pub fn paging_init() {
-    // ---- Direct-map window (high half) --------------------------------
-    // VA = PHYS_MEMORY_VIRT + phys. Each 1 GiB region needs its own PMD
-    // table of 2 MiB block entries; 4 regions share one static PMD table
-    // only if they have the same PGD index — they don't, so use one PMD
-    // table per region by packing 2 MiB blocks for the first 1 GiB and
-    // PGD-level 1 GiB blocks are NOT possible below PMD (Sv39 PGD block
-    // entries are legal: R/W/X leaf at PGD level is a 1 GiB page).
     unsafe {
         let root = &raw mut BOOT_ROOT;
         // Identity blocks: 1 GiB leaf entries at the PGD level.
         // Sv39 leaf PTE = (PA >> 12) << 10 | flags. For a valid 1 GiB
         // leaf, PTE bits [27:10] (PPN[17:0]) must be zero, i.e. the PA
         // must be 1 GiB aligned — true for RAM_PHYS_BASE + i << 30.
-        for i in 0..(IDENTITY_GIB as u64) {
+        for i in 0..IDENTITY_GIB {
             let va = RAM_PHYS_BASE + (i << 30);
             let vi = paging::PageTableIndices::from_virt(
                 plan9_common::types::VirtAddr::new(va),
@@ -180,7 +175,7 @@ pub fn paging_init() {
                 ((pa >> 12) << 10) | (flags.bits() & 0x3FF);
         }
         // Direct-map blocks: PHYS_MEMORY_VIRT + i GiB → PA i GiB.
-        for i in 0..(IDENTITY_GIB as u64) {
+        for i in 0..(MAPPED_PHYS_END >> 30) {
             let va = paging::PHYS_MEMORY_VIRT + (i << 30);
             let vi = paging::PageTableIndices::from_virt(
                 plan9_common::types::VirtAddr::new(va),

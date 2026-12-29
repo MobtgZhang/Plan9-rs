@@ -7,39 +7,37 @@ use crate::plan9_common::sync::Spinlock;
 mod mux;
 mod cache;
 mod budget;
+mod wire;
 
 use cache::{CacheKey, CacheMutation, ReadCache};
 
-const TVERSION: u8 = 100;
-const TAUTH: u8 = 102;
-const TATTACH: u8 = 104;
-const RERROR: u8 = 107;
-const TFLUSH: u8 = 108;
-const RFLUSH: u8 = 109;
-const TWALK: u8 = 110;
-const TOPEN: u8 = 112;
-const TCREATE: u8 = 114;
-const TREAD: u8 = 116;
-const TWRITE: u8 = 118;
-const TCLUNK: u8 = 120;
-const TREMOVE: u8 = 122;
-const TSTAT: u8 = 124;
-const TWSTAT: u8 = 126;
-const NOTAG: u16 = u16::MAX;
-const NOFID: u32 = u32::MAX;
-const IOHDRSZ: u32 = 24;
-const MSIZE: u32 = 8192 + IOHDRSZ;
-const VERSION9P: &[u8] = b"9P2000";
+use wire::*;
 
 type Transport = dyn crate::proc::Chan;
 
-static BACKGROUND: Spinlock<Vec<Arc<Session>>> = Spinlock::new(Vec::new());
+enum Background {
+    Session(Arc<Session>),
+    Version { state: Arc<MountState>, stream: StreamType, file: Box<Transport> },
+}
+
+// Pollers acquire BACKGROUND before taking a version or mux lock.
+static BACKGROUND: Spinlock<Vec<Background>> = Spinlock::new(Vec::new());
 
 pub(crate) fn poll_background() {
-    BACKGROUND.lock().retain(|session| {
-        let mut mux = session.state.mux.lock();
-        session.poll_mux(&mut mux);
-        mux.has_background()
+    BACKGROUND.lock().retain_mut(|operation| match operation {
+        Background::Session(session) => {
+            let mut mux = session.state.mux.lock();
+            session.poll_mux(&mut mux);
+            mux.has_background()
+        }
+        Background::Version { state, stream, file } => {
+            let stream = match *stream {
+                StreamType::Tcp(id) => mux::Stream::Tcp(id),
+                StreamType::Pipe => mux::Stream::Pipe(file.as_mut()),
+                StreamType::Serial => unreachable!(),
+            };
+            matches!(state.poll_version(&mut state.version.lock(), stream), Ok(None))
+        }
     });
 }
 
@@ -73,18 +71,22 @@ impl MountState {
 
     fn negotiate_mux(&self, stream: mux::Stream<'_>, offer: VersionOffer<'_>, uid: u32) -> Result<Option<u32>, Error> {
         let mut version = self.version.lock();
-        let mut mux = self.mux.lock();
-        let offered_size = match &*version {
-            Version::Ready(msize) => return Ok(Some(*msize)),
-            Version::Failed(error) => return Err(error.clone()),
-            Version::Pending(msize) => *msize,
-            Version::New => {
-                mux.start(uid, &offer.request()?)?;
-                self.multiplexed.store(true, Ordering::Release);
-                *version = Version::Pending(offer.msize);
-                offer.msize
-            }
+        if matches!(*version, Version::New) {
+            self.mux.lock().start(uid, &offer.request()?)?;
+            self.multiplexed.store(true, Ordering::Release);
+            *version = Version::Pending(offer.msize);
+        }
+        self.poll_version(&mut version, stream)
+    }
+
+    fn poll_version(&self, version: &mut Version, stream: mux::Stream<'_>) -> Result<Option<u32>, Error> {
+        let offered_size = match *version {
+            Version::Ready(msize) => return Ok(Some(msize)),
+            Version::Failed(ref error) => return Err(error.clone()),
+            Version::Pending(msize) => msize,
+            Version::New => return Err(Error::Eio),
         };
+        let mut mux = self.mux.lock();
         mux.poll(stream, MSIZE);
         let Some(reply) = mux.take(NOTAG) else { return Ok(None) };
         match reply.and_then(|reply| decode_version(&reply, offered_size)) {
@@ -93,9 +95,33 @@ impl MountState {
                 Ok(Some(msize))
             }
             Err(error) => {
+                mux.fail();
                 *version = Version::Failed(error.clone());
                 Err(error)
             }
+        }
+    }
+
+    fn watch_version(self: &Arc<Self>, stream: StreamType, file: Box<Transport>) {
+        if matches!(stream, StreamType::Serial) {
+            return;
+        }
+        let mut background = BACKGROUND.lock();
+        let mut version = self.version.lock();
+        if !matches!(*version, Version::Pending(_)) || background.iter().any(|operation|
+            matches!(operation, Background::Version { state, .. } if Arc::ptr_eq(state, self)))
+        {
+            return;
+        }
+        // Rversion belongs to the shared transport. Another caller may still
+        // use it, and a silent peer must time out even if all callers leave.
+        if background.try_reserve(1).is_ok() {
+            background.push(Background::Version { state: self.clone(), stream, file });
+        } else {
+            let mut mux = self.mux.lock();
+            mux.fail();
+            let _ = mux.take(NOTAG);
+            *version = Version::Failed(Error::Enomem);
         }
     }
 }
@@ -165,7 +191,8 @@ impl Connection {
             return Err(Error::Eintr);
         }
         let tag = if kind == TVERSION { NOTAG } else { self.next_tag() };
-        let mut request = Vec::with_capacity(size as usize);
+        let mut request = Vec::new();
+        request.try_reserve_exact(size as usize).map_err(|_| Error::Enomem)?;
         request.extend_from_slice(&size.to_le_bytes());
         request.push(kind);
         request.extend_from_slice(&tag.to_le_bytes());
@@ -210,7 +237,10 @@ impl Connection {
             if size < 7 || size > msize {
                 return Err(Error::Eio);
             }
-            let mut reply = vec![0; size as usize - 7];
+            let body_size = size as usize - 7;
+            let mut reply = Vec::new();
+            reply.try_reserve_exact(body_size).map_err(|_| Error::Enomem)?;
+            reply.resize(body_size, 0);
             self.read_exact(file, &mut reply, tag, interruptible, &mut flush)?;
             if let Some(flush_tag) = flush {
                 if reply_tag == flush_tag && kind == RFLUSH && reply.is_empty() {
@@ -265,7 +295,9 @@ impl VersionOffer<'_> {
     const DEFAULT: Self = Self { msize: MSIZE, version: VERSION9P };
 
     fn request(self) -> Result<Vec<u8>, Error> {
-        let mut request = self.msize.to_le_bytes().to_vec();
+        let mut request = Vec::new();
+        request.try_reserve_exact(4).map_err(|_| Error::Enomem)?;
+        request.extend_from_slice(&self.msize.to_le_bytes());
         string(&mut request, self.version)?;
         Ok(request)
     }
@@ -280,16 +312,16 @@ fn decode_version(reply: &[u8], offered_size: u32) -> Result<u32, Error> {
     Ok(msize)
 }
 
-fn reply_result(kind: u8, reply_type: u8, reply: Vec<u8>) -> Result<Vec<u8>, Error> {
+fn reply_result(kind: u8, reply_type: u8, mut reply: Vec<u8>) -> Result<Vec<u8>, Error> {
     if reply_type == kind + 1 {
         return Ok(reply);
     }
     if reply_type != RERROR {
         return Err(Error::Eio);
     }
-    let mut reply = Decoder::new(&reply);
-    let message = reply.string()?;
-    if !reply.done() {
+    let mut decoder = Decoder::new(&reply);
+    let message = decoder.string()?;
+    if !decoder.done() {
         return Err(Error::Eio);
     }
     let kind = match message {
@@ -300,7 +332,10 @@ fn reply_result(kind: u8, reply_type: u8, reply: Vec<u8>) -> Result<Vec<u8>, Err
         b"is a directory" | b"file is a directory" | b"Is a directory" => RemoteErrorKind::IsDirectory,
         _ => RemoteErrorKind::Io,
     };
-    let name = Arc::from(&message[..message.len().min(crate::syscall::ERRMAX - 1)]);
+    let length = message.len().min(crate::syscall::ERRMAX - 1);
+    reply.copy_within(2..2 + length, 0);
+    reply.truncate(length);
+    let name = Arc::try_new(reply).map_err(|_| Error::Enomem)?;
     Err(Error::Remote(RemoteError { name, kind }))
 }
 
@@ -319,8 +354,15 @@ impl Session {
 
     fn schedule_background(self: &Arc<Self>) {
         let mut sessions = BACKGROUND.lock();
-        if !sessions.iter().any(|session| Arc::ptr_eq(&session.state, &self.state)) {
-            sessions.push(self.clone());
+        if sessions.iter().any(|operation|
+            matches!(operation, Background::Session(session) if Arc::ptr_eq(&session.state, &self.state)))
+        {
+            return;
+        }
+        if sessions.try_reserve(1).is_ok() {
+            sessions.push(Background::Session(self.clone()));
+        } else {
+            self.state.mux.lock().fail();
         }
     }
 
@@ -455,14 +497,20 @@ impl Fid {
         if !self.valid.load(Ordering::Acquire) {
             return Err(Error::Ebadfd);
         }
-        let mut request = self.number.to_le_bytes().to_vec();
+        let mut request = Vec::new();
+        let size = 4usize.checked_add(args.len()).ok_or(Error::Einval)?;
+        request.try_reserve_exact(size).map_err(|_| Error::Enomem)?;
+        request.extend_from_slice(&self.number.to_le_bytes());
         request.extend_from_slice(args);
         self.session.call(kind, &request)
     }
 
     fn walk(&self, name: Option<&str>) -> Result<(Self, Option<Qid>), Error> {
         let number = self.session.fid()?;
-        let reply = self.call(TWALK, &walk_args(number, name)?)?;
+        if !self.valid.load(Ordering::Acquire) {
+            return Err(Error::Ebadfd);
+        }
+        let reply = self.session.call(TWALK, &walk_request(self.number, number, name)?)?;
         Self::walk_result(&self.session, number, name.is_some(), &reply)
     }
 
@@ -574,13 +622,17 @@ impl Fid {
 
 }
 
-fn walk_args(number: u32, name: Option<&str>) -> Result<Vec<u8>, Error> {
-    let mut args = number.to_le_bytes().to_vec();
-    args.extend_from_slice(&u16::from(name.is_some()).to_le_bytes());
+fn walk_request(old_fid: u32, new_fid: u32, name: Option<&str>) -> Result<Vec<u8>, Error> {
+    let mut request = Vec::new();
+    let name_size = name.map_or(0, |name| 2 + name.len());
+    request.try_reserve_exact(10 + name_size).map_err(|_| Error::Enomem)?;
+    request.extend_from_slice(&old_fid.to_le_bytes());
+    request.extend_from_slice(&new_fid.to_le_bytes());
+    request.extend_from_slice(&u16::from(name.is_some()).to_le_bytes());
     if let Some(name) = name {
-        string(&mut args, name.as_bytes())?;
+        string(&mut request, name.as_bytes())?;
     }
-    Ok(args)
+    Ok(request)
 }
 
 impl Drop for Fid {
@@ -600,7 +652,7 @@ impl Drop for Fid {
                 self.session.schedule_background();
             }
         } else {
-            if self.call(TCLUNK, &[]).is_ok() {
+            if self.session.call(TCLUNK, &self.number.to_le_bytes()).is_ok() {
                 if let Some(mutation) = mutation {
                     mutation.finish();
                 }
@@ -618,6 +670,7 @@ fn string(output: &mut Vec<u8>, text: &[u8]) -> Result<(), Error> {
 
 fn counted_bytes(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
     let length = u16::try_from(bytes.len()).map_err(|_| Error::Einval)?;
+    output.try_reserve(2 + bytes.len()).map_err(|_| Error::Enomem)?;
     output.extend_from_slice(&length.to_le_bytes());
     output.extend_from_slice(bytes);
     Ok(())
@@ -698,7 +751,7 @@ pub(crate) enum PendingIo {
     #[cfg(plan9_aout)]
     Version(Box<PendingVersion>),
     Data(PendingData),
-    Tcp(crate::netfs::PendingTcp),
+    Network(crate::netfs::PendingNetwork),
     #[cfg(target_arch = "x86_64")]
     Audio(crate::devaudio::PendingAudio),
     Exec(Box<crate::syscall::PendingExec>),
@@ -720,8 +773,8 @@ impl PendingIo {
                 return Ok(Self::Union(Box::new(pending)));
             }
         }
-        let channel = match crate::netfs::PendingTcp::start(channel, address, size, write, position.is_some()) {
-            Ok(pending) => return Ok(Self::Tcp(pending)),
+        let channel = match crate::netfs::PendingNetwork::start(channel, address, size, write, position.is_some()) {
+            Ok(pending) => return Ok(Self::Network(pending)),
             Err(channel) => channel,
         };
         PendingData::start(channel, address, size, write, position).map(Self::Data)
@@ -785,7 +838,7 @@ impl PendingIo {
             #[cfg(plan9_aout)]
             Self::Version(pending) => pending.progress(proc).transpose(),
             Self::Data(pending) => pending.poll(proc),
-            Self::Tcp(pending) => pending.poll(proc).transpose(),
+            Self::Network(pending) => pending.poll(proc).transpose(),
             #[cfg(target_arch = "x86_64")]
             Self::Audio(pending) => pending.poll(proc).transpose(),
             Self::Exec(pending) => pending.poll(proc).transpose(),
@@ -958,8 +1011,7 @@ impl PendingWalk {
                 return Err(Error::Ebadfd);
             }
             let number = session.fid()?;
-            let mut request = self.source.number.to_le_bytes().to_vec();
-            request.extend_from_slice(&walk_args(number, name)?);
+            let request = walk_request(self.source.number, number, name)?;
             self.rpc.submit(session, TWALK, &request)?;
             self.number = Some(number);
         }
@@ -975,10 +1027,11 @@ impl PendingWalk {
             result => result?,
         };
         let (fid, qid) = Fid::walk_result(session, number, name.is_some(), &reply)?;
+        let fid = Arc::try_new(fid).map_err(|_| Error::Enomem)?;
         if let Some(qid) = qid {
             chan.qid = qid;
         }
-        chan.aux = Some(Arc::new(fid));
+        chan.aux = Some(fid);
         Ok(true)
     }
 }
@@ -1042,7 +1095,14 @@ impl PendingOpen {
             if !*fid.valid.get_mut() {
                 return Err(Error::Ebadfd);
             }
-            let mut body = fid.number.to_le_bytes().to_vec();
+            let size = match &self.op {
+                FidOperation::Open(_) => 5,
+                FidOperation::Create { name, .. } => 11 + name.len(),
+                FidOperation::Remove => 4,
+            };
+            let mut body = Vec::new();
+            body.try_reserve_exact(size).map_err(|_| Error::Enomem)?;
+            body.extend_from_slice(&fid.number.to_le_bytes());
             let kind = match &self.op {
                 FidOperation::Open(mode) => {
                     body.push(*mode);
@@ -1613,7 +1673,7 @@ fn connection_state(file: &Transport) -> Result<(usize, Arc<MountState>), Error>
         return Err(Error::Eperm);
     }
     let open_id = file.open_id().ok_or(Error::Ebadfd)?;
-    let state = file.mount_state().ok_or(Error::Ebadfd)?;
+    let state = file.mount_state()?;
     Ok((open_id, state))
 }
 
@@ -1622,12 +1682,13 @@ fn session_for(mut file: Box<Transport>) -> Result<Arc<Session>, Error> {
     let msize = state.connection.lock().negotiate(file.as_mut(), VersionOffer::DEFAULT)?;
     state.multiplexed.store(true, Ordering::Release);
     let cache_scope = state.next_cache_scope.fetch_add(1, Ordering::Relaxed);
-    Ok(Arc::new(Session { file: Spinlock::new(file), state, msize, open_id, stream: StreamType::Serial, cache_scope }))
+    Arc::try_new(Session { file: Spinlock::new(file), state, msize, open_id, stream: StreamType::Serial, cache_scope })
+        .map_err(|_| Error::Enomem)
 }
 
 #[cfg(plan9_aout)]
 pub(crate) struct PendingVersion {
-    file: Box<Transport>,
+    file: Option<Box<Transport>>,
     stream: StreamType,
     state: Arc<MountState>,
     msize: u32,
@@ -1650,19 +1711,20 @@ impl PendingVersion {
         let (_, state) = connection_state(file.as_ref())?;
         let stream = mux_stream(file.as_ref()).unwrap_or(StreamType::Serial);
         let msize = if msize == 0 { MSIZE } else { (msize as u32).min(MSIZE) };
-        Ok(PendingIo::Version(Box::new(Self { file, stream, state, msize, version, address })))
+        Ok(PendingIo::Version(Box::new(Self { file: Some(file), stream, state, msize, version, address })))
     }
 
     fn progress(&mut self, proc: &crate::proc::Proc) -> crate::syscall::Result<Option<usize>> {
         if proc.has_pending_signals() {
             return Err(crate::syscall::Error::Eintr);
         }
+        let file = self.file.as_deref_mut().ok_or(Error::Ebadfd)?;
         let offer = VersionOffer { msize: self.msize, version: &self.version };
         let stream = match self.stream {
             StreamType::Tcp(id) => mux::Stream::Tcp(id),
-            StreamType::Pipe => mux::Stream::Pipe(self.file.as_mut()),
+            StreamType::Pipe => mux::Stream::Pipe(file),
             StreamType::Serial => {
-                self.state.connection.lock().negotiate(self.file.as_mut(), offer)?;
+                self.state.connection.lock().negotiate(file, offer)?;
                 self.state.multiplexed.store(true, Ordering::Release);
                 return self.finish(proc);
             }
@@ -1678,6 +1740,15 @@ impl PendingVersion {
             crate::syscall::put_user_bytes(proc, self.address, VERSION9P)?;
         }
         Ok(Some(VERSION9P.len()))
+    }
+}
+
+#[cfg(plan9_aout)]
+impl Drop for PendingVersion {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            self.state.watch_version(self.stream, file);
+        }
     }
 }
 
@@ -1714,7 +1785,9 @@ fn attach_auth_number(file: &Transport, auth: Option<&Chan>) -> Result<u32, Erro
 }
 
 fn connect_request(number: u32, auth: Option<u32>, user: &[u8], aname: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut request = number.to_le_bytes().to_vec();
+    let mut request = Vec::new();
+    request.try_reserve_exact(if auth.is_some() { 8 } else { 4 }).map_err(|_| Error::Enomem)?;
+    request.extend_from_slice(&number.to_le_bytes());
     if let Some(afid) = auth {
         request.extend_from_slice(&afid.to_le_bytes());
     }
@@ -1741,7 +1814,7 @@ fn connected_channel(session: Arc<Session>, number: u32, kind: u8, reply: &[u8])
     };
     let index = dev::devs().find_by_char('M').ok_or(Error::Enoent)?;
     let mut chan = Chan::new(index, qid, mode);
-    chan.aux = Some(Arc::new(fid));
+    chan.aux = Some(Arc::try_new(fid).map_err(|_| Error::Enomem)?);
     Ok(chan)
 }
 
@@ -1771,10 +1844,11 @@ impl PendingConnect {
             ConnectOperation::Mount { auth, .. } => (TATTACH, Some(attach_auth_number(file.as_ref(), auth.as_ref())?)),
         };
         let request = connect_request(0, auth, user, spec)?;
-        Ok(PendingIo::Connect(Box::new(Self {
+        let pending = Box::try_new(Self {
             file: Some(file), stream, state, open_id, session: None, operation: Some(operation),
             request, kind, number: 0, rpc: PendingRpc::default(),
-        })))
+        }).map_err(|_| Error::Enomem)?;
+        Ok(PendingIo::Connect(pending))
     }
 
     fn negotiate(&mut self, uid: u32) -> Result<Option<u32>, Error> {
@@ -1793,11 +1867,11 @@ impl PendingConnect {
                 return Err(crate::syscall::Error::Eintr);
             }
             let Some(msize) = self.negotiate(proc.uid)? else { return Ok(None) };
-            let session = Arc::new(Session {
+            let session = Arc::try_new(Session {
                 file: Spinlock::new(self.file.take().ok_or(Error::Ebadfd)?), state: self.state.clone(),
                 msize, open_id: self.open_id, stream: self.stream,
                 cache_scope: self.state.next_cache_scope.fetch_add(1, Ordering::Relaxed),
-            });
+            }).map_err(|_| Error::Enomem)?;
             self.number = session.fid()?;
             self.request[..4].copy_from_slice(&self.number.to_le_bytes());
             self.rpc.submit(&session, self.kind, &self.request)?;
@@ -1827,6 +1901,8 @@ impl Drop for PendingConnect {
         if let Some((tag, session)) = self.rpc.tag.take().zip(self.session.as_ref()) {
             session.state.mux.lock().abandon_and_clunk(tag, self.number, session.msize);
             session.schedule_background();
+        } else if let Some(file) = self.file.take() {
+            self.state.watch_version(self.stream, file);
         }
     }
 }
@@ -1836,14 +1912,16 @@ pub struct MntDev;
 impl MntDev {
     pub fn new() -> Self { Self }
 
-    fn open_fid(chan: &mut Chan, mut fid: Fid, kind: u8, args: &[u8], mode: u8) -> Result<(), Error> {
+    fn open_fid(chan: &mut Chan, fid: Fid, kind: u8, args: &[u8], mode: u8) -> Result<(), Error> {
+        let mut fid = Arc::try_new(fid).map_err(|_| Error::Enomem)?;
         let reply = fid.call(kind, args)?;
         let (qid, iounit) = decode_open(&reply)?;
-        fid.iounit = iounit;
-        fid.remove_on_close = mode & crate::vfs::ORCLOSE as u8 != 0;
+        let state = Arc::get_mut(&mut fid).ok_or(Error::Eio)?;
+        state.iounit = iounit;
+        state.remove_on_close = mode & crate::vfs::ORCLOSE as u8 != 0;
         chan.qid = qid;
         chan.mode = mode;
-        chan.aux = Some(Arc::new(fid));
+        chan.aux = Some(fid);
         Ok(())
     }
 }
@@ -1853,8 +1931,9 @@ impl Dev for MntDev {
 
     fn walk(&mut self, chan: &mut Chan, name: &str) -> Result<Option<Qid>, Error> {
         let (fid, qid) = fid(chan)?.walk(Some(name))?;
+        let fid = Arc::try_new(fid).map_err(|_| Error::Enomem)?;
         chan.qid = qid.ok_or(Error::Enoent)?;
-        chan.aux = Some(Arc::new(fid));
+        chan.aux = Some(fid);
         Ok(qid)
     }
 
@@ -1866,6 +1945,7 @@ impl Dev for MntDev {
     fn create(&mut self, chan: &mut Chan, name: &str, mode: u8, perm: u32) -> Result<(), Error> {
         let (fid, _) = fid(chan)?.walk(None)?;
         let mut args = Vec::new();
+        args.try_reserve_exact(7 + name.len()).map_err(|_| Error::Enomem)?;
         string(&mut args, name.as_bytes())?;
         args.extend_from_slice(&perm.to_le_bytes());
         args.push(mode);

@@ -58,11 +58,11 @@ pub(crate) const USER_STACK_TOP: u64 = 0xFFFF_8000_7FFF_F000;
 pub(crate) const USER_STACK_TOP: u64 = 0x0000_003F_FFFF_F000;
 #[cfg(target_arch = "mips64")]
 pub(crate) const USER_STACK_TOP: u64 = plan9_arch::hal::paging::USER_VIRT_END & !0xfff;
-#[cfg(any(target_arch = "x86", target_arch = "powerpc64"))]
+#[cfg(any(target_arch = "x86", target_arch = "powerpc", target_arch = "powerpc64"))]
 pub(crate) const USER_STACK_TOP: u64 = 0x7fff_f000;
 #[cfg(target_arch = "sparc64")]
 pub(crate) const USER_STACK_TOP: u64 = 0x8000_0000 - PAGESIZE as u64;
-#[cfg(not(any(target_arch = "x86", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64")))]
+#[cfg(not(any(target_arch = "x86", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
 pub(crate) const USER_STACK_TOP: u64 = 0x0000_7FFF_FFFF_F000;
 const USER_STACK_PAGES: u64 = 32;
 const USER_STACK_SIZE:  u64 = USER_STACK_PAGES * PAGESIZE as u64;
@@ -121,12 +121,6 @@ pub const PTE_AF:       u64 = 1 << 10;
 #[cfg(not(target_arch = "aarch64"))]
 pub const PTE_AF:       u64 = 0;
 
-/// aarch64 AP[1] (EL0 accessibility), set for user pages.
-#[cfg(target_arch = "aarch64")]
-const PTE_EL0:      u64 = 1 << 6;
-#[cfg(not(target_arch = "aarch64"))]
-const PTE_EL0:      u64 = 0;
-
 /// aarch64 UXN (bit 54) where x86 uses NX (bit 63).
 #[cfg(target_arch = "aarch64")]
 const PTE_UXN:      u64 = 1 << 54;
@@ -149,7 +143,7 @@ pub const PTE_RDONLY_CALLER: u64 = PTE_RDONLY;
 ///
 /// `flags` uses the x86 vocabulary: PRESENT | WRITABLE(bit1) | USER(bit2) |
 /// RDONLY(bit7) | NX(bit63).  On aarch64 this maps to Valid + leaf + AF +
-/// AP[1] (EL0) + AP[2] (read-only) + UXN, with AttrIndx left at 0 (Normal
+/// AP[1] (EL0) + nG + AP[2] (read-only) + UXN, with AttrIndx left at 0 (Normal
 /// cacheable) so user code stays executable.
 #[inline]
 fn leaf_flags(flags: u64) -> u64 {
@@ -160,7 +154,7 @@ fn leaf_flags(flags: u64) -> u64 {
             | PTE_AF                     // Access flag
             | 0b11 << 8;                 // SH = inner-shareable
         if flags & PTE_USER != 0 {
-            f |= PTE_EL0;                // AP[1]: accessible at EL0
+            f |= plan9_arch::aarch64::paging::PteFlags::USER.bits();
         }
         if flags & PTE_WRITABLE == 0 || flags & PTE_RDONLY != 0 {
             f |= 1 << 7;                 // AP[2]: read-only
@@ -329,11 +323,11 @@ impl InitProgram {
         }
 
         proc.mmupdb = root;
-        #[cfg(target_arch = "powerpc64")]
+        #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
         let user_sp = USER_STACK_TOP - 32;
         #[cfg(target_arch = "sparc64")]
         let user_sp = USER_STACK_TOP - 176;
-        #[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
+        #[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
         let user_sp = USER_STACK_TOP;
         Some(InitImage { entry: self.image.entry, user_sp })
     }
@@ -454,12 +448,12 @@ unsafe fn map_owned_page(
     #[cfg(target_arch = "aarch64")]
     if previous.is_some() && old_entry != entry {
         write_pte(table, index, 0);
-        invalidate_user_page(vaddr);
+        invalidate_user_page(root, vaddr);
     }
     write_pte(table, index, entry);
     #[cfg(not(target_arch = "aarch64"))]
     if previous.is_some() && old_entry != entry {
-        invalidate_user_page(vaddr);
+        invalidate_user_page(root, vaddr);
     }
     if let Some(previous) = previous.filter(|previous| previous.address() != address) {
         previous.release();
@@ -467,11 +461,11 @@ unsafe fn map_owned_page(
     Some(())
 }
 
-fn invalidate_user_page(address: u64) {
+fn invalidate_user_page(_root: PhysAddr, address: u64) {
     #[cfg(target_arch = "x86_64")]
     crate::smp::invalidate_page(address);
     #[cfg(target_arch = "mips64")]
-    crate::smp::mips::invalidate_page(address);
+    crate::smp::mips::invalidate_page(_root, address);
     #[cfg(not(any(target_arch = "x86_64", target_arch = "mips64")))]
     crate::plan9_arch::hal::mmu::invlpg(plan9_common::types::VirtAddr::new(address));
 }
@@ -518,7 +512,7 @@ pub(crate) unsafe fn unmap_owned_user_page(root: PhysAddr, address: u64) {
         pages.remove(slot).1
     };
     write_pte(table, index, 0);
-    invalidate_user_page(address);
+    invalidate_user_page(root, address);
     frame.release();
 }
 
@@ -612,9 +606,11 @@ fn retain_mapped_page(root: PhysAddr, slot: (u64, usize)) -> Option<alloc::sync:
 }
 
 #[cfg(plan9_aout)]
-pub(crate) fn retain_user_page(root: PhysAddr, address: u64) -> Option<alloc::sync::Arc<crate::usersegment::Page>> {
-    let slot = unsafe { owned_user_slot(root, address) }?;
-    retain_mapped_page(root, slot)
+pub(crate) fn retain_user_page(
+    root: PhysAddr, address: u64,
+) -> crate::syscall::Result<Option<alloc::sync::Arc<crate::usersegment::Page>>> {
+    let Some(slot) = (unsafe { owned_user_slot(root, address) }) else { return Ok(None) };
+    retain_mapped_page(root, slot).map(Some).ok_or(crate::syscall::Error::Enomem)
 }
 
 unsafe fn share_user_page(root: PhysAddr, child: PhysAddr, slot: (u64, usize), address: u64, flags: u64) -> Option<()> {
@@ -687,6 +683,10 @@ unsafe fn map_user_frame(
     page: MappedPage,
     flags: u64,
 ) -> Option<()> {
+    #[cfg(target_arch = "powerpc")]
+    if !crate::userelf::ppc32_page_permissions(vaddr, flags & PTE_NX == 0, flags & PTE_WRITABLE != 0) {
+        return None;
+    }
     let (i4, i3, i2, i1) = virt_indices(vaddr);
     // x86_64: user space lives in the lower root half (entries 0..256),
     // 256.. is the kernel mirror.  loongarch64: the per-process root is
@@ -887,7 +887,7 @@ unsafe fn copy_riscv_low_kernel_mapping(source: u64, root: PhysAddr) -> Option<(
 /// (USER_BASE = 1 GiB).  This avoids reusing GRUB's huge 2 MiB PDEs, which
 /// would otherwise make `map_user_page` treat a huge mapping as a PT pointer.
 /// The high canonical kernel mirror (PML4[256..511]) is copied verbatim.
-#[cfg(not(any(target_arch = "x86", target_arch = "loongarch64", target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64")))]
+#[cfg(not(any(target_arch = "x86", target_arch = "loongarch64", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
 unsafe fn copy_kernel_pml4_into(new_pml4: PhysAddr) -> Option<()> {
     // Read the boot PML4 from the current root table.
     let boot_pml4: u64 = crate::plan9_arch::hal::mmu::cr3_read().as_u64();
@@ -1038,7 +1038,7 @@ unsafe fn copy_kernel_pml4_into(new_pml4: PhysAddr) -> Option<()> {
 
 /// On LoongArch the kernel runs in global DMW windows; per-process page
 /// tables contain only user mappings, installed on demand by `map_user_page`.
-#[cfg(any(target_arch = "loongarch64", target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64"))]
+#[cfg(any(target_arch = "loongarch64", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
 unsafe fn copy_kernel_pml4_into(_new_pml4: PhysAddr) -> Option<()> {
     Some(())
 }
@@ -1231,6 +1231,10 @@ pub unsafe fn copy_user_mappings(parent: &crate::proc::Proc, child_pml4: PhysAdd
                     if flags & PTE_NX == 0 {
                         plan9_arch::mips64::cache::publish_text(dst as u64, page_size);
                     }
+                    #[cfg(target_arch = "powerpc")]
+                    if flags & PTE_NX == 0 {
+                        plan9_arch::power32::cpu::sync_text(dst as u64, page_size);
+                    }
                     #[cfg(target_arch = "powerpc64")]
                     if flags & PTE_NX == 0 {
                         plan9_arch::power64::cpu::sync_text(dst as u64, page_size);
@@ -1378,6 +1382,10 @@ pub(crate) unsafe fn map_elf_segments(pml4: PhysAddr, data: &[u8], image: &crate
             if flags & PTE_NX == 0 {
                 let address = crate::vm::boot_memory_virt(phys.as_u64()).as_u64();
                 plan9_arch::mips64::cache::publish_text(address, PAGESIZE as usize);
+            }
+            #[cfg(target_arch = "powerpc")]
+            if flags & PTE_NX == 0 {
+                plan9_arch::power32::cpu::sync_text(phys.as_u64(), PAGESIZE);
             }
             #[cfg(target_arch = "powerpc64")]
             if flags & PTE_NX == 0 {

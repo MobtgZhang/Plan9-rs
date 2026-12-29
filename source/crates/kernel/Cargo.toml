@@ -5,6 +5,7 @@ edition = "2021"
 build = "build.rs"
 
 [features]
+init-recovery-heap-fault = []
 panic-smoke = []
 
 [dependencies]

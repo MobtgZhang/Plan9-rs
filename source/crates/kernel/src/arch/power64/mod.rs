@@ -59,7 +59,9 @@ unsafe extern "C" fn power64_trap(vector: u64, saved: &mut SavedUserFrame) -> ! 
     }
     let data = matches!(vector, DATA | DATA_SEGMENT);
     let execute = matches!(vector, INSTRUCTION | INSTRUCTION_SEGMENT);
-    let write = data && cpu::read_spr::<18>() & (1 << 25) != 0;
+    // A segment miss leaves DSISR unchanged. Install the segment first;
+    // a retried store to a read-only page raises a data storage interrupt.
+    let write = vector == DATA && cpu::read_spr::<18>() & (1 << 25) != 0;
     let address = if data { mmu::cr2_read() } else { saved.pc };
     if data || execute {
         let segment_miss = matches!(vector, DATA_SEGMENT | INSTRUCTION_SEGMENT);

@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use crate::dev::{devtype, qidtype, Chan, Dev, DirEntry, Error as DevError, Qid};
 use crate::plan9_common::sync::Mutex;
 use plan9_fs::{
+    fat::FatCodePage,
     be32, le16, plan9_mode, read_exact, ExtFilesystem, FatDevice, FatImage, Filesystem,
     FsBlockReader, NtfsFilesystem, UfsFilesystem, XfsFilesystem,
 };
@@ -139,7 +140,10 @@ impl FsDev {
             .filter(|n| *n < crate::devsd::SD_MAX_UNITS)
     }
 
-    fn detect(unit: usize) -> Result<Arc<dyn Filesystem>, plan9_common::error::Error> {
+    fn detect(
+        unit: usize,
+        code_page: FatCodePage,
+    ) -> Result<Arc<dyn Filesystem>, plan9_common::error::Error> {
         use plan9_common::error::Error;
         let sd = crate::devsd::SdDev::get_global();
         let disk = sd.get_unit(unit).ok_or(Error::Enoent)?;
@@ -170,7 +174,10 @@ impl FsDev {
             return Ok(Arc::new(fs));
         }
         if boot[510..] == [0x55, 0xAA] {
-            return Ok(Arc::new(FatImage::new(Box::new(SdBlock { unit }))?));
+            return Ok(Arc::new(FatImage::with_code_page(
+                Box::new(SdBlock { unit }),
+                code_page,
+            )?));
         }
         Err(Error::Einval)
     }
@@ -178,24 +185,34 @@ impl FsDev {
     fn get_or_create(
         &self,
         unit: usize,
+        code_page: Option<FatCodePage>,
     ) -> Result<Arc<dyn Filesystem>, plan9_common::error::Error> {
         {
             let units = self.units.lock();
-            if let Some(u) = units.get(unit) {
-                if let Some(fs) = u {
-                    return Ok(fs.clone());
-                }
+            if let Some(Some(fs)) = units.get(unit) {
+                Self::check_code_page(fs.as_ref(), code_page)?;
+                return Ok(fs.clone());
             }
         }
-        let fs = Self::detect(unit)?;
+        let fs = Self::detect(unit, code_page.unwrap_or_default())?;
+        Self::check_code_page(fs.as_ref(), code_page)?;
         let mut units = self.units.lock();
         while units.len() <= unit {
             units.push(None);
         }
-        if units[unit].is_none() {
-            units[unit] = Some(fs.clone());
+        let fs = units[unit].get_or_insert(fs);
+        Self::check_code_page(fs.as_ref(), code_page)?;
+        Ok(fs.clone())
+    }
+
+    fn check_code_page(
+        fs: &dyn Filesystem,
+        code_page: Option<FatCodePage>,
+    ) -> Result<(), plan9_common::error::Error> {
+        if code_page.is_some_and(|code_page| fs.fat32().map(FatImage::code_page) != Some(code_page)) {
+            return Err(plan9_common::error::Error::Einval);
         }
-        Ok(units[unit].as_ref().unwrap().clone())
+        Ok(())
     }
 
     fn root_qid(&self, unit: usize, fs: &Arc<dyn Filesystem>) -> Qid {
@@ -207,7 +224,7 @@ impl FsDev {
             return Err(DevError::Erofs);
         }
         let (unit, node) = decode(ch.qid.path);
-        let fs = self.get_or_create(unit).map_err(|_| DevError::Enoent)?;
+        let fs = self.get_or_create(unit, None).map_err(|_| DevError::Enoent)?;
         Ok((unit, node, fs))
     }
 }
@@ -263,11 +280,24 @@ impl Dev for FsDev {
         let unit =
             Self::parse_sd_spec(options.next().unwrap_or_default()).ok_or(DevError::Enoent)?;
         let mut view = 0;
+        let mut code_page = None;
         for option in options {
             let bit = match option {
                 "rw" => WRITE_VIEW,
                 "noexec" => NOEXEC_VIEW,
-                _ => return Err(DevError::Einval),
+                _ => {
+                    let requested = match option {
+                        "cp437" => FatCodePage::Cp437,
+                        "cp850" => FatCodePage::Cp850,
+                        "cp852" => FatCodePage::Cp852,
+                        "cp866" => FatCodePage::Cp866,
+                        _ => return Err(DevError::Einval),
+                    };
+                    if code_page.replace(requested).is_some() {
+                        return Err(DevError::Einval);
+                    }
+                    continue;
+                }
             };
             if view & bit != 0 {
                 return Err(DevError::Einval);
@@ -275,10 +305,12 @@ impl Dev for FsDev {
             view |= bit;
         }
         let writable = view & WRITE_VIEW != 0;
-        if writable && (!host_owner() || crate::rootdisk::rescue_active()) {
+        if (writable || code_page.is_some()) && !host_owner()
+            || writable && crate::rootdisk::rescue_active()
+        {
             return Err(DevError::Eperm);
         }
-        let fs = self.get_or_create(unit).map_err(disk_error)?;
+        let fs = self.get_or_create(unit, code_page).map_err(disk_error)?;
         let mut qid = self.root_qid(unit, &fs);
         if writable {
             let fat = fs.fat32().ok_or(DevError::Erofs)?;
@@ -304,7 +336,7 @@ impl Dev for FsDev {
                 return Ok(Some(ch.qid));
             }
             let unit = Self::parse_sd_spec(name).ok_or(DevError::Enoent)?;
-            let fs = self.get_or_create(unit).map_err(|_| DevError::Enoent)?;
+            let fs = self.get_or_create(unit, None).map_err(|_| DevError::Enoent)?;
             ch.qid = self.root_qid(unit, &fs);
             return Ok(Some(ch.qid));
         }
@@ -534,6 +566,16 @@ impl Dev for FsDev {
         fat_writer(ch, fs.as_ref())?
             .remove(node)
             .map_err(disk_error)
+    }
+
+    fn rename(&mut self, source: &Chan, parent: &Chan, name: &str) -> Result<(), DevError> {
+        let (unit, node, fs) = self.node_of(source)?;
+        if parent.qid.path == FS_TOP || decode(parent.qid.path).0 != unit {
+            return Err(DevError::Enotsup);
+        }
+        let fat = fat_writer(source, fs.as_ref())?;
+        fat_writer(parent, fs.as_ref())?;
+        fat.rename(node, decode(parent.qid.path).1, name).map_err(disk_error)
     }
 
     fn wstat(&mut self, ch: &mut Chan, dir: &DirEntry) -> Result<(), DevError> {

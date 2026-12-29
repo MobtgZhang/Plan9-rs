@@ -23,11 +23,11 @@ pub(crate) fn reopen(chan: &Chan, mode: u32, native: bool) -> syscall::Result<Bo
     }
     let (fd, control) = descriptor(chan.qid.path).ok_or(SysError::Ebadfd)?;
     let access = match mode as u8 & 3 { 3 => 0, access => access };
-    let file = crate::vfs::fd_channel(fd).ok_or(SysError::Ebadfd)?;
+    let file = crate::vfs::fd_channel(fd)?.ok_or(SysError::Ebadfd)?;
     if control {
-        let mut chan = chan.clone();
+        let mut chan = chan.try_dup().map_err(|_| SysError::Enomem)?;
         chan.mode = access;
-        return Ok(FdReport::open(chan, Report::Descriptor(fd)));
+        return FdReport::open(chan, Report::Descriptor(fd));
     }
     let file_access = file.access_mode();
     if file_access != 2 && file_access != access {
@@ -66,11 +66,13 @@ pub(crate) fn describe(fd: i32, file: &dyn File, limit: usize) -> Vec<u8> {
 }
 
 impl FdReport {
-    fn open(chan: Chan, report: Report) -> Box<dyn File> {
-        Box::new(Arc::new(Self { chan, report, offset: Spinlock::new(0) }))
+    fn open(chan: Chan, report: Report) -> syscall::Result<Box<dyn File>> {
+        let report = Arc::try_new(Self { chan, report, offset: Spinlock::new(0) })
+            .map_err(|_| SysError::Enomem)?;
+        Ok(Box::try_new(report).map_err(|_| SysError::Enomem)?)
     }
 
-    pub(crate) fn process(chan: Chan, id: proc::ProcId) -> Box<dyn File> {
+    pub(crate) fn process(chan: Chan, id: proc::ProcId) -> syscall::Result<Box<dyn File>> {
         Self::open(chan, Report::Process(id))
     }
 }
@@ -91,10 +93,13 @@ impl File for Arc<FdReport> {
     fn read_at(&mut self, buf: &mut [u8], offset: u64) -> proc::Result<usize> {
         match self.report {
             Report::Descriptor(fd) => {
-                let file = crate::vfs::fd_channel(fd).ok_or(proc::Error::Ebadfd)?;
+                let file = crate::vfs::fd_channel(fd)?.ok_or(proc::Error::Ebadfd)?;
                 Ok(dev::read_bytes(&describe(fd, file.as_ref(), 255), buf, offset))
             }
-            Report::Process(id) => crate::procfs::read_descriptors(id, buf, offset).map_err(|_| proc::Error::Eio),
+        Report::Process(id) => crate::procfs::read_descriptors(id, buf, offset).map_err(|error| match error {
+            Error::Enomem => proc::Error::Enomem,
+            _ => proc::Error::Eio,
+        }),
         }
     }
 
@@ -112,7 +117,15 @@ impl File for Arc<FdReport> {
         chan.flag &= !crate::chan::chanflag::CRCLOSE;
         Some(chan)
     }
-    fn dup(&self) -> Box<dyn File> { Box::new(self.clone()) }
+    fn try_dev_chan(&self) -> Result<Option<Chan>, alloc::collections::TryReserveError> {
+        let mut chan = self.chan.try_dup()?;
+        chan.flag &= !crate::chan::chanflag::CRCLOSE;
+        Ok(Some(chan))
+    }
+    fn try_dup(&self) -> proc::Result<Box<dyn File>> {
+        let duplicate = Box::try_new(self.clone()).map_err(|_| proc::Error::Enomem)?;
+        Ok(duplicate)
+    }
     fn is_shared(&self) -> bool { true }
     fn open_id(&self) -> Option<usize> { Some(Arc::as_ptr(self) as usize) }
 
@@ -149,7 +162,7 @@ impl Dev for FdDev {
                 if fd.to_string() != number {
                     return Err(Error::Enoent);
                 }
-                if crate::vfs::fd_channel(fd).is_none() {
+                if !crate::vfs::has_fd_channel(fd) {
                     return Err(Error::Enoent);
                 }
                 chan.qid = Qid::new(fd as u64 * 2 + u64::from(control) + 1, 0, qidtype::FILE);
@@ -175,7 +188,7 @@ impl Dev for FdDev {
         }
         let mut entries = Vec::new();
         for fd in 0..proc::NFD as i32 {
-            if crate::vfs::fd_channel(fd).is_some() {
+            if crate::vfs::has_fd_channel(fd) {
                 let name = fd.to_string();
                 entries.extend_from_slice(name.as_bytes());
                 entries.push(b'\n');
@@ -188,7 +201,7 @@ impl Dev for FdDev {
 
     fn stat(&mut self, chan: &mut Chan) -> Result<DirEntry, Error> {
         let (name, mode) = if let Some((fd, control)) = descriptor(chan.qid.path) {
-            let file = crate::vfs::fd_channel(fd).ok_or(Error::Enoent)?;
+            let file = crate::vfs::fd_channel(fd).map_err(|_| Error::Enomem)?.ok_or(Error::Enoent)?;
             if control {
                 (format!("{fd}ctl").into_bytes(), 0o400)
             } else {

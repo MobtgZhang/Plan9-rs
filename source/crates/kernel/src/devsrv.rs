@@ -1,5 +1,6 @@
 use alloc::{boxed::Box, vec::Vec};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
+use crate::atomic::AtomicU64;
 
 use crate::dev::{self, Chan, Dev, DirEntry, Error, Qid, qidtype};
 use crate::plan9_common::sync::Spinlock;
@@ -32,15 +33,24 @@ pub(crate) fn directory_records(device: usize) -> Result<Vec<u8>, Error> {
     let services = SERVICES.lock();
     let mut records = Vec::new();
     for service in services.iter() {
-        records.extend(crate::devmnt::encode_stat(&service.stat(device), 's')?);
+        let record = crate::devmnt::encode_stat(&service.stat(device)?, 's')?;
+        records.try_reserve(record.len()).map_err(|_| Error::Enomem)?;
+        records.extend(record);
     }
     Ok(records)
 }
 
+fn copy_name(name: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(name.len()).map_err(|_| Error::Enomem)?;
+    copy.extend_from_slice(name);
+    Ok(copy)
+}
+
 impl Service {
-    fn stat(&self, device: usize) -> DirEntry {
-        DirEntry { dev: device, qid: Qid::new(self.path, 0, 0), mode: self.perm, atime: 0, mtime: 0,
-            length: 0, name: self.name.clone(), uid: self.owner, gid: self.group }
+    fn stat(&self, device: usize) -> Result<DirEntry, Error> {
+        Ok(DirEntry { dev: device, qid: Qid::new(self.path, 0, 0), mode: self.perm, atime: 0, mtime: 0,
+            length: 0, name: copy_name(&self.name)?, uid: self.owner, gid: self.group })
     }
 }
 
@@ -63,7 +73,8 @@ pub(crate) fn open_service(chan: &Chan, mode: u32) -> Result<Box<dyn crate::proc
         if caller.uid != 0 && permissions & requested != requested {
             return Err(Error::Eperm);
         }
-        (service.channel.as_ref().ok_or(Error::Enoent)?.dup(), permissions)
+        let published = service.channel.as_ref().ok_or(Error::Enoent)?.try_dup().map_err(|_| Error::Enomem)?;
+        (published, permissions)
     };
     let actual = published.access_mode();
     if actual != 2 && u32::from(actual) != mode {
@@ -115,9 +126,11 @@ impl Dev for SrvDev {
         if services.iter().any(|entry| entry.name == name.as_bytes()) {
             return Err(Error::Eexists);
         }
+        let name = copy_name(name.as_bytes())?;
+        services.try_reserve(1).map_err(|_| Error::Enomem)?;
         let path = NEXT_PATH.fetch_add(1, Ordering::Relaxed);
         services.push(Service {
-            path, name: name.as_bytes().to_vec(), owner: caller.uid, group: caller.gid,
+            path, name, owner: caller.uid, group: caller.gid,
             perm: perm & 0o777, channel: None,
         });
         chan.qid = Qid::new(path, 0, 0);
@@ -143,6 +156,7 @@ impl Dev for SrvDev {
         }
         let mut listing = Vec::new();
         for entry in SERVICES.lock().iter() {
+            listing.try_reserve(entry.name.len() + 1).map_err(|_| Error::Enomem)?;
             listing.extend_from_slice(&entry.name);
             listing.push(b'\n');
         }
@@ -155,11 +169,11 @@ impl Dev for SrvDev {
         }
         let fd = core::str::from_utf8(buf).map_err(|_| Error::Einval)?.trim()
             .parse::<i32>().map_err(|_| Error::Einval)?;
-        let file = crate::vfs::fd_channel(fd).ok_or(Error::Ebadfd)?;
+        let file = crate::vfs::fd_channel(fd).map_err(|_| Error::Enomem)?.ok_or(Error::Ebadfd)?;
         if file.dev() == chan.dev {
             return Err(Error::Eperm);
         }
-        if let Some(raw) = file.dev_chan() {
+        if let Some(raw) = file.try_dev_chan().map_err(|_| Error::Enomem)? {
             if raw.mode & 0x60 != 0 || raw.qid.type_ & 8 != 0 {
                 return Err(Error::Eperm);
             }
@@ -178,11 +192,11 @@ impl Dev for SrvDev {
         let services = SERVICES.lock();
         if chan.qid.path == 0 {
             Ok(DirEntry { dev: chan.dev, qid: chan.qid, mode: 0x8000_0000 | 0o777, atime: 0, mtime: 0,
-                length: 0, name: b"srv".to_vec(), uid: 0, gid: 0 })
+                length: 0, name: copy_name(b"srv")?, uid: 0, gid: 0 })
         } else {
             let entry = services.iter().find(|entry| entry.path == chan.qid.path)
                 .ok_or(Error::Enoent)?;
-            Ok(entry.stat(chan.dev))
+            entry.stat(chan.dev)
         }
     }
 
@@ -209,7 +223,9 @@ impl Dev for SrvDev {
             }
         }
         let service = &mut services[index];
-        service.name.clone_from(&entry.name);
+        if entry.name != service.name {
+            service.name = copy_name(&entry.name)?;
+        }
         service.owner = entry.uid;
         service.group = entry.gid;
         service.perm = entry.mode & 0o777;

@@ -119,7 +119,7 @@ pub(crate) fn read_descriptors(id: ProcId, buf: &mut [u8], mut offset: u64) -> R
     }
     offset -= cwd.len() as u64;
     for fd in 0..crate::proc::NFD as i32 {
-        if let Some(file) = group.get_channel(fd) {
+        if let Some(file) = group.get_channel(fd).map_err(|_| DevError::Enomem)? {
             let line = crate::devfd::describe(fd, file.as_ref(), RECORD_LIMIT);
             if offset < line.len() as u64 {
                 return Ok(crate::dev::read_bytes(&line, buf, offset));
@@ -143,7 +143,8 @@ pub(crate) fn open_exec_image(channel: &Chan, mode: u32) -> Option<Result<Chan, 
         if mode != 0 || target.private_memory {
             return Err(DevError::Eperm);
         }
-        target.exec_image.as_ref().map(Chan::dup).ok_or(DevError::Enoent)
+        target.exec_image.as_ref().ok_or(DevError::Enoent)?
+            .try_dup().map_err(|_| DevError::Enomem)
     })())
 }
 
@@ -1147,7 +1148,7 @@ impl ProcFsDev {
             }
             "kill" => {
                 let current = crate::proc::curproc().is_some_and(|current| current.pid == proc.pid);
-                #[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
+                #[cfg(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64"))]
                 let current = current || proc.state == State::Running;
                 if current {
                     proc.notify = None;
@@ -1155,11 +1156,12 @@ impl ProcFsDev {
                     proc.nnote = 0;
                     proc.postnote(0, b"killed").map_err(|_| DevError::Eio)?;
                 } else {
-                    crate::syscall::finish_user_with_status(proc.pid, 1, Some(alloc::string::String::from("killed")));
+                    let message = crate::syscall::ExitMessage::from_lossy(b"killed");
+                    crate::syscall::finish_user_with_status(proc.pid, 1, Some(message));
                 }
             }
             "stop" => {
-                #[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
+                #[cfg(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64"))]
                 if proc.state == State::Running
                     && crate::proc::curproc().is_none_or(|current| current.pid != proc.pid)
                 {

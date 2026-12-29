@@ -153,11 +153,18 @@ fn decode(path: u64) -> Option<(Protocol, u32, Kind)> {
 }
 
 pub(crate) fn tcp_data_channel(channel: &Chan) -> Option<u32> {
+    match data_channel(channel) {
+        Some((Protocol::Tcp, id)) => Some(id),
+        _ => None,
+    }
+}
+
+fn data_channel(channel: &Chan) -> Option<(Protocol, u32)> {
     if crate::dev::devs().find_by_char('I') != Some(channel.dev) {
         return None;
     }
     match decode(channel.qid.path) {
-        Some((Protocol::Tcp, id, Kind::Data)) => Some(id),
+        Some((protocol, id, Kind::Data)) => Some((protocol, id)),
         _ => None,
     }
 }
@@ -187,16 +194,26 @@ pub(crate) fn poll_listener(channel: &mut Chan, mode: u8) -> Result<bool, Error>
     Ok(true)
 }
 
-pub(crate) struct PendingTcp {
+pub(crate) struct PendingNetwork {
     channel: alloc::boxed::Box<dyn crate::proc::Chan>,
+    protocol: Protocol,
     id: u32,
     address: u64,
+    size: usize,
     buffer: alloc::vec::Vec<u8>,
+    deadline: Option<u64>,
+    tcp_control: Option<TcpControl>,
     write: bool,
     positioned: bool,
 }
 
-impl PendingTcp {
+enum TcpControl {
+    Command,
+    WaitForRoute { local: IpListenEndpoint, remote: IpEndpoint },
+    WaitForHandshake(u64),
+}
+
+impl PendingNetwork {
     pub(crate) fn start(
         channel: alloc::boxed::Box<dyn crate::proc::Chan>,
         address: u64,
@@ -204,10 +221,21 @@ impl PendingTcp {
         write: bool,
         positioned: bool,
     ) -> core::result::Result<Self, alloc::boxed::Box<dyn crate::proc::Chan>> {
-        let Some(id) = channel.io_device_chan().as_ref().and_then(tcp_data_channel) else {
+        let Some(device) = channel.io_device_chan() else {
             return Err(channel);
         };
-        Ok(Self { channel, id, address, buffer: alloc::vec![0; size.min(16 * 1024)], write, positioned })
+        if crate::dev::devs().find_by_char('I') != Some(device.dev) {
+            return Err(channel);
+        }
+        let (protocol, id, tcp_control) = match decode(device.qid.path) {
+            Some((protocol, id, Kind::Data)) => (protocol, id, None),
+            Some((Protocol::Tcp, id, Kind::Ctl)) if write => (Protocol::Tcp, id, Some(TcpControl::Command)),
+            _ => return Err(channel),
+        };
+        let deadline = (protocol != Protocol::Tcp || tcp_control.is_some()).then(io_deadline);
+        Ok(Self {
+            channel, protocol, id, address, size, buffer: alloc::vec::Vec::new(), deadline, tcp_control, write, positioned,
+        })
     }
 
     pub(crate) fn poll(&mut self, proc: &crate::proc::Proc) -> crate::syscall::Result<Option<usize>> {
@@ -220,18 +248,38 @@ impl PendingTcp {
         {
             return Err(SysError::Ebadusefd);
         }
-        if self.write {
-            syscall::get_user_bytes(proc, self.address, &mut self.buffer)?;
+        if self.tcp_control.is_some() {
+            let Some(count) = self.poll_tcp_control(proc)? else { return Ok(None); };
+            self.advance(count);
+            return Ok(Some(count));
+        }
+        if self.buffer.is_empty() {
+            let limit = if self.protocol == Protocol::Tcp {
+                16 * 1024
+            } else {
+                netstack::MAX_DATAGRAM_IO
+            };
+            if self.write && self.protocol != Protocol::Tcp && self.size > limit {
+                return Err(SysError::Einval);
+            }
+            self.buffer = syscall::allocate_io_buffer(self.size.min(limit))?;
+            if self.write {
+                syscall::get_user_bytes(proc, self.address, &mut self.buffer)?;
+            }
         }
         let count = netstack::with_network(|network| {
             let result = if self.write {
-                network.write(Protocol::Tcp, self.id, &self.buffer)
+                network.write(self.protocol, self.id, &self.buffer)
             } else {
-                network.read(Protocol::Tcp, self.id, &mut self.buffer)
+                network.read(self.protocol, self.id, &mut self.buffer)
+            };
+            let result = match result {
+                Ok(None) if self.deadline.is_some_and(|deadline| netstack::now() >= deadline) => Err(Error::Eio),
+                result => result,
             };
             match &result {
-                Ok(Some(count)) => network.account(Protocol::Tcp, self.id, !self.write, &Ok(*count)),
-                Err(error) => network.account(Protocol::Tcp, self.id, !self.write, &Err(error.clone())),
+                Ok(Some(count)) => network.account(self.protocol, self.id, !self.write, &Ok(*count)),
+                Err(error) => network.account(self.protocol, self.id, !self.write, &Err(error.clone())),
                 Ok(None) => {}
             }
             result
@@ -240,11 +288,68 @@ impl PendingTcp {
         if !self.write {
             syscall::put_user_bytes(proc, self.address, &self.buffer[..count])?;
         }
+        self.advance(count);
+        Ok(Some(count))
+    }
+
+    fn advance(&mut self, count: usize) {
         if !self.positioned {
             self.channel.set_offset(self.channel.offset().saturating_add(count as u64));
         }
-        Ok(Some(count))
     }
+
+    fn poll_tcp_control(&mut self, proc: &crate::proc::Proc) -> crate::syscall::Result<Option<usize>> {
+        use crate::syscall::{self, Error as SysError};
+        if matches!(self.tcp_control, Some(TcpControl::Command)) {
+            let mut command = syscall::allocate_io_buffer(self.size)?;
+            syscall::get_user_bytes(proc, self.address, &mut command)?;
+            let command = core::str::from_utf8(&command).map_err(|_| SysError::Einval)?;
+            let mut fields = command.split_whitespace();
+            let (Some("connect"), Some(remote), local, None) = (fields.next(), fields.next(), fields.next(), fields.next()) else {
+                NetFs::control(Protocol::Tcp, self.id, command)?;
+                return Ok(Some(self.size));
+            };
+            let (local, remote) = connect_endpoints(Protocol::Tcp, local, remote)?;
+            self.tcp_control = Some(TcpControl::WaitForRoute { local, remote });
+        }
+        if let Some(TcpControl::WaitForRoute { local, remote }) = self.tcp_control {
+            if let Some(ticket) = netstack::with_network(|network| network.start_tcp_connect(self.id, local, remote))? {
+                self.tcp_control = Some(TcpControl::WaitForHandshake(ticket));
+                self.deadline = Some(io_deadline());
+            }
+        }
+        if let Some(TcpControl::WaitForHandshake(ticket)) = self.tcp_control {
+            if netstack::with_network(|network| network.poll_tcp_connect(self.id, ticket))?.is_some() {
+                self.tcp_control = None;
+                return Ok(Some(self.size));
+            }
+        }
+        if self.deadline.is_some_and(|deadline| netstack::now() >= deadline) {
+            return Err(SysError::Eio);
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for PendingNetwork {
+    fn drop(&mut self) {
+        if let Some(TcpControl::WaitForHandshake(ticket)) = self.tcp_control {
+            let _ = netstack::with_network(|network| {
+                network.cancel_tcp_connect(self.id, ticket);
+                Ok(())
+            });
+        }
+    }
+}
+
+fn io_deadline() -> u64 {
+    netstack::now().saturating_add(netstack::IO_TIMEOUT)
+}
+
+fn connect_endpoints(protocol: Protocol, local: Option<&str>, remote: &str) -> Result<(IpListenEndpoint, IpEndpoint), Error> {
+    let remote = endpoint(remote, protocol).ok_or(Error::Einval)?;
+    let local = local_endpoint(local.unwrap_or("*")).ok_or(Error::Einval)?;
+    Ok((local, remote))
 }
 
 fn endpoint(value: &str, protocol: Protocol) -> Option<IpEndpoint> {
@@ -411,8 +516,7 @@ impl NetFs {
         let mut fields = command.split_whitespace();
         match (fields.next(), fields.next(), fields.next(), fields.next()) {
             (Some("connect"), Some(remote), local, None) => {
-                let remote = endpoint(remote, protocol).ok_or(Error::Einval)?;
-                let local = local_endpoint(local.unwrap_or("*")).ok_or(Error::Einval)?;
+                let (local, remote) = connect_endpoints(protocol, local, remote)?;
                 netstack::wait(|network| {
                     network
                         .start(protocol, id, local, Some(remote))

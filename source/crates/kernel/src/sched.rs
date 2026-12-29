@@ -225,7 +225,7 @@ impl Scheduler {
         // Create the descriptor/namespace/environment groups for the idle
         // process.  The user-mode `init` runs with this process context, so
         // syscalls such as open/read/write have a valid file-descriptor group.
-        proc.fork_groups(None, 0);
+        proc.fork_groups(None, 0).expect("allocate initial process groups");
         
         self.procs.add(proc).expect("register initial process");
         let proc_ptr = self.procs.get_mut_proc(pid).expect("registered initial process") as *mut Proc;
@@ -238,7 +238,7 @@ impl Scheduler {
         // Establish those standard descriptors here, after the namespace
         // mounts are installed and before any user-mode syscall runs.
         let p = unsafe { &mut *proc_ptr };
-        if setup_console_stdio(p) {
+        if setup_console_stdio(p).is_ok() {
             crate::serial::put_bytes(b"[sched] stdin/stdout/stderr = /dev/console\n");
         } else {
             crate::serial::put_bytes(b"[sched] could not open /dev/console for stdio\n");
@@ -630,26 +630,28 @@ impl Scheduler {
                 unsafe {
                     let mut ctx = Context::default();
                     let _resumed = crate::plan9_arch::hal::context::save_context(&mut ctx);
-                    #[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+                    #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
                     if _resumed != 0 { return; }
                     prev_proc.sched = crate::proc::Label {
+                        #[cfg(target_arch = "powerpc")]
+                        power32: Some(ctx),
                         #[cfg(target_arch = "powerpc64")]
                         power64: Some(ctx),
                         #[cfg(target_arch = "sparc64")]
                         sparc64: Some(ctx),
                         sp: ctx.rsp as u64,
                         pc: ctx.ret as u64,
-                        #[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
+                        #[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
                         rbx: ctx.rbx as u64,
-                        #[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
+                        #[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
                         rbp: ctx.rbp as u64,
-                        #[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
+                        #[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
                         r12: ctx.r12 as u64,
-                        #[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
+                        #[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
                         r13: ctx.r13 as u64,
-                        #[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
+                        #[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
                         r14: ctx.r14 as u64,
-                        #[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
+                        #[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
                         r15: ctx.r15 as u64,
                         #[cfg(target_arch = "aarch64")]
                         r25: ctx.r25,
@@ -692,6 +694,10 @@ impl Scheduler {
                 use crate::plan9_arch::hal::context::Label as ArchLabel;
                 use crate::proc::Label as ProcLabel;
                 let proc_label: &ProcLabel = &next.sched;
+                #[cfg(target_arch = "powerpc")]
+                if let Some(context) = &proc_label.power32 {
+                    crate::plan9_arch::hal::context::goto_context(context);
+                }
                 #[cfg(target_arch = "powerpc64")]
                 if let Some(context) = &proc_label.power64 {
                     crate::plan9_arch::hal::context::goto_context(context);
@@ -886,9 +892,9 @@ impl Scheduler {
         proc.wired = p.wired.clone();
 
         // Fork process groups based on flags
-        proc.fork_groups(Some(p), flags);
+        proc.fork_groups(Some(p), flags)?;
 
-        proc.exec_image = p.exec_image.as_ref().map(crate::dev::Chan::dup);
+        proc.exec_image = p.exec_image.as_ref().map(crate::dev::Chan::try_dup).transpose().map_err(|_| Error::Enomem)?;
         proc.native_plan9 = p.native_plan9;
         #[cfg(plan9_aout)]
         { proc.native_image = p.native_image.clone(); }
@@ -921,13 +927,13 @@ impl Scheduler {
         #[cfg(not(target_arch = "aarch64"))]
         proc.user_fp.data.copy_from_slice(&p.user_fp.data);
 
-        if let Err(error) = configure(&mut proc) {
+        if let Err(error) = configure(&mut proc).and_then(|_| crate::syscall::prepare_exit_wait(&mut proc)) {
             crate::init_loader::release_user_root(child_root);
             return Err(error);
         }
 
         let parent = proc.parent;
-        proc.state = State::Ready;
+        crate::syscall::set_user_ready(&mut proc);
         self.procs.add(proc).expect("register allocated process");
 
         // Add to parent's child count
@@ -1229,10 +1235,10 @@ pub fn schedinit() {
     init_scheduler();
 }
 
-pub(crate) fn setup_console_stdio(proc: &mut Proc) -> bool {
-    let Some(fgrp) = proc.fgrp.as_mut() else { return false };
-    let Ok(console) = crate::vfs::open(b"/dev/console", 2) else { return false };
-    fgrp.set_stdio(Box::new(crate::vfs::DevChanAdapter::new(console)))
+pub(crate) fn setup_console_stdio(proc: &mut Proc) -> crate::syscall::Result<()> {
+    let fgrp = proc.fgrp.as_ref().ok_or(crate::syscall::Error::Ebadfd)?;
+    let console = crate::vfs::open(b"/dev/console", 2)?;
+    fgrp.try_set_stdio(crate::vfs::DevChanAdapter::new(console))
 }
 
 /// Get current tick count

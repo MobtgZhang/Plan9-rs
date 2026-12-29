@@ -19,7 +19,8 @@ use crate::chan::Qid;
 use crate::dev::{self, Chan, DirEntry, Error as DevError, devs_mut};
 use crate::plan9_common::sync::{Mutex, Spinlock};
 use crate::proc::Chan as _;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
+use crate::atomic::AtomicU64;
 
 // ============================================================================
 // Constants
@@ -68,7 +69,7 @@ pub const MREPL: u32 = 0x10;
 pub const MBIND: u32 = 0x20;
 pub const MUNION: u32 = 0x40;
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct MountEntry {
     root: Chan,
     create: bool,
@@ -91,55 +92,201 @@ impl MountKey {
     }
 }
 
-pub(crate) type NamespaceMounts = alloc::collections::BTreeMap<MountKey, Vec<MountEntry>>;
+#[derive(Debug, Default)]
+pub(crate) struct NamespaceMounts(Vec<(MountKey, Vec<MountEntry>)>);
+
+impl NamespaceMounts {
+    pub(crate) fn try_copy(&self) -> Result<Self, alloc::collections::TryReserveError> {
+        let mut mounts = Vec::new();
+        mounts.try_reserve_exact(self.0.len())?;
+        for (key, entries) in &self.0 {
+            mounts.push((*key, copy_mount_entries(entries)?));
+        }
+        Ok(Self(mounts))
+    }
+
+    fn index(&self, key: MountKey) -> Result<usize, usize> {
+        self.0.binary_search_by_key(&key, |(key, _)| *key)
+    }
+
+    fn get(&self, key: MountKey) -> Option<&[MountEntry]> {
+        Some(&self.0[self.index(key).ok()?].1)
+    }
+
+    fn install(&mut self, key: MountKey, order: u32, entries: &mut Vec<MountEntry>, target: &mut Option<Chan>) -> Result<(), VfsError> {
+        match self.index(key) {
+            Ok(index) => {
+                let current = &mut self.0[index].1;
+                if order == 0 {
+                    core::mem::swap(current, entries);
+                } else {
+                    let added = entries.len();
+                    current.try_reserve(added).map_err(|_| VfsError::Enomem)?;
+                    current.append(entries);
+                    if order == MBEFORE {
+                        current.rotate_right(added);
+                    }
+                }
+            }
+            Err(index) => {
+                self.0.try_reserve(1).map_err(|_| VfsError::Enomem)?;
+                if order != 0 {
+                    entries.try_reserve(1).map_err(|_| VfsError::Enomem)?;
+                    entries.push(MountEntry { root: target.take().ok_or(VfsError::Einval)?, create: false });
+                    if order == MAFTER {
+                        entries.rotate_right(1);
+                    }
+                }
+                self.0.insert(index, (key, core::mem::take(entries)));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn copy_mount_entries(entries: &[MountEntry]) -> Result<Vec<MountEntry>, alloc::collections::TryReserveError> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(entries.len())?;
+    for entry in entries {
+        copy.push(MountEntry { root: entry.root.try_dup()?, create: entry.create });
+    }
+    Ok(copy)
+}
+
+#[cfg(test)]
+#[test_case]
+fn namespace_mount_heap_failure_preserves_existing_entries() {
+    fn dir(path: u64) -> Chan {
+        Chan::new(0, Qid::new(path, 0, dev::qidtype::DIR), 0)
+    }
+
+    let initial = crate::heap::stats().live_bytes;
+    {
+        let mut mounts = NamespaceMounts::default();
+        let mut target = Some(dir(1));
+        let key = MountKey::of(target.as_ref().unwrap());
+        let mut entries = vec![MountEntry { root: dir(2), create: true }];
+
+        let result = crate::heap::fail_allocation_on(1, || mounts.install(key, 0, &mut entries, &mut target));
+        assert!(matches!(result, Err(VfsError::Enomem)));
+        assert!(mounts.get(key).is_none());
+        assert_eq!(entries[0].root.qid.path, 2);
+
+        mounts.install(key, 0, &mut entries, &mut target).unwrap();
+        entries.push(MountEntry { root: dir(3), create: false });
+        let result = crate::heap::fail_allocation_on(1, || mounts.install(key, MBEFORE, &mut entries, &mut target));
+        assert!(matches!(result, Err(VfsError::Enomem)));
+        let current = mounts.get(key).unwrap();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].root.qid.path, 2);
+        assert!(current[0].create);
+        assert_eq!(entries[0].root.qid.path, 3);
+
+        mounts.install(key, MBEFORE, &mut entries, &mut target).unwrap();
+        let current = mounts.get(key).unwrap();
+        assert_eq!(current.len(), 2);
+        assert_eq!(current[0].root.qid.path, 3);
+        assert_eq!(current[1].root.qid.path, 2);
+    }
+    assert_eq!(crate::heap::stats().live_bytes, initial);
+}
+
+#[cfg(test)]
+#[test_case]
+fn namespace_fork_heap_failure_preserves_parent_mounts() {
+    use crate::proc::{Error, Pgrp};
+
+    let mut parent = Pgrp::try_new(1).unwrap();
+    let namespace = parent.namespace_mut().unwrap();
+    let dir = |qid, path: &[u8]| {
+        let mut chan = Chan::new(0, Qid::new(qid, 0, dev::qidtype::DIR), 0);
+        chan.namespace_path = Some(path.to_vec());
+        chan
+    };
+    namespace.root = Some(dir(1, b"/"));
+    namespace.dot = Some(dir(2, b"/work"));
+    namespace.noattach.store(true, Ordering::Relaxed);
+    let target = dir(3, b"/work/target");
+    let key = MountKey::of(&target);
+    let mut entries = vec![MountEntry { root: dir(4, b"/source"), create: true }];
+    namespace.mounts.lock().install(key, 0, &mut entries, &mut Some(target)).unwrap();
+
+    let namespace = parent.namespace().unwrap();
+    let initial = crate::heap::stats().live_bytes;
+    // Mount index, union, three channel paths, two Arcs and three Boxes.
+    for allocation in 1..=10 {
+        let result = crate::heap::fail_allocation_on(allocation, || Pgrp::try_fork(&parent, 2));
+        assert!(matches!(result, Err(Error::Enomem)));
+        assert_eq!(crate::heap::stats().live_bytes, initial);
+        assert_eq!(namespace.mounts.lock().get(key).unwrap()[0].root.qid.path, 4);
+    }
+
+    let child = Pgrp::try_fork(&parent, 2).unwrap();
+    let child_namespace = child.namespace().unwrap();
+    assert!(child_namespace.noattach.load(Ordering::Relaxed));
+    assert_eq!(child_namespace.dot.as_ref().unwrap().namespace_path.as_deref(), Some(&b"/work"[..]));
+    let mut replacement = vec![MountEntry { root: dir(5, b"/new-source"), create: false }];
+    child_namespace.mounts.lock().install(key, 0, &mut replacement, &mut None).unwrap();
+    assert_eq!(child_namespace.mounts.lock().get(key).unwrap()[0].root.qid.path, 5);
+    assert_eq!(namespace.mounts.lock().get(key).unwrap()[0].root.qid.path, 4);
+}
 
 // ============================================================================
 // Path helpers
 // ============================================================================
 
-/// Parse a path into components.
-pub fn parse_path(path: &[u8]) -> Vec<&[u8]> {
-    let mut components = Vec::new();
-    let mut i = 0;
-
-    while i < path.len() && path[i] == b'/' {
-        i += 1;
-    }
-
-    while i < path.len() {
-        let start = i;
-        while i < path.len() && path[i] != b'/' {
-            i += 1;
-        }
-        if i > start {
-            components.push(&path[start..i]);
-        }
-        while i < path.len() && path[i] == b'/' {
-            i += 1;
-        }
-    }
-
-    components
+fn path_components(path: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
+    path.split(|byte| *byte == b'/').filter(|component| !component.is_empty())
 }
 
 /// Last component of a path.
 pub fn file_name(path: &[u8]) -> Option<&[u8]> {
-    parse_path(path).last().copied()
+    path_components(path).next_back()
 }
 
-/// Parent directory of a path.
-pub fn parent_path(path: &[u8]) -> Option<Vec<u8>> {
-    let components = parse_path(path);
-    if components.len() <= 1 {
-        return Some(b"/".to_vec());
+pub(crate) fn copy_path_bytes(path: &[u8]) -> Result<Vec<u8>, VfsError> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(path.len())?;
+    copy.extend_from_slice(path);
+    Ok(copy)
+}
+
+fn prepend_components(queue: &mut VecDeque<Vec<u8>>, path: &[u8]) -> Result<(), VfsError> {
+    queue.try_reserve(path_components(path).count())?;
+    for component in path_components(path).rev() {
+        queue.push_front(copy_path_bytes(component)?);
+    }
+    Ok(())
+}
+
+fn parent_path(path: &[u8]) -> &[u8] {
+    let Some(last) = path.iter().rposition(|byte| *byte != b'/') else { return b"/" };
+    match path[..last].iter().rposition(|byte| *byte == b'/') {
+        Some(index) if index > 0 => &path[..index],
+        _ => b"/",
+    }
+}
+
+#[cfg(test)]
+#[test_case]
+fn path_lookup_heap_failure_preserves_root() {
+    fn resolve(path: &[u8]) -> Result<Chan, VfsError> {
+        namec(path, NamecMode::Walk, 0, 0)
     }
 
-    let mut result = Vec::new();
-    for comp in components.iter().take(components.len() - 1) {
-        result.push(b'/');
-        result.extend_from_slice(comp);
+    let root = resolve(b"/").unwrap();
+    let device = resolve(b"/dev").unwrap();
+    let initial = crate::heap::stats().live_bytes;
+    for (path, allocations) in [(&b"///./../."[..], 6), (&b"/dev"[..], 5)] {
+        for allocation in 1..=allocations {
+            let result = crate::heap::fail_allocation_on(allocation, || resolve(path));
+            assert!(matches!(result, Err(VfsError::Enomem)));
+            assert_eq!(crate::heap::stats().live_bytes, initial);
+        }
     }
-    Some(result)
+    assert_eq!(resolve(b"///./../.").unwrap().qid.path, root.qid.path);
+    assert_eq!(resolve(b"/dev/./../dev/").unwrap().qid.path, device.qid.path);
+    assert_eq!(crate::heap::stats().live_bytes, initial);
 }
 
 fn parse_path_start(path: &[u8]) -> (PathStart, Option<&[u8]>) {
@@ -358,6 +505,12 @@ pub enum VfsError {
     Remote(dev::RemoteError),
 }
 
+impl From<alloc::collections::TryReserveError> for VfsError {
+    fn from(_: alloc::collections::TryReserveError) -> Self {
+        Self::Enomem
+    }
+}
+
 impl VfsError {
     pub fn to_isize(&self) -> isize {
         match self {
@@ -441,16 +594,16 @@ fn root_device_index() -> Option<usize> {
 /// populate the namespace.  Without bridging the two representations,
 /// relative paths in `namec` kept resolving against the root — the
 /// classic "ls always lists /" bug.
-fn proc_namespace_dot() -> Option<Chan> {
-    let proc = crate::proc::curproc()?;
+fn proc_namespace_dot() -> Result<Option<Chan>, VfsError> {
+    let Some(proc) = crate::proc::curproc() else { return Ok(None) };
     if let Some(dot) = proc.dot.as_ref() {
-        if let Some(c) = dot.dev_chan() {
-            return Some(c);
+        if let Some(chan) = dot.try_dev_chan()? {
+            return Ok(Some(chan));
         }
     }
-    let pgrp = proc.pgrp.as_ref()?;
-    let ns = pgrp.namespace()?;
-    ns.dot.as_ref().map(|c| c.dup())
+    let dot = proc.pgrp.as_ref().and_then(|pgrp| pgrp.namespace())
+        .and_then(|ns| ns.dot.as_ref());
+    Ok(dot.map(Chan::try_dup).transpose()?)
 }
 
 // ============================================================================
@@ -498,11 +651,14 @@ fn remove_on(chan: &mut Chan) -> Result<(), VfsError> {
     device.remove(chan).map_err(VfsError::from_dev_error)
 }
 
-fn append_component(path: &mut Vec<u8>, component: &[u8]) {
-    if path.as_slice() != b"/" {
+fn append_component(path: &mut Vec<u8>, component: &[u8]) -> Result<(), VfsError> {
+    let separator = path.as_slice() != b"/";
+    path.try_reserve(component.len() + usize::from(separator))?;
+    if separator {
         path.push(b'/');
     }
     path.extend_from_slice(component);
+    Ok(())
 }
 
 fn path_start(path: &[u8], unmount_source: bool) -> Result<(Chan, Option<Vec<u8>>, Option<&[u8]>), VfsError> {
@@ -517,7 +673,7 @@ fn path_start(path: &[u8], unmount_source: bool) -> Result<(Chan, Option<Vec<u8>
 
     let (chan, current_path) = match start {
         PathStart::Root => {
-            (namespace_root()?, Some(b"/".to_vec()))
+            (namespace_root()?, Some(copy_path_bytes(b"/")?))
         }
 
         PathStart::Special(c) => {
@@ -534,11 +690,11 @@ fn path_start(path: &[u8], unmount_source: bool) -> Result<(Chan, Option<Vec<u8>
         }
 
         PathStart::Current => {
-            if let Some(dot) = proc_namespace_dot() {
-                let path = dot.namespace_path.clone();
+            if let Some(dot) = proc_namespace_dot()? {
+                let path = dot.namespace_path.as_deref().map(copy_path_bytes).transpose()?;
                 (dot, path)
             } else {
-                (namespace_root()?, Some(b"/".to_vec()))
+                (namespace_root()?, Some(copy_path_bytes(b"/")?))
             }
         }
     };
@@ -571,7 +727,8 @@ impl PathLookup {
     fn start(path: &[u8], unmount_source: bool) -> Result<Self, VfsError> {
         let must_be_directory = path.ends_with(b"/") || path.ends_with(b"/.");
         let (current, path, rest) = path_start(path, unmount_source)?;
-        let components = rest.map(parse_path).unwrap_or_default().into_iter().map(<[u8]>::to_vec).collect();
+        let mut components = VecDeque::new();
+        prepend_components(&mut components, rest.unwrap_or_default())?;
         Ok(Self { components, path, current: Some(current), component: None, pending: None,
             for_create: false, create_parent: None, missing_name: None, walk_error: None, must_be_directory,
             follow_final_mount: true, final_mounts: None, follow_symlinks: true, followed_symlinks: 0 })
@@ -623,12 +780,12 @@ impl PathLookup {
                     }
                     let mut parent = self.create_parent.take().ok_or(VfsError::Eperm)?;
                     parent.namespace_path = self.path.take();
-                    self.missing_name = Some(name.as_bytes().to_vec());
+                    self.missing_name = self.component.take().map(|(name, _)| name);
                     return Ok(Some(parent));
                 };
                 candidate.flag &= !dev::MOUNT_POINT;
                 if self.path.is_some() {
-                    if let Some(child) = boot_mount_child(&candidate, name.as_bytes()) {
+                    if let Some(child) = boot_mount_child(&candidate, name.as_bytes())? {
                         self.current = Some(child);
                         self.component = None;
                         self.walk_error = None;
@@ -639,7 +796,7 @@ impl PathLookup {
                     self.pending = Some((candidate, walk));
                     continue;
                 }
-                let parent = candidate.dup();
+                let parent = candidate.try_dup()?;
                 match candidate.walk_to(name) {
                     Ok(Some(qid)) if qid.type_ & dev::qidtype::LINK != 0
                         && (self.follow_symlinks || !self.components.is_empty()) =>
@@ -653,16 +810,13 @@ impl PathLookup {
                         if length > 4096 {
                             return Err(VfsError::Enametoolong);
                         }
-                        let mut target = vec![0; length];
+                        let mut target = Vec::new();
+                        target.try_reserve_exact(length)?;
+                        target.resize(length, 0);
                         let read = candidate.readlink(&mut target)?;
                         target.truncate(read);
                         let base = if target.starts_with(b"/") { namespace_root()? } else { parent };
-                        let mut target_components: VecDeque<Vec<u8>> = parse_path(&target)
-                            .into_iter()
-                            .map(<[u8]>::to_vec)
-                            .collect();
-                        target_components.append(&mut self.components);
-                        self.components = target_components;
+                        prepend_components(&mut self.components, &target)?;
                         self.current = Some(base);
                         self.component = None;
                         self.pending = None;
@@ -684,8 +838,8 @@ impl PathLookup {
             let mut current = self.current.take().ok_or(VfsError::Eio)?;
             let Some(component) = self.components.pop_front() else {
                 if self.follow_final_mount && self.path.is_some() {
-                    if let Some(entries) = namespace_mounts(&current) {
-                        current = entries[0].root.dup();
+                    if let Some(entries) = namespace_mounts(&current)? {
+                        current = entries[0].root.try_dup()?;
                         current.flag |= dev::MOUNT_POINT;
                         self.final_mounts = Some(entries);
                     }
@@ -704,40 +858,39 @@ impl PathLookup {
                 continue;
             }
             if let Some(path) = self.path.as_ref().filter(|_| component == b"..") {
-                let parent = parent_path(path).unwrap_or_else(|| b"/".to_vec());
-                for part in parse_path(&parent).into_iter().rev() {
-                    self.components.push_front(part.to_vec());
-                }
-                self.path = Some(b"/".to_vec());
+                prepend_components(&mut self.components, parent_path(path))?;
+                self.path = Some(copy_path_bytes(b"/")?);
                 self.current = Some(namespace_root()?);
                 continue;
             }
-            let mounts = self.path.as_ref().and_then(|_| namespace_mounts(&current));
-            if let Some(path) = &mut self.path {
-                append_component(path, &component);
-            }
-            let can_create = self.for_create && self.components.is_empty();
-            let candidates = match mounts {
-                Some(entries) => {
-                    if can_create {
-                        self.create_parent = entries.iter().find(|entry| entry.create).map(|entry| entry.root.dup());
-                    }
-                    entries.into_iter().map(|entry| entry.root).collect()
-                }
-                None => {
-                    if can_create {
-                        self.create_parent = Some(current.dup());
-                    }
-                    vec![current]
-                }
+            let mounts = if let Some(path) = &mut self.path {
+                append_component(path, &component)?;
+                namespace_mounts(&current)?
+            } else {
+                None
             };
+            let can_create = self.for_create && self.components.is_empty();
+            let mut candidates = Vec::new();
+            candidates.try_reserve_exact(mounts.as_ref().map_or(1, Vec::len))?;
+            if let Some(entries) = mounts {
+                if can_create {
+                    self.create_parent = entries.iter().find(|entry| entry.create)
+                        .map(|entry| entry.root.try_dup()).transpose()?;
+                }
+                candidates.extend(entries.into_iter().map(|entry| entry.root));
+            } else {
+                if can_create {
+                    self.create_parent = Some(current.try_dup()?);
+                }
+                candidates.push(current);
+            }
             self.component = Some((component, candidates.into_iter()));
         }
     }
 }
 
 fn namespace_root() -> Result<Chan, VfsError> {
-    if let Some(root) = get_root_chan() {
+    if let Some(root) = ROOT_CHAN.lock().as_ref().map(Chan::try_dup).transpose()? {
         return Ok(root);
     }
     attach_device(root_device_index().ok_or(VfsError::Enoent)?, None, 0)
@@ -758,17 +911,7 @@ pub fn mount_children(parent: &Chan) -> Vec<String> {
 impl Chan {
     /// Duplicate a reference to the same channel.
     pub fn dup(&self) -> Self {
-        self.incref();
-        Self {
-            dev: self.dev,
-            qid: self.qid,
-            mode: self.mode,
-            flag: self.flag,
-            offset: self.offset,
-            namespace_path: self.namespace_path.clone(),
-            aux: self.aux.clone(),
-            refcount: Mutex::new(self.refcount()),
-        }
+        self.clone()
     }
 
     pub fn parent(&mut self) -> Result<Chan, VfsError> {
@@ -858,18 +1001,30 @@ pub fn open(path: &[u8], mode: u32) -> Result<Chan, VfsError> {
 pub struct DevChanAdapter {
     chan: Chan,
     directory_records: Option<alloc::sync::Arc<[u8]>>,
+    remove_on_publish: bool,
 }
 
 impl DevChanAdapter {
     pub fn new(chan: Chan) -> Self {
-        Self { chan, directory_records: None }
+        Self { chan, directory_records: None, remove_on_publish: false }
     }
 
-    fn into_file(self) -> alloc::boxed::Box<dyn crate::proc::Chan> {
+    fn into_file(mut self) -> crate::syscall::Result<alloc::boxed::Box<dyn crate::proc::Chan>> {
         if let Some(id) = crate::procfs::fd_target(&self.chan) {
             crate::devfd::FdReport::process(self.chan, id)
         } else {
-            alloc::boxed::Box::new(self)
+            // The device checked ORCLOSE permissions during open. Delay
+            // removal until the caller can actually close the descriptor.
+            self.remove_on_publish = self.chan.flag & crate::chan::chanflag::CRCLOSE != 0;
+            self.chan.flag &= !crate::chan::chanflag::CRCLOSE;
+            let storage = match alloc::boxed::Box::<Self>::try_new_uninit() {
+                Ok(storage) => storage,
+                Err(_) => {
+                    crate::proc::Chan::close(&mut self);
+                    return Err(crate::syscall::Error::Enomem);
+                }
+            };
+            Ok(alloc::boxed::Box::write(storage, self))
         }
     }
 
@@ -949,7 +1104,7 @@ impl DevChanAdapter {
 fn local_directory_records(chan: &Chan) -> crate::proc::Result<Vec<u8>> {
     use crate::proc::Error;
 
-    let mut directory = chan.dup();
+    let mut directory = chan.try_dup().map_err(|_| Error::Enomem)?;
     let mut names = Vec::new();
     let mut buffer = [0; 512];
     loop {
@@ -957,25 +1112,23 @@ fn local_directory_records(chan: &Chan) -> crate::proc::Result<Vec<u8>> {
         if count == 0 {
             break;
         }
+        names.try_reserve(count).map_err(|_| Error::Enomem)?;
         names.extend_from_slice(&buffer[..count]);
     }
     let mut records = Vec::new();
     for name in names.split(|byte| *byte == b'\n').filter(|name| !name.is_empty()) {
         let name = core::str::from_utf8(name).map_err(|_| Error::Eio)?;
-        let path = chan.namespace_path.as_ref().map(|parent| {
-            let mut path = parent.clone();
-            if path != b"/" {
-                path.push(b'/');
-            }
-            path.extend_from_slice(name.as_bytes());
-            path
-        });
-        let mut child = match boot_mount_child(chan, name.as_bytes()) {
+        let path = chan.namespace_path.as_deref().map(|parent| {
+            let mut path = copy_path_bytes(parent)?;
+            append_component(&mut path, name.as_bytes())?;
+            Ok::<_, VfsError>(path)
+        }).transpose().map_err(|_| Error::Enomem)?;
+        let mut child = match boot_mount_child(chan, name.as_bytes()).map_err(|_| Error::Enomem)? {
             Some(mounted) => mounted,
             None => {
-                let mut child = chan.dup();
+                let mut child = chan.try_dup().map_err(|_| Error::Enomem)?;
                 match child.walk_to(name) {
-                    Ok(Some(_)) => namespace_mounts(&child)
+                    Ok(Some(_)) => namespace_mounts(&child).map_err(|_| Error::Enomem)?
                         .and_then(|entries| entries.into_iter().next().map(|entry| entry.root))
                         .unwrap_or(child),
                     Ok(None) => continue,
@@ -986,7 +1139,9 @@ fn local_directory_records(chan: &Chan) -> crate::proc::Result<Vec<u8>> {
             }
         };
         child.namespace_path = path;
-        records.extend(crate::devmnt::stat_record(&mut child, true).map_err(|_| Error::Eio)?);
+        let record = crate::devmnt::stat_record(&mut child, true).map_err(|_| Error::Eio)?;
+        records.try_reserve(record.len()).map_err(|_| Error::Enomem)?;
+        records.extend(record);
     }
     Ok(records)
 }
@@ -1005,8 +1160,16 @@ impl crate::proc::Chan for DevChanAdapter {
         Some(chan)
     }
 
+    fn try_dev_chan(&self) -> Result<Option<Chan>, alloc::collections::TryReserveError> {
+        let mut chan = self.chan.try_dup()?;
+        chan.flag &= !crate::chan::chanflag::CRCLOSE;
+        Ok(Some(chan))
+    }
+
     fn io_device_chan(&self) -> Option<Chan> {
-        self.dev_chan()
+        let mut chan = self.chan.dup_for_io();
+        chan.flag &= !crate::chan::chanflag::CRCLOSE;
+        Some(chan)
     }
 
     fn read(&mut self, buf: &mut [u8]) -> crate::proc::Result<usize> {
@@ -1067,6 +1230,12 @@ impl crate::proc::Chan for DevChanAdapter {
         }
     }
 
+    fn publish(&mut self) {
+        if core::mem::take(&mut self.remove_on_publish) {
+            self.chan.flag |= crate::chan::chanflag::CRCLOSE;
+        }
+    }
+
     fn pending_close(&mut self) -> Option<crate::devmnt::PendingClose> {
         crate::devmnt::PendingClose::start(&mut self.chan)
     }
@@ -1117,10 +1286,15 @@ impl crate::proc::Chan for DevChanAdapter {
         Ok(position)
     }
 
-    fn dup(&self) -> alloc::boxed::Box<dyn crate::proc::Chan> {
-        let mut chan = self.chan.dup();
+    fn try_dup(&self) -> crate::proc::Result<alloc::boxed::Box<dyn crate::proc::Chan>> {
+        let mut chan = self.chan.try_dup().map_err(|_| crate::proc::Error::Enomem)?;
         chan.flag &= !crate::chan::chanflag::CRCLOSE;
-        alloc::boxed::Box::new(Self { chan, directory_records: self.directory_records.clone() })
+        let copy = alloc::boxed::Box::try_new(Self {
+            chan,
+            directory_records: self.directory_records.clone(),
+            remove_on_publish: false,
+        }).map_err(|_| crate::proc::Error::Enomem)?;
+        Ok(copy)
     }
 
     fn stat(&mut self) -> crate::proc::Result<crate::dev::DirEntry> {
@@ -1142,20 +1316,23 @@ fn fgrp() -> Option<&'static mut crate::proc::Fgrp> {
 }
 
 pub(crate) fn alloc_device_channel(proc: &crate::proc::Proc, chan: Chan, close_on_exec: bool) -> crate::syscall::Result<i32> {
-    alloc_channel(proc, DevChanAdapter::new(chan).into_file(), close_on_exec)
+    let file = Box::try_new(DevChanAdapter::new(chan)).map_err(|_| crate::syscall::Error::Enomem)?;
+    alloc_channel(proc, file, close_on_exec)
 }
 
-pub(crate) fn fd_channel(fd: i32) -> Option<alloc::boxed::Box<dyn crate::proc::Chan>> {
-    if fd < 0 {
-        return None;
-    }
-    fgrp().and_then(|f| f.get_channel(fd))
+pub(crate) fn fd_channel(fd: i32) -> crate::proc::Result<Option<Box<dyn crate::proc::Chan>>> {
+    fgrp().map(|group| group.get_channel(fd)).transpose().map(Option::flatten)
+}
+
+pub(crate) fn has_fd_channel(fd: i32) -> bool {
+    fgrp().is_some_and(|group| group.has_channel(fd))
 }
 
 pub(crate) enum PathOperation {
     Open { mode: u32, destination: Option<i32> },
     Create { mode: u32, perm: u32, destination: Option<i32> },
     Remove,
+    Rename(Vec<u8>),
     Stat(crate::syscall::StatOutput),
     Wstat(Vec<u8>),
     Permissions(PermissionChange),
@@ -1212,7 +1389,7 @@ impl PendingPath {
             PathOperation::Mount { .. } | PathOperation::Unmount(_) | PathOperation::Chdir(_) => {
                 PathLookup::mount_target(path)?
             }
-            PathOperation::Remove => PathLookup::no_follow(path)?,
+            PathOperation::Remove | PathOperation::Rename(_) => PathLookup::no_follow(path)?,
             _ => PathLookup::new(path)?,
         };
         if let PathOperation::Create { perm, .. } = operation {
@@ -1248,7 +1425,7 @@ impl PendingPath {
                     }
                     let wire_mode = if native { clean_mode } else { clean_mode & !ORCLOSE };
                     let operation = if let Some(name) = &missing_name {
-                        FidOperation::Create { mode: wire_mode as u8, perm: *perm, name: name.clone() }
+                        FidOperation::Create { mode: wire_mode as u8, perm: *perm, name: copy_path_bytes(name)? }
                     } else {
                         let remote_mode = if directory { wire_mode } else { wire_mode | OTRUNC };
                         FidOperation::Open(remote_mode as u8)
@@ -1277,6 +1454,39 @@ impl PendingPath {
                             return Ok(Some(0));
                         }
                     }
+                }
+                PathOperation::Rename(target) => {
+                    if let Some(source) = self.resolved.take() {
+                        if source.dev != chan.dev {
+                            return Err(Error::Enotsup);
+                        }
+                        let name = file_name(target).ok_or(Error::Einval)?;
+                        let name = core::str::from_utf8(name).map_err(|_| Error::Einval)?;
+                        let parent = if missing_name.is_some() {
+                            chan
+                        } else {
+                            if chan.flag & dev::MOUNT_POINT != 0 {
+                                return Err(Error::Eismtpt);
+                            }
+                            if MountKey::of(&source) != MountKey::of(&chan) {
+                                return Err(Error::Eexists);
+                            }
+                            chan.parent()?
+                        };
+                        let device = devs_mut().get_mut(source.dev).ok_or(Error::Enoent)?;
+                        return device.rename(&source, &parent, name).map(|()| Some(0)).map_err(Error::from);
+                    }
+                    if dev::devs().find_by_char('f') != Some(chan.dev) {
+                        return Err(Error::Enotsup);
+                    }
+                    if chan.flag & dev::MOUNT_POINT != 0 {
+                        return Err(Error::Eismtpt);
+                    }
+                    let mut lookup = PathLookup::no_follow(target)?;
+                    let directory = chan.qid.type_ & dev::qidtype::DIR != 0;
+                    lookup.creating(if directory { 0x8000_0000 } else { 0 })?;
+                    self.resolved = Some(chan);
+                    self.lookup = Some(lookup);
                 }
                 PathOperation::Chdir(path) => {
                     syscall::change_directory(proc, chan, path)?;
@@ -1310,6 +1520,8 @@ impl PendingPath {
                         if let Some(target) = self.resolved.take() {
                             let transport = if crate::devsrv::is_service(&chan) {
                                 crate::devsrv::open_service(&chan, 0)?.open_id()
+                            } else if crate::devfd::is_descriptor(&chan) {
+                                crate::devfd::reopen(&chan, 0, proc.native_plan9)?.open_id()
                             } else {
                                 None
                             };
@@ -1334,13 +1546,13 @@ impl PendingPath {
                         return Ok(Some(fd as usize));
                     }
                     self.opening = Some(DirectoryOpens::new(chan, clean_mode as u8,
-                        mounts.filter(|_| clean_mode == 0), native));
+                        mounts.filter(|_| clean_mode == 0), native)?);
                 }
                 PathOperation::List { .. } => {
                     if chan.qid.type_ & dev::qidtype::DIR == 0 {
                         return Err(Error::Enotdir);
                     }
-                    self.opening = Some(DirectoryOpens::new(chan, 0, mounts, false));
+                    self.opening = Some(DirectoryOpens::new(chan, 0, mounts, false)?);
                 }
                 PathOperation::Stat(output) => {
                     self.io = crate::devmnt::PendingIo::stat(&chan, *output, true);
@@ -1379,7 +1591,7 @@ impl PendingPath {
             let Some(chan) = mutation.open_channel(proc.has_pending_signals())? else { return Ok(None) };
             return match self.operation {
                 PathOperation::Create { mode, destination, .. } => {
-                    let file = DevChanAdapter::new(chan).into_file();
+                    let file = DevChanAdapter::new(chan).into_file()?;
                     Ok(Some(install_open_channel(proc, file, mode & OCEXEC != 0, destination)? as usize))
                 }
                 PathOperation::Remove => Ok(Some(0)),
@@ -1395,9 +1607,9 @@ impl PendingPath {
             self.opening = None;
             if let PathOperation::Open { mode, destination } = self.operation {
                 let channel: alloc::boxed::Box<dyn crate::proc::Chan> = if union {
-                    alloc::boxed::Box::new(UnionDirectory::new(opened))
+                    alloc::boxed::Box::try_new(UnionDirectory::try_new(opened)?).map_err(|_| Error::Enomem)?
                 } else {
-                    opened.pop().ok_or(Error::Eio)?.into_file()
+                    opened.pop().ok_or(Error::Eio)?.into_file()?
                 };
                 return Ok(Some(install_open_channel(proc, channel, mode & OCEXEC != 0, destination)? as usize));
             }
@@ -1434,7 +1646,7 @@ fn root_acl(proc: &crate::proc::Proc, mut chan: Chan, uid: u32, bits: u32, query
 fn open_special(proc: &crate::proc::Proc, chan: &Chan, mode: u32, close_on_exec: bool, destination: Option<i32>) -> crate::syscall::Result<Option<i32>> {
     if let Some(image) = crate::procfs::open_exec_image(chan, mode) {
         let image = image.map_err(VfsError::from_dev_error)?;
-        return install_open_channel(proc, DevChanAdapter::new(image).into_file(), close_on_exec, destination).map(Some);
+        return install_open_channel(proc, DevChanAdapter::new(image).into_file()?, close_on_exec, destination).map(Some);
     }
     if crate::devfd::is_descriptor(chan) {
         return install_open_channel(proc, crate::devfd::reopen(chan, mode, proc.native_plan9)?, close_on_exec, destination).map(Some);
@@ -1444,6 +1656,80 @@ fn open_special(proc: &crate::proc::Proc, chan: &Chan, mode: u32, close_on_exec:
         return install_open_channel(proc, published, close_on_exec, destination).map(Some);
     }
     Ok(None)
+}
+
+#[cfg(test)]
+#[test_case]
+fn proc_text_open_heap_failure_keeps_the_image_and_destination() {
+    use crate::proc::{Proc, State};
+    use crate::syscall::Error;
+
+    let mut target = Proc::try_boxed(None).unwrap();
+    target.state = State::Stopped;
+    let mut image = Chan::new(0, Qid::new(19, 0, dev::qidtype::FILE), 0);
+    image.namespace_path = Some(b"/bin/example".to_vec());
+    target.exec_image = Some(image);
+    let processes = crate::proc::proctable_mut();
+    let pid = processes.assign_id(&mut target).unwrap();
+    let path = target.id().qid_path(crate::procfs::ProcQid::Text as u8);
+    assert_eq!(processes.add(target), Some(pid));
+    let device = dev::devs().find_by_char('p').unwrap();
+    let text = Chan::new(device, Qid::new(path, 0, dev::qidtype::FILE), 0);
+
+    let mut reader = Proc::new();
+    reader.fork_groups(None, 0).unwrap();
+    let current = DevChanAdapter::new(Chan::new(0, Qid::new(11, 0, dev::qidtype::FILE), 0));
+    assert!(reader.fgrp.as_deref().unwrap().set_fd(3, alloc::boxed::Box::new(current)));
+    let read = |reader: &mut Proc| crate::proc::with_syscall_proc(reader, |reader| {
+        open_special(reader, &text, 0, false, Some(3))
+    });
+    let initial = crate::heap::stats().live_bytes;
+    // Image path, file adapter, shared channel owner and descriptor.
+    for allocation in 1..=4 {
+        let result = crate::heap::fail_allocation_on(allocation, || read(&mut reader));
+        assert!(matches!(result, Err(Error::Enomem)));
+        assert_eq!(crate::heap::stats().live_bytes, initial);
+        let file = reader.fgrp.as_deref().unwrap().get_channel(3).unwrap().unwrap();
+        assert_eq!(file.dev_chan().unwrap().qid.path, 11);
+    }
+    assert_eq!(read(&mut reader).unwrap(), Some(3));
+    let target = crate::proc::proctable_mut().remove(pid).unwrap();
+    assert_eq!(target.exec_image.as_ref().unwrap().namespace_path.as_deref(), Some(&b"/bin/example"[..]));
+    let file = reader.fgrp.as_deref().unwrap().get_channel(3).unwrap().unwrap();
+    assert_eq!(file.dev_chan().unwrap().qid.path, 19);
+}
+
+#[cfg(test)]
+#[test_case]
+fn local_remove_on_close_requires_a_published_descriptor() {
+    use crate::proc::Proc;
+    use crate::syscall::Error;
+
+    let mut process = Proc::new();
+    process.fork_groups(None, 0).unwrap();
+    let device = dev::devs().find_by_char('e').unwrap();
+    let root = || Chan::new(device, Qid::new(0, 0, dev::qidtype::DIR), 0);
+    let name = "remove-on-close";
+    crate::proc::with_syscall_proc(&mut process, |proc| {
+        root().create(name, 0, 0o600).unwrap();
+        let opened = || {
+            let mut chan = root();
+            chan.walk_to(name).unwrap().unwrap();
+            mark_remove_on_close(&mut chan, ORCLOSE, true);
+            chan.open(ORCLOSE as u8).unwrap();
+            chan
+        };
+        let install = |chan| install_open_channel(proc, DevChanAdapter::new(chan).into_file()?, false, None);
+        for allocation in 1..=3 {
+            let chan = opened();
+            let result = crate::heap::fail_allocation_on(allocation, || install(chan));
+            assert!(matches!(result, Err(Error::Enomem)));
+            assert!(root().walk_to(name).unwrap().is_some());
+        }
+        let fd = install(opened()).unwrap();
+        drop(proc.fgrp.as_deref().unwrap().close_fd(fd).unwrap());
+        assert!(matches!(root().walk_to(name), Err(VfsError::Enoent)));
+    });
 }
 
 fn install_open_channel(proc: &crate::proc::Proc, chan: Box<dyn crate::proc::Chan>, close_on_exec: bool, destination: Option<i32>) -> crate::syscall::Result<i32> {
@@ -1467,18 +1753,25 @@ struct DirectoryOpens {
 }
 
 impl DirectoryOpens {
-    fn new(chan: Chan, mode: u8, entries: Option<Vec<MountEntry>>, native: bool) -> Self {
+    fn new(chan: Chan, mode: u8, entries: Option<Vec<MountEntry>>, native: bool) -> Result<Self, VfsError> {
         let entries = entries.filter(|entries| entries.len() > 1 && chan.qid.type_ & dev::qidtype::DIR != 0);
         let union = entries.is_some();
-        let mount_point = chan.flag & dev::MOUNT_POINT;
-        let path = chan.namespace_path.clone();
-        let channels = entries.map_or_else(|| vec![chan], |entries| entries.into_iter().map(|entry| {
-            let mut root = entry.root;
-            root.flag |= mount_point;
-            root.namespace_path = path.clone();
-            root
-        }).collect());
-        Self { channels: channels.into_iter(), opened: Vec::new(), active: None, listener: None, mode, union, native }
+        let count = entries.as_ref().map_or(1, Vec::len);
+        let mut channels = Vec::new();
+        let mut opened = Vec::new();
+        channels.try_reserve_exact(count)?;
+        opened.try_reserve_exact(count)?;
+        if let Some(entries) = entries {
+            for entry in entries {
+                let mut root = entry.root;
+                root.flag |= chan.flag & dev::MOUNT_POINT;
+                root.namespace_path = chan.namespace_path.as_deref().map(copy_path_bytes).transpose()?;
+                channels.push(root);
+            }
+        } else {
+            channels.push(chan);
+        }
+        Ok(Self { channels: channels.into_iter(), opened, active: None, listener: None, mode, union, native })
     }
 
     fn progress(&mut self, interrupted: bool) -> Result<Option<Vec<DevChanAdapter>>, VfsError> {
@@ -1521,7 +1814,7 @@ impl DirectoryOpens {
             };
             match result {
                 Ok(Some(chan)) => self.opened.push(DevChanAdapter::new(chan)),
-                Err(error) if matches!(error, VfsError::Eintr) || !self.union => return Err(error),
+                Err(error) if matches!(error, VfsError::Eintr | VfsError::Enomem) || !self.union => return Err(error),
                 _ => {}
             }
         }
@@ -1582,7 +1875,7 @@ impl Drop for ListNames {
 fn alloc_channel(proc: &crate::proc::Proc, chan: alloc::boxed::Box<dyn crate::proc::Chan>, close_on_exec: bool) -> crate::syscall::Result<i32> {
     use crate::syscall::Error;
     let group = proc.fgrp.as_deref().ok_or(Error::Eperm)?;
-    let fd = group.alloc_fd_with_exec_mode(chan, close_on_exec);
+    let fd = group.try_alloc_fd_with_exec_mode(chan, close_on_exec)?;
     if fd < 0 {
         Err(if proc.native_plan9 { Error::Enofd } else { Error::Enomem })
     } else {
@@ -1691,8 +1984,9 @@ impl Drop for PendingUnionRead {
 struct UnionDirectory(Arc<Spinlock<UnionCursor>>);
 
 impl UnionDirectory {
-    fn new(directories: Vec<DevChanAdapter>) -> Self {
-        Self(Arc::new(Spinlock::new(UnionCursor { directories, index: 0, offset: 0, busy: false })))
+    fn try_new(directories: Vec<DevChanAdapter>) -> Result<Self, VfsError> {
+        let cursor = UnionCursor { directories, index: 0, offset: 0, busy: false };
+        Ok(Self(Arc::try_new(Spinlock::new(cursor)).map_err(|_| VfsError::Enomem)?))
     }
 }
 
@@ -1730,6 +2024,9 @@ impl crate::proc::Chan for UnionDirectory {
     fn dev(&self) -> usize { self.0.lock().directories[0].dev() }
     fn stat(&mut self) -> crate::proc::Result<DirEntry> { self.0.lock().directories[0].stat() }
     fn dev_chan(&self) -> Option<Chan> { self.0.lock().directories[0].dev_chan() }
+    fn try_dev_chan(&self) -> Result<Option<Chan>, alloc::collections::TryReserveError> {
+        self.0.lock().directories[0].try_dev_chan()
+    }
     fn access_mode(&self) -> u8 { 0 }
     fn offset(&self) -> u64 { self.0.lock().offset }
 
@@ -1750,8 +2047,9 @@ impl crate::proc::Chan for UnionDirectory {
         }
     }
 
-    fn dup(&self) -> alloc::boxed::Box<dyn crate::proc::Chan> {
-        alloc::boxed::Box::new(Self(self.0.clone()))
+    fn try_dup(&self) -> crate::proc::Result<alloc::boxed::Box<dyn crate::proc::Chan>> {
+        let copy = alloc::boxed::Box::try_new(Self(self.0.clone())).map_err(|_| crate::proc::Error::Enomem)?;
+        Ok(copy)
     }
 }
 
@@ -1761,7 +2059,7 @@ fn finish_local_create(proc: &crate::proc::Proc, mut chan: Chan, mode: u32, dire
         return install_open_channel(proc, file, close_on_exec, destination);
     }
     if chan.flag & dev::CREATED_OPEN != 0 {
-        let file = DevChanAdapter::new(chan).into_file();
+        let file = DevChanAdapter::new(chan).into_file()?;
         return install_open_channel(proc, file, close_on_exec, destination);
     }
     chan.open(mode as u8)?;
@@ -1773,17 +2071,17 @@ fn finish_local_create(proc: &crate::proc::Proc, mut chan: Chan, mode: u32, dire
     if !directory {
         crate::dev::dev_truncate(&mut chan).map_err(VfsError::from_dev_error)?;
     }
-    let file = DevChanAdapter::new(chan).into_file();
+    let file = DevChanAdapter::new(chan).into_file()?;
     install_open_channel(proc, file, close_on_exec, destination)
 }
 
 pub fn sys_read(fd: i32, buf: &mut [u8]) -> Result<usize, VfsError> {
-    let mut chan = fd_channel(fd).ok_or(VfsError::Ebadfd)?;
+    let mut chan = fd_channel(fd).map_err(|_| VfsError::Enomem)?.ok_or(VfsError::Ebadfd)?;
     chan.read(buf).map_err(|_| VfsError::Eio)
 }
 
 pub fn sys_write(fd: i32, buf: &[u8]) -> Result<usize, VfsError> {
-    let mut chan = fd_channel(fd).ok_or(VfsError::Ebadfd)?;
+    let mut chan = fd_channel(fd).map_err(|_| VfsError::Enomem)?.ok_or(VfsError::Ebadfd)?;
     chan.write(buf).map_err(|_| VfsError::Eio)
 }
 
@@ -1830,10 +2128,6 @@ pub fn init_vfs() {
     // Mount table starts empty; the root channel is installed during boot.
 }
 
-pub fn get_root_chan() -> Option<Chan> {
-    ROOT_CHAN.lock().as_ref().map(|c| c.dup())
-}
-
 pub fn set_root_chan(chan: Chan) {
     *ROOT_CHAN.lock() = Some(chan);
 }
@@ -1861,11 +2155,19 @@ pub fn mount(
     let mut mp = MountPoint::new(src, target, fs_type);
     mp.flags = flags;
     mp.root = Some(root);
-    if let Some(parent) = parent_path(target) {
-        let mut lookup = PathLookup::new(&parent)?;
-        let channel = lookup.progress(false, false)?.ok_or(VfsError::Eio)?;
-        mp.parent = Some(MountKey::of(&channel));
-    }
+    let parent = parent_path(target);
+    let mut absolute = Vec::new();
+    let parent = if parent.starts_with(b"/") {
+        parent
+    } else {
+        absolute.try_reserve_exact(1 + parent.len())?;
+        absolute.push(b'/');
+        absolute.extend_from_slice(parent);
+        &absolute
+    };
+    let mut lookup = PathLookup::new(parent)?;
+    let channel = lookup.progress(false, false)?.ok_or(VfsError::Eio)?;
+    mp.parent = Some(MountKey::of(&channel));
 
     let mut mounts = MOUNTS.lock();
     if mounts.add(mp).is_none() {
@@ -1882,13 +2184,15 @@ pub fn unmount(target: &[u8]) -> Result<(), VfsError> {
     Ok(())
 }
 
-fn boot_mount_child(parent: &Chan, name: &[u8]) -> Option<Chan> {
+fn boot_mount_child(parent: &Chan, name: &[u8]) -> Result<Option<Chan>, VfsError> {
     let key = MountKey::of(parent);
     let mounts = MOUNTS.lock();
-    let mut root = mounts.iter().find(|mount| mount.parent == Some(key) && file_name(&mount.path) == Some(name))?
-        .root.as_ref()?.dup();
+    let root = mounts.iter().find(|mount| mount.parent == Some(key) && file_name(&mount.path) == Some(name))
+        .and_then(|mount| mount.root.as_ref());
+    let Some(root) = root else { return Ok(None) };
+    let mut root = root.try_dup()?;
     root.flag |= dev::MOUNT_POINT;
-    Some(root)
+    Ok(Some(root))
 }
 
 fn namespace() -> Option<&'static crate::proc::Namespace> {
@@ -1899,8 +2203,10 @@ pub(crate) fn attachments_restricted() -> bool {
     namespace().is_some_and(|ns| ns.noattach.load(Ordering::Relaxed))
 }
 
-fn namespace_mounts(channel: &Chan) -> Option<Vec<MountEntry>> {
-    namespace()?.mounts.lock().get(&MountKey::of(channel)).cloned()
+fn namespace_mounts(channel: &Chan) -> Result<Option<Vec<MountEntry>>, VfsError> {
+    let Some(namespace) = namespace() else { return Ok(None) };
+    let mounts = namespace.mounts.lock();
+    Ok(mounts.get(MountKey::of(channel)).map(copy_mount_entries).transpose()?)
 }
 
 pub(crate) fn replace_mount(source: Chan, target: Chan, flags: u32) -> Result<(), VfsError> {
@@ -1925,37 +2231,34 @@ fn install_mount(mut source: Chan, target: Chan, flags: u32, source_mounts: Opti
     if flags & MCACHE != 0 {
         source.flag |= dev::MOUNT_CACHE;
     }
-    let mut entries = vec![MountEntry { root: source, create }];
+    if create && source_mounts.as_ref().is_some_and(|entries| entries.len() != 1 || !entries[0].create) {
+        return Err(VfsError::Einval);
+    }
+    let count = source_mounts.as_ref().map_or(1, |entries| entries.len().max(1));
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(count).map_err(|_| VfsError::Enomem)?;
+    entries.push(MountEntry { root: source, create });
     if let Some(source_mounts) = source_mounts {
-        if create && (source_mounts.len() != 1 || !source_mounts[0].create) {
-            return Err(VfsError::Einval);
-        }
         entries.extend(source_mounts.into_iter().skip(1).map(|mut entry| {
             entry.create = false;
             entry
         }));
     }
     let ns = namespace().ok_or(VfsError::Eperm)?;
-    if order == 0 {
-        let previous = ns.mounts.lock().insert(key, entries);
-        drop(previous);
-    } else {
-        let mut mounts = ns.mounts.lock();
-        let union = mounts.entry(key).or_insert_with(|| vec![MountEntry { root: target, create: false }]);
-        if order == MBEFORE {
-            union.splice(..0, entries);
-        } else {
-            union.extend(entries);
-        }
-    }
-    Ok(())
+    let mut target = Some(target);
+    // Replaced channels can clunk remote fids when dropped. Keep their owners
+    // outside the namespace lock.
+    ns.mounts.lock().install(key, order, &mut entries, &mut target)
 }
 
 fn unmount_namespace(target: Chan, candidate: Option<(Chan, Option<usize>)>) -> Result<(), VfsError> {
     let key = MountKey::of(&target);
-    let removed = {
+    let removed_entry;
+    let removed_union;
+    {
         let mut mounts = namespace().ok_or(VfsError::Eperm)?.mounts.lock();
-        let mounted = mounts.get_mut(&key).ok_or(VfsError::Enoent)?;
+        let mount_index = mounts.index(key).map_err(|_| VfsError::Enoent)?;
+        let mounted = &mut mounts.0[mount_index].1;
         if let Some((source, transport)) = candidate.as_ref() {
             let index = mounted.iter().position(|entry| {
                 let root = &entry.root;
@@ -1965,16 +2268,17 @@ fn unmount_namespace(target: Chan, candidate: Option<(Chan, Option<usize>)>) -> 
                     MountKey::of(source) == MountKey::of(root)
                 }
             }).ok_or(VfsError::Enoent)?;
-            let removed = mounted.remove(index);
+            removed_entry = Some(mounted.remove(index));
             if mounted.is_empty() {
-                mounts.remove(&key);
+                mounts.0.remove(mount_index);
             }
-            Some(vec![removed])
+            removed_union = None;
         } else {
-            mounts.remove(&key)
+            removed_entry = None;
+            removed_union = Some(mounts.0.remove(mount_index));
         }
-    };
-    drop(removed);
+    }
+    drop((removed_entry, removed_union));
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-use alloc::{vec, vec::Vec};
+use alloc::{collections::TryReserveError, vec, vec::Vec};
 use core::net::Ipv4Addr;
 use smoltcp::{phy::ChecksumCapabilities, time::{Duration, Instant}, wire::{IpProtocol, Ipv4Packet, Ipv4Repr}};
 
@@ -22,7 +22,7 @@ pub struct Message<'a> {
     generation: u32,
     ack: u32,
     ack_generation: u32,
-    pub payload: &'a [u8],
+    payload: &'a [u8],
 }
 
 impl<'a> Message<'a> {
@@ -94,14 +94,17 @@ impl Flow {
         }
     }
 
-    pub fn queue(&mut self, payload: &[u8], now: Instant) -> bool {
-        if self.pending.is_some() { return false; }
+    pub fn queue(&mut self, payload: &[u8], now: Instant) -> Result<bool, TryReserveError> {
+        if self.pending.is_some() { return Ok(false); }
+        let mut data = Vec::new();
+        data.try_reserve_exact(payload.len())?;
+        data.extend_from_slice(payload);
         self.sequence = next(self.sequence);
-        self.pending = Some(Pending { data: payload.to_vec(), due: now, attempts: 0 });
-        true
+        self.pending = Some(Pending { data, due: now, attempts: 0 });
+        Ok(true)
     }
 
-    pub fn receive(&mut self, incoming: &Message<'_>, space: bool) -> bool {
+    pub fn receive(&mut self, incoming: &Message<'_>, enqueue: impl FnOnce(&[u8]) -> bool) -> bool {
         if incoming.ack != 0 && incoming.ack_generation != self.generation {
             return false;
         }
@@ -121,7 +124,7 @@ impl Flow {
             self.ack_due = true;
             return false;
         }
-        if !space { return false; }
+        if !enqueue(incoming.payload) { return false; }
         self.received_sequence = incoming.sequence;
         self.ack_due = true;
         true

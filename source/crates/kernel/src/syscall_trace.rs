@@ -6,7 +6,8 @@
 //! ## Reference
 //! - Plan 9: similar to various debugging facilities in `/sys/src/9/port/`
 
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use crate::atomic::AtomicU64;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 

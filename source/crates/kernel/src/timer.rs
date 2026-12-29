@@ -12,7 +12,8 @@ use crate::plan9_common::sync::Spinlock;
 use crate::sched;
 use alloc::vec::Vec;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
+use crate::atomic::AtomicU64;
 
 /// Time scale constants
 /// The number of clock ticks per second (Hz)

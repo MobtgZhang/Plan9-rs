@@ -120,6 +120,12 @@ pub struct Chan {
 
 impl Clone for Chan {
     fn clone(&self) -> Self {
+        self.duplicate(self.namespace_path.clone())
+    }
+}
+
+impl Chan {
+    fn duplicate(&self, namespace_path: Option<Vec<u8>>) -> Self {
         self.incref();
         Self {
             dev: self.dev,
@@ -127,14 +133,24 @@ impl Clone for Chan {
             mode: self.mode,
             flag: self.flag,
             offset: self.offset,
-            namespace_path: self.namespace_path.clone(),
+            namespace_path,
             aux: self.aux.clone(),
             refcount: Mutex::new(*self.refcount.lock()),
         }
     }
-}
 
-impl Chan {
+    pub(crate) fn try_dup(&self) -> Result<Self, alloc::collections::TryReserveError> {
+        let Some(path) = &self.namespace_path else { return Ok(self.duplicate(None)) };
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(path.len())?;
+        copy.extend_from_slice(path);
+        Ok(self.duplicate(Some(copy)))
+    }
+
+    pub(crate) fn dup_for_io(&self) -> Self {
+        self.duplicate(None)
+    }
+
     /// Create new channel
     pub fn new(dev: usize, qid: Qid, mode: u8) -> Self {
         Self {
@@ -293,6 +309,10 @@ pub trait Dev: Send + Sync {
     }
 
     fn symlink(&mut self, _parent: &mut Chan, _name: &str, _target: &[u8]) -> Result<(), Error> {
+        Err(Error::Enotsup)
+    }
+
+    fn rename(&mut self, _source: &Chan, _parent: &Chan, _name: &str) -> Result<(), Error> {
         Err(Error::Enotsup)
     }
 
@@ -518,7 +538,7 @@ pub enum Error {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteError {
-    pub(crate) name: alloc::sync::Arc<[u8]>,
+    pub(crate) name: alloc::sync::Arc<Vec<u8>>,
     pub(crate) kind: RemoteErrorKind,
 }
 
@@ -684,6 +704,7 @@ const CONS_IO: u64 = 1;
 const CONS_TIME: u64 = 2;
 const CONS_BINTIME: u64 = 3;
 const CONS_RANDOM: u64 = 4;
+const CONS_SMPSTAT: u64 = 5;
 
 fn clock_adjustment(path: u64, data: &[u8]) -> Result<crate::rtc::Adjustment, Error> {
     use crate::rtc::Adjustment;
@@ -730,6 +751,7 @@ impl ConsDev {
             "time" => Qid::new(CONS_TIME, 0, qidtype::FILE),
             "bintime" => Qid::new(CONS_BINTIME, 0, qidtype::FILE),
             "random" => Qid::new(CONS_RANDOM, 0, qidtype::FILE),
+            "smpstat" => Qid::new(CONS_SMPSTAT, 0, qidtype::FILE),
             _ => return Err(Error::Enoent),
         })
     }
@@ -920,6 +942,7 @@ impl Dev for ConsDev {
             CONS_TIME => (b"time", 0o664, 12 + 3 * 22),
             CONS_BINTIME => (b"bintime", 0o664, 24),
             CONS_RANDOM => (b"random", 0o444, 0),
+            CONS_SMPSTAT => (b"smpstat", 0o444, 0),
             _ => return Err(Error::Enoent),
         };
         Ok(DirEntry { mode, length, ..device_file_stat(ch, name) })
@@ -937,7 +960,7 @@ impl Dev for ConsDev {
 
     fn open(&mut self, ch: &mut Chan, mode: u8) -> Result<(), Error> {
         let access = mode & 3;
-        if matches!(ch.qid.path, CONS_ROOT | CONS_RANDOM) && access != 0 {
+        if matches!(ch.qid.path, CONS_ROOT | CONS_RANDOM | CONS_SMPSTAT) && access != 0 {
             return Err(Error::Eperm);
         }
         if matches!(ch.qid.path, CONS_TIME | CONS_BINTIME) && (access == 3
@@ -954,7 +977,10 @@ impl Dev for ConsDev {
             return Err(Error::Eperm);
         }
         match ch.qid.path {
-            CONS_ROOT => return Ok(read_bytes(b"cons\ntime\nbintime\nrandom\n", buf, offset)),
+            CONS_ROOT => {
+                let entries = b"cons\ntime\nbintime\nrandom\nsmpstat\n";
+                return Ok(read_bytes(entries, buf, offset));
+            }
             CONS_RANDOM => {
                 let count = buf.len().min(4096);
                 crate::krandom::fill(&mut buf[..count])?;
@@ -976,6 +1002,20 @@ impl Dev for ConsDev {
                     count += bytes.len();
                 }
                 return Ok(count);
+            }
+            CONS_SMPSTAT => {
+                let [dispatches, wait, longest] = crate::syscall::user_ready_wait_stats();
+                let text = alloc::format!(
+                    "ready_dispatches {dispatches:20}\nready_wait_ms {wait:20}\nready_max_wait_ms {longest:20}\n",
+                );
+                #[cfg(any(target_arch = "x86_64", target_arch = "mips64", target_arch = "aarch64"))]
+                let text = {
+                    let [waits, ticks, max_ticks, frequency] = crate::smp::lock_wait_stats();
+                    alloc::format!(
+                        "lock_waits {waits:20}\nlock_wait_ticks {ticks:20}\nlock_max_wait_ticks {max_ticks:20}\nclock_hz {frequency:20}\n{text}",
+                    )
+                };
+                return Ok(read_bytes(text.as_bytes(), buf, offset));
             }
             CONS_IO => {}
             _ => return Err(Error::Enoent),
@@ -1015,7 +1055,7 @@ impl Dev for ConsDev {
                 crate::rtc::adjust_clock(change).ok_or(Error::Eio)?;
             }
             CONS_ROOT => return Err(Error::Eisdir),
-            CONS_RANDOM => return Err(Error::Eperm),
+            CONS_RANDOM | CONS_SMPSTAT => return Err(Error::Eperm),
             _ => return Err(Error::Enoent),
         }
         Ok(buf.len())

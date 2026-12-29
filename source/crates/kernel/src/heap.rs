@@ -138,8 +138,34 @@ unsafe fn set_block_next(block: usize, next: usize) {
 /// run.
 struct KernelHeap;
 
+#[cfg(any(test, feature = "init-recovery-heap-fault"))]
+static FAIL_ALLOCATION_AFTER: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(test, feature = "init-recovery-heap-fault"))]
+static FAIL_ALLOCATION_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Fail the nth allocation on the caller's CPU in a nonblocking test scope.
+#[cfg(any(test, feature = "init-recovery-heap-fault"))]
+pub(crate) fn fail_allocation_on<T>(nth: usize, operation: impl FnOnce() -> T) -> T {
+    assert!(nth != 0);
+    let cpu = crate::smp::current_cpu();
+    assert_eq!(FAIL_ALLOCATION_CPU.swap(cpu, Ordering::Relaxed), usize::MAX);
+    assert_eq!(FAIL_ALLOCATION_AFTER.swap(nth, Ordering::Relaxed), 0);
+    let result = operation();
+    assert_eq!(FAIL_ALLOCATION_AFTER.swap(0, Ordering::Relaxed), 0);
+    FAIL_ALLOCATION_CPU.store(usize::MAX, Ordering::Relaxed);
+    result
+}
+
 unsafe impl GlobalAlloc for KernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        #[cfg(any(test, feature = "init-recovery-heap-fault"))]
+        if FAIL_ALLOCATION_AFTER.load(Ordering::Relaxed) != 0
+            && FAIL_ALLOCATION_CPU.load(Ordering::Relaxed) == crate::smp::current_cpu()
+            && FAIL_ALLOCATION_AFTER.try_update(Ordering::Relaxed, Ordering::Relaxed, |count|
+                count.checked_sub(1)) == Ok(1)
+        {
+            return core::ptr::null_mut();
+        }
         let base = HEAP_BASE.load(Ordering::SeqCst);
         let mut head = HEAP_FREE.load(Ordering::SeqCst);
         if base == 0 || head == 0 {

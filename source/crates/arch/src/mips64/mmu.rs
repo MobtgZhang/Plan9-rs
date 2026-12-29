@@ -22,7 +22,11 @@ pub fn firmware_pointer(address: u64) -> u64 {
 pub const fn mmio_phys_to_virt(phys: u64) -> u64 { UNCACHED_BASE | phys }
 
 pub fn cr3_read() -> PhysAddr {
-    PhysAddr::new(ROOTS[cpu::cpu_id()].load(Ordering::Relaxed))
+    cpu_page_table(cpu::cpu_id())
+}
+
+pub fn cpu_page_table(id: usize) -> PhysAddr {
+    PhysAddr::new(ROOTS[id].load(Ordering::Relaxed))
 }
 
 pub fn cr3_write(root: PhysAddr) {

@@ -22,12 +22,14 @@ extern "C" {
 
 /// These pools must stay accessible under the boot and process page tables.
 fn mapped_limit() -> u64 {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86")]
     return crate::USER_BASE;
+    #[cfg(target_arch = "x86_64")]
+    return vm::PHYS_MAP_LIMIT;
     #[cfg(target_arch = "aarch64")]
-    return plan9_arch::aarch64::IDENTITY_GIB << 30;
+    return plan9_arch::aarch64::MAPPED_PHYS_END;
     #[cfg(target_arch = "riscv64")]
-    return plan9_arch::riscv64::IDENTITY_GIB << 30;
+    return plan9_arch::riscv64::MAPPED_PHYS_END;
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
     return u64::MAX;
 }
@@ -133,6 +135,10 @@ pub(crate) unsafe fn frame_init_from_bootinfo(boot: &BootInfo) -> Result<()> {
 
     merge(&mut ram);
     merge(&mut reserved);
+    let discovered = ram.iter().map(|range| range.end - range.start).sum::<u64>();
+    serial::put_bytes(b"[kernel] discovered usable memory bytes=");
+    serial::put_hex_u64(discovered);
+    serial::put_bytes(b"\n");
     let free = usable_pages(&ram, &reserved);
     let heap_range = heap_range(&free)?;
     let pools = usable_pages(&free, core::slice::from_ref(&heap_range));

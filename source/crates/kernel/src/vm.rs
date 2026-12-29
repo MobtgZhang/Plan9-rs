@@ -1248,19 +1248,13 @@ impl UserPageTable {
 }
 
 /// Phys-map windows served by the kernel's own page table (see
-/// `ensure_kernel_page_table`): each is a PML4 slot backed by a PDPT of
+/// `init_kernel_page_table`): each is a PML4 slot backed by a PDPT of
 /// 1 GiB huge pages, so `window | phys` translates directly to `phys`
 /// for any address below 512 GiB.
 const PHYS_MAP_9000: u64 = 0xFFFF_9000_0000_0000; // MMIO window (UC)
-const PHYS_MAP_8800: u64 = 0xFFFF_8800_0000_0000; // phys_to_virt window (UC)
-const PHYS_MAP_LIMIT: u64 = 512 << 30;            // PDPT covers 512 GiB
+pub(crate) const PHYS_MAP_LIMIT: u64 = 512 << 30; // PDPT covers 512 GiB
 #[cfg(target_arch = "x86_64")]
 const MMIO_MAP_LIMIT: u64 = 2 * PHYS_MAP_LIMIT;
-
-/// Physical address of the kernel-owned PML4, installed on the first
-/// `map_phys_range` call.  0 until then.
-#[cfg(target_arch = "x86_64")]
-static KERNEL_PML4: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// PML4 slot indices for the phys-map windows (bits 47:39 of the VA).
 #[cfg(target_arch = "x86_64")]
@@ -1290,38 +1284,24 @@ const PML4_IDX_9000: usize = 288; // 0xFFFF_9000_0000_0000 >> 39 & 0x1FF
 /// mapping, still live until we switch CR3), so the read-only protection
 /// does not matter.
 #[cfg(target_arch = "x86_64")]
-unsafe fn ensure_kernel_page_table() -> u64 {
-    use core::sync::atomic::Ordering;
+pub(crate) unsafe fn init_kernel_page_table() {
+    #[repr(C, align(4096))]
+    struct Table([u64; 512]);
+    static mut ROOT: Table = Table([0; 512]);
+    static mut IDENTITY: Table = Table([0; 512]);
+    static mut RAM: Table = Table([0; 512]);
+    static mut MMIO: Table = Table([0; 512]);
+    static mut MMIO_HIGH: Table = Table([0; 512]);
 
-    let cached = KERNEL_PML4.load(Ordering::Acquire);
-    if cached != 0 {
-        return cached;
-    }
+    let pml4 = &raw mut ROOT as u64;
+    let pdpt_low = &raw mut IDENTITY as u64;
+    let pdpt_ram = &raw mut RAM as u64;
+    let pdpt_mmio = &raw mut MMIO as u64;
+    let pdpt_mmio_high = &raw mut MMIO_HIGH as u64;
 
-    let pml4 = match alloc_frame_zeroed() {
-        Some(p) => p.as_u64(),
-        None => return 0,
-    };
-    let pdpt_low = match alloc_frame_zeroed() {
-        Some(p) => p.as_u64(),
-        None => return 0,
-    };
-    let pdpt_ram = match alloc_frame_zeroed() {
-        Some(p) => p.as_u64(),
-        None => return 0,
-    };
-    let pdpt_mmio = match alloc_frame_zeroed() {
-        Some(p) => p.as_u64(),
-        None => return 0,
-    };
-    let pdpt_mmio_high = match alloc_frame_zeroed() {
-        Some(p) => p.as_u64(),
-        None => return 0,
-    };
-
-    // PML4[0]: full 512 GiB identity map (huge pages, RW, WB) so that
-    // direct physical writes (alloc_frame_zeroed zeroing, module access,
-    // ...) work for any frame the allocator may hand out.
+    // The boot root identity-maps physical addresses used directly by the
+    // platform discovery code. Process roots inherit the low kernel and
+    // PCI windows while the high direct map provides access to all frames.
     core::ptr::write_volatile(pml4 as *mut u64, pdpt_low | 0x3u64);
     for i in 0..512usize {
         core::ptr::write_volatile(
@@ -1375,15 +1355,13 @@ unsafe fn ensure_kernel_page_table() -> u64 {
     serial::put_hex_u64(old_cr3);
     serial::put_bytes(b")\n");
 
-    KERNEL_PML4.store(pml4, Ordering::Release);
     // Switch CR3 (also flushes the whole TLB).
     crate::plan9_arch::hal::mmu::cr3_write(PhysAddr::new(pml4));
-    pml4
 }
 
 /// Map a physical address range into kernel virtual memory.
 ///
-/// x86_64: with the kernel-owned page table (see `ensure_kernel_page_table`)
+/// x86_64: with the kernel-owned page table (see `init_kernel_page_table`)
 /// the phys-map windows are direct 1 GiB huge-page translations, so this is a
 /// pure address computation for any physical address below 1 TiB.
 ///
@@ -1424,11 +1402,6 @@ pub unsafe fn map_phys_range(phys: u64, size: u64) -> *mut u8 {
             return core::ptr::null_mut();
         }
 
-        if ensure_kernel_page_table() == 0 {
-            serial::put_bytes(b"[map_phys_range] FAILED: page table alloc\n");
-            return core::ptr::null_mut();
-        }
-
         let base_virt = PHYS_MAP_9000 + phys_aligned;
         let result_virt = base_virt + (phys - phys_aligned);
         serial::put_bytes(b"[map_phys_range] DONE, virt=");
@@ -1439,13 +1412,27 @@ pub unsafe fn map_phys_range(phys: u64, size: u64) -> *mut u8 {
 
     #[cfg(not(target_arch = "x86_64"))]
     {
-        // The direct-map windows on the non-x86_64 targets cover the first
-       // 4 GiB of physical memory (aarch64 IDENTITY_GIB = 4 one-GiB blocks;
-        // riscv64/loongarch64 map their RAM similarly).  Firmware
-        // framebuffers and PCI MMIO below that bound are reachable.
-        if end > (4u64 << 30) {
+        // Firmware framebuffers and PCI MMIO below the direct-map limit
+        // are reachable through the existing mappings.
+        let direct_map_limit = {
+            #[cfg(target_arch = "aarch64")]
+            { crate::plan9_arch::aarch64::MAPPED_PHYS_END }
             #[cfg(target_arch = "riscv64")]
-            if crate::plan9_arch::riscv64::map_boot_mmio(phys_aligned.max(4u64 << 30), end) {
+            { crate::plan9_arch::riscv64::MAPPED_PHYS_END }
+            #[cfg(target_arch = "loongarch64")]
+            { u64::MAX }
+            #[cfg(target_arch = "mips64")]
+            { u64::MAX }
+            #[cfg(target_arch = "sparc64")]
+            { u64::MAX }
+            #[cfg(target_arch = "powerpc64")]
+            { u64::MAX }
+            #[cfg(any(target_arch = "x86", target_arch = "powerpc"))]
+            { 1u64 << 32 }
+        };
+        if end > direct_map_limit {
+            #[cfg(target_arch = "riscv64")]
+            if crate::plan9_arch::riscv64::map_boot_mmio(phys_aligned.max(direct_map_limit), end) {
                 return phys_to_virt(PhysAddr::new(phys)).as_u64() as *mut u8;
             }
             serial::put_bytes(b"[map_phys_range] FAILED: phys outside direct map\n");
@@ -1512,6 +1499,8 @@ pub fn frame_alloc_one() -> Option<PhysAddr> {
 }
 
 pub fn boot_memory_virt(address: u64) -> VirtAddr {
+    #[cfg(target_arch = "x86_64")]
+    let address = PHYS_MEMORY_VIRT | address;
     #[cfg(target_arch = "mips64")]
     let address = plan9_arch::mips64::mmu::firmware_pointer(address);
     VirtAddr::new(address)
@@ -1522,8 +1511,7 @@ pub fn alloc_frame_zeroed() -> Option<PhysAddr> {
     let paddr = alloc_frame()?;
 
     unsafe {
-        // The boot kernel runs in the low identity mapping, so physical
-        // frames inside the mapped window can be addressed directly.
+        // Use the architecture's kernel mapping for the physical frame.
         core::ptr::write_bytes(boot_memory_virt(paddr.as_u64()).as_u64() as *mut u8, 0, PAGESIZE);
     }
 

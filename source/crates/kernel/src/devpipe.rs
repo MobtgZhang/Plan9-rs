@@ -3,8 +3,10 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
+use crate::atomic::AtomicU64;
 use crate::dev::{self, Chan, Dev, DirEntry, Error, Qid, qidtype};
 use crate::plan9_common::sync::Spinlock;
 use crate::proc::{self, Chan as File, Proc};
@@ -32,8 +34,8 @@ struct PipeState {
 }
 
 impl Pipe {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn try_new() -> Result<Arc<Self>, Error> {
+        Arc::try_new(Self {
             id: NEXT_PIPE.fetch_add(1, Ordering::Relaxed),
             state: Spinlock::new(PipeState {
                 incoming: [VecDeque::new(), VecDeque::new()],
@@ -44,7 +46,7 @@ impl Pipe {
                 write_closed: [false; 2],
                 hung_up: false,
             }),
-        })
+        }).map_err(|_| Error::Enomem)
     }
 
     fn qid(&self, endpoint: Option<usize>) -> Qid {
@@ -54,9 +56,12 @@ impl Pipe {
         }
     }
 
-    fn open(self: &Arc<Self>, index: usize) -> Arc<OpenEnd> {
+    fn open(self: &Arc<Self>, index: usize) -> Result<Arc<OpenEnd>, Error> {
+        let mut end = Arc::<OpenEnd>::try_new_uninit().map_err(|_| Error::Enomem)?;
+        Arc::get_mut(&mut end).unwrap().write(OpenEnd { pipe: self.clone(), index });
         self.state.lock().opens[index] += 1;
-        Arc::new(OpenEnd { pipe: self.clone(), index })
+        // The new allocation is unique and was initialized above.
+        Ok(unsafe { end.assume_init() })
     }
 }
 
@@ -93,7 +98,9 @@ impl OpenEnd {
         if (block && queued > 2 * state.limit) || (!block && queued + input.len() > state.limit) {
             return Err(Error::Eagain);
         }
-        state.incoming[peer].extend(input);
+        let queue = &mut state.incoming[peer];
+        queue.try_reserve(input.len()).map_err(|_| Error::Enomem)?;
+        queue.extend(input);
         state.enqueued[peer] += input.len() as u64;
         Ok(state.enqueued[peer])
     }
@@ -109,7 +116,7 @@ impl Drop for OpenEnd {
         let mut state = self.pipe.state.lock();
         state.opens[self.index] -= 1;
         if state.opens[self.index] == 0 {
-            state.incoming[self.index].clear();
+            state.incoming[self.index] = VecDeque::new();
             state.consumed[self.index] = state.enqueued[self.index];
             state.hung_up = state.opens != [0, 0];
             if !state.hung_up {
@@ -144,9 +151,9 @@ impl PipeDev {
 
 impl Dev for PipeDev {
     fn attach(&mut self, _spec: Option<&str>) -> Result<Chan, Error> {
-        let pipe = Pipe::new();
+        let pipe = Pipe::try_new()?;
         let mut chan = Chan::new(dev::devtype::PIPE, pipe.qid(None), 0);
-        chan.aux = Some(Arc::new(pipe));
+        chan.aux = Some(Arc::try_new(pipe).map_err(|_| Error::Enomem)?);
         Ok(chan)
     }
 
@@ -167,7 +174,7 @@ impl Dev for PipeDev {
                 return Err(Error::Eperm);
             }
             if Self::opened(chan).is_none() {
-                chan.aux = Some(Self::pipe(chan).ok_or(Error::Ebadfd)?.open(index));
+                chan.aux = Some(Self::pipe(chan).ok_or(Error::Ebadfd)?.open(index)?);
             }
         } else if mode != 0 {
             return Err(Error::Eperm);
@@ -239,16 +246,19 @@ pub(crate) struct PendingIo {
     done: usize,
     write: bool,
     position: Option<u64>,
-    buffer: alloc::vec::Vec<u8>,
+    buffer: Vec<u8>,
 }
 
 impl PendingIo {
-    pub(crate) fn start(channel: Box<dyn File>, address: u64, size: usize, write: bool) -> core::result::Result<Self, Box<dyn File>> {
+    pub(crate) fn start(
+        channel: Box<dyn File>, address: u64, size: usize, write: bool,
+    ) -> syscall::Result<Result<Self, Box<dyn File>>> {
         let Some(end) = channel.io_device_chan().and_then(|chan| chan.aux)
             .and_then(|aux| aux.downcast::<OpenEnd>().ok()) else {
-            return Err(channel);
+            return Ok(Err(channel));
         };
-        Ok(Self { channel, end, address, size, done: 0, write, position: None, buffer: alloc::vec![0; size.min(MAX_ATOMIC)] })
+        let buffer = syscall::allocate_io_buffer(size.min(MAX_ATOMIC))?;
+        Ok(Ok(Self { channel, end, address, size, done: 0, write, position: None, buffer }))
     }
 
     pub(crate) fn poll(&mut self, proc: &mut Proc) -> Option<syscall::Result<usize>> {
@@ -293,6 +303,8 @@ impl PendingIo {
                     self.position = Some(position);
                 }
                 Err(Error::Eagain) => return Ok(None),
+                Err(Error::Enomem) if self.done != 0 => return Ok(Some(self.done)),
+                Err(Error::Enomem) => return Err(SysError::Enomem),
                 Err(Error::Eio) => {
                     if !self.channel.io_device_chan().is_some_and(|chan| chan.flag & crate::chan::chanflag::CMSG != 0) {
                         let _ = proc.postnote(0, b"sys: write on closed pipe");
@@ -315,13 +327,18 @@ pub(crate) fn shutdown_write(channel: &dyn File) -> syscall::Result<usize> {
     Ok(0)
 }
 
-pub(crate) fn open_pair() -> crate::proc::Result<[Box<dyn crate::proc::Chan>; 2]> {
-    let device = dev::devs().find_by_char('|').ok_or(crate::proc::Error::Eio)?;
-    let pipe = Pipe::new();
-    Ok([0, 1].map(|index| {
+pub(crate) fn open_pair() -> syscall::Result<[Box<dyn File>; 2]> {
+    let device = dev::devs().find_by_char('|').ok_or(SysError::Eio)?;
+    let pipe = Pipe::try_new()?;
+    let open = |index| -> syscall::Result<Box<dyn File>> {
         let mut chan = Chan::new(device, pipe.qid(Some(index)), 2);
-        chan.aux = Some(pipe.open(index));
-        chan.namespace_path = Some(if index == 0 { b"#|/data".to_vec() } else { b"#|/data1".to_vec() });
-        Box::new(DevChanAdapter::new(chan)) as Box<dyn crate::proc::Chan>
-    }))
+        let name: &[u8] = if index == 0 { b"#|/data" } else { b"#|/data1" };
+        let mut path = Vec::new();
+        path.try_reserve_exact(name.len()).map_err(|_| SysError::Enomem)?;
+        path.extend_from_slice(name);
+        chan.namespace_path = Some(path);
+        chan.aux = Some(pipe.open(index)?);
+        Ok(Box::try_new(DevChanAdapter::new(chan)).map_err(|_| SysError::Enomem)?)
+    };
+    Ok([open(0)?, open(1)?])
 }

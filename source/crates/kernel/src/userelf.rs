@@ -2,6 +2,7 @@ use core::ops::Range;
 use plan9_arch::hal::paging::PAGESIZE;
 
 pub(crate) use plan9_elf_abi::image::{Image, LoadSegment};
+pub(crate) use plan9_elf_abi::image::dynamic;
 
 const FORMAT: plan9_elf_abi::image::Format = plan9_elf_abi::image::Format::new(
     core::mem::size_of::<usize>() == 4,
@@ -25,11 +26,91 @@ pub(crate) const MACHINE: u16 = 258;
 pub(crate) const MACHINE: u16 = 8;
 #[cfg(target_arch = "sparc64")]
 pub(crate) const MACHINE: u16 = 43;
+#[cfg(target_arch = "powerpc")]
+pub(crate) const MACHINE: u16 = 20;
 #[cfg(target_arch = "powerpc64")]
 pub(crate) const MACHINE: u16 = 21;
 
+#[cfg(target_arch = "powerpc")]
+pub(crate) const PPC32_DATA_BASE: u64 = 0x5000_0000;
+
+#[cfg(target_arch = "powerpc")]
+pub(crate) fn ppc32_page_permissions(address: u64, executable: bool, writable: bool) -> bool {
+    // The G4's segment register controls execution for the entire 256 MiB region.
+    if executable {
+        (crate::USER_BASE..PPC32_DATA_BASE).contains(&address) && !writable
+    } else {
+        (PPC32_DATA_BASE..crate::init_loader::USER_STACK_TOP).contains(&address)
+    }
+}
+
 pub(crate) fn parse(data: &[u8], bias: u64, memory: Range<u64>) -> Option<Image> {
     FORMAT.parse(data, bias, memory)
+}
+
+#[cfg(not(target_arch = "powerpc"))]
+const INTERPRETER_BASE: u64 = crate::USER_BASE + 0x1000_0000;
+#[cfg(target_arch = "powerpc")]
+const INTERPRETER_BASE: u64 = 0x4800_0000;
+#[cfg(target_arch = "powerpc")]
+const PPC32_INTERPRETER_DATA_BASE: u64 = 0x5800_0000;
+
+#[cfg(target_arch = "powerpc")]
+fn ppc32_segment_permissions(segment: &LoadSegment) -> bool {
+    ppc32_page_permissions(segment.memory.start, segment.executable, segment.writable)
+        && ppc32_page_permissions(segment.memory.end - 1, segment.executable, segment.writable)
+}
+
+pub(crate) fn parse_exec(data: &[u8]) -> Option<Image> {
+    let image = FORMAT.parse_executable(data, crate::USER_ELF_BIAS, crate::USER_BASE,
+        crate::USER_BASE..crate::init_loader::USER_STACK_FLOOR)?;
+    #[cfg(target_arch = "powerpc")]
+    if image.segments.iter().any(|segment| {
+        let interpreter_start = if segment.executable { INTERPRETER_BASE } else { PPC32_INTERPRETER_DATA_BASE };
+        !ppc32_segment_permissions(segment)
+            || (image.interpreter.is_some() && segment.memory.end > interpreter_start)
+    }) {
+        return None;
+    }
+    #[cfg(not(target_arch = "powerpc"))]
+    if image.interpreter.is_some() && image.segments.iter().any(|segment| segment.memory.end > INTERPRETER_BASE) {
+        return None;
+    }
+    Some(image)
+}
+
+pub(crate) fn parse_interpreter(data: &[u8]) -> Option<(Image, u64)> {
+    let (image, base) = FORMAT.parse_interpreter(data, INTERPRETER_BASE..crate::init_loader::USER_STACK_FLOOR)?;
+    #[cfg(target_arch = "powerpc")]
+    if image.segments.iter().any(|segment| {
+        !ppc32_segment_permissions(segment)
+            || (!segment.executable && segment.memory.start < PPC32_INTERPRETER_DATA_BASE)
+    }) {
+        return None;
+    }
+    Some((image, base))
+}
+
+pub(crate) fn parse_library(data: &[u8], index: usize) -> Option<Image> {
+    const SLOT: u64 = 0x0100_0000;
+    #[cfg(target_arch = "powerpc")]
+    const BASE: u64 = 0x4400_0000;
+    #[cfg(not(target_arch = "powerpc"))]
+    const BASE: u64 = INTERPRETER_BASE;
+    let start = BASE + index as u64 * SLOT;
+    #[cfg(target_arch = "powerpc")]
+    let end = start + 0x1000_0000 + SLOT;
+    #[cfg(not(target_arch = "powerpc"))]
+    let end = start + SLOT;
+    let image = FORMAT.parse_library(data, start..end.min(crate::init_loader::USER_STACK_FLOOR))?;
+    #[cfg(target_arch = "powerpc")]
+    if image.segments.iter().any(|segment| {
+        let slot = if segment.executable { start } else { start + 0x1000_0000 };
+        !ppc32_segment_permissions(segment) || segment.memory.start < slot || segment.memory.end > slot + SLOT
+    }) {
+        return None;
+    }
+    Some(image)
 }
 
 pub(crate) fn segment_type(segment: &LoadSegment) -> crate::proc::SegType {

@@ -6,7 +6,7 @@ pub(crate) use plan9_arch::sparc64::context::{FpuState as State, FPU_STATE_SIZE 
 #[cfg(target_arch = "riscv64")]
 use core::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv64", target_arch = "mips64", target_arch = "powerpc64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv64", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64"))]
 pub(crate) use plan9_arch::hal::context::FpuState as State;
 
 #[cfg(target_arch = "loongarch64")]
@@ -19,7 +19,7 @@ pub(crate) struct State {
 pub(crate) const SIZE: usize = 528;
 #[cfg(target_arch = "loongarch64")]
 pub(crate) const SIZE: usize = 272;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv64", target_arch = "mips64", target_arch = "powerpc64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv64", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64"))]
 pub(crate) const SIZE: usize = plan9_arch::hal::context::FPU_STATE_SIZE;
 
 #[cfg(target_arch = "loongarch64")]
@@ -50,6 +50,8 @@ pub(crate) unsafe fn capture() {
         return;
     }
     if let Some(proc) = crate::proc::curproc_mut() {
+        #[cfg(target_arch = "powerpc")]
+        plan9_arch::power32::switch_to_user::trapped_fp().copy_to_nonoverlapping(&mut proc.user_fp, 1);
         #[cfg(target_arch = "powerpc64")]
         plan9_arch::power64::switch_to_user::trapped_fp().copy_to_nonoverlapping(&mut proc.user_fp, 1);
         #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv64", target_arch = "mips64"))]
@@ -62,8 +64,15 @@ pub(crate) unsafe fn capture() {
 }
 
 pub(crate) unsafe fn resume(proc: &Proc) -> ! {
-    #[cfg(target_arch = "powerpc64")]
-    plan9_arch::power64::switch_to_user::kernel_resume_user(
+    #[cfg(target_arch = "aarch64")]
+    {
+        let frame = *proc.user_frame.as_ref().expect("missing user frame");
+        plan9_arch::aarch64::mmu::switch_page_table(proc.mmupdb);
+        crate::smp::aarch64::leave_kernel();
+        plan9_arch::aarch64::switch_to_user::resume_installed_user(&raw const frame as u64)
+    }
+    #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
+    plan9_arch::hal::switch_to_user::kernel_resume_user(
         proc.user_frame.as_ref().expect("missing user frame") as *const _ as u64,
         proc.mmupdb.as_u64(), &proc.user_fp,
     );
@@ -72,7 +81,7 @@ pub(crate) unsafe fn resume(proc: &Proc) -> ! {
         restore(&proc.user_fp);
         crate::ia32::resume(proc.user_frame.as_ref().expect("missing user frame"), proc.mmupdb.as_u64());
     }
-    #[cfg(not(any(target_arch = "x86", target_arch = "powerpc64")))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64")))]
     {
     #[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
     let local_frame = *proc.user_frame.as_ref().expect("missing user frame");
@@ -100,7 +109,7 @@ pub(crate) unsafe fn resume(proc: &Proc) -> ! {
     }
 }
 
-#[cfg(not(any(target_arch = "aarch64", target_arch = "powerpc64")))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64")))]
 unsafe fn restore(state: &State) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     plan9_arch::hal::context::fprestore(state);

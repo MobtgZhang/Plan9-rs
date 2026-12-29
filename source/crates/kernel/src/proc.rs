@@ -211,8 +211,8 @@ impl ProcSegment {
 // ============================================================================
 
 impl Proc {
-    pub(crate) fn reset_rendezvous_group(&mut self) {
-        self.rgrp = Arc::new(Spinlock::new(BTreeMap::new()));
+    pub(crate) fn try_new_rendezvous_group() -> Result<RendezvousGroup> {
+        Arc::try_new(Spinlock::new(BTreeMap::new())).map_err(|_| Error::Enomem)
     }
 
     pub(crate) fn cancel_rendezvous(&mut self) -> bool {
@@ -547,6 +547,7 @@ impl ProcId {
     target_arch = "riscv64",
     target_arch = "loongarch64",
     target_arch = "mips64",
+    target_arch = "powerpc",
     target_arch = "powerpc64",
     target_arch = "sparc64"
 )))]
@@ -683,7 +684,7 @@ impl SavedUserFrame {
     pub fn restore_mode_from(&mut self, original: &Self) { self.status = original.status; }
 }
 
-#[cfg(target_arch = "powerpc64")]
+#[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SavedUserFrame {
@@ -696,10 +697,10 @@ pub struct SavedUserFrame {
     pub cr: u64,
 }
 
-#[cfg(target_arch = "powerpc64")]
+#[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
 const _: () = assert!(core::mem::size_of::<SavedUserFrame>() == 304);
 
-#[cfg(target_arch = "powerpc64")]
+#[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
 impl SavedUserFrame {
     pub fn entry(&self) -> u64 { self.pc }
     pub fn stack(&self) -> u64 { self.gpr[1] }
@@ -711,7 +712,15 @@ impl SavedUserFrame {
     }
     pub fn set_arg(&mut self, value: u64) { self.gpr[3] = value; }
     pub fn set_stack(&mut self, value: u64) { self.gpr[1] = value; }
-    pub fn set_ret(&mut self, value: u64) { self.gpr[3] = value; }
+    pub fn set_ret(&mut self, value: u64) {
+        #[cfg(target_arch = "powerpc")]
+        {
+            self.gpr[3] = value >> 32;
+            self.gpr[4] = u64::from(value as u32);
+        }
+        #[cfg(target_arch = "powerpc64")]
+        { self.gpr[3] = value; }
+    }
     pub fn set_note_args(&mut self, registers: u64, message: u64) {
         self.gpr[3] = registers;
         self.gpr[4] = message;
@@ -792,7 +801,7 @@ impl SavedUserFrame {
     }
 }
 
-#[cfg(not(any(target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64")))]
+#[cfg(not(any(target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
 impl SavedUserFrame {
     /// User resume address (RIP / PC).
     #[inline]
@@ -912,6 +921,8 @@ pub struct NoteFrame {
 /// Stores the minimal state needed to restore execution
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Label {
+    #[cfg(target_arch = "powerpc")]
+    pub power32: Option<plan9_arch::power32::context::Context>,
     #[cfg(target_arch = "powerpc64")]
     pub power64: Option<plan9_arch::power64::context::Context>,
     #[cfg(target_arch = "sparc64")]
@@ -939,6 +950,8 @@ impl Label {
     /// Create a new empty label
     pub const fn new() -> Self {
         Self {
+            #[cfg(target_arch = "powerpc")]
+            power32: None,
             #[cfg(target_arch = "powerpc64")]
             power64: None,
             #[cfg(target_arch = "sparc64")]
@@ -991,10 +1004,9 @@ impl core::fmt::Debug for Fgrp {
 
 impl Fgrp {
     /// Create a new file descriptor group
-    pub fn new() -> Self {
-        Self {
-            channels: alloc::sync::Arc::new(Spinlock::new([const { None }; NFD])),
-        }
+    pub(crate) fn try_new() -> Result<Self> {
+        let channels = Arc::try_new(Spinlock::new([const { None }; NFD])).map_err(|_| Error::Enomem)?;
+        Ok(Self { channels })
     }
 
     /// Allocate a new file descriptor.
@@ -1009,30 +1021,41 @@ impl Fgrp {
     }
 
     pub fn alloc_fd_with_exec_mode(&self, chan: Box<dyn Chan>, close_on_exec: bool) -> i32 {
-        let chan = SharedChan::wrap(chan);
-        for (i, slot) in self.channels.lock().iter_mut().enumerate() {
-            if slot.is_none() {
-                *slot = Some(Descriptor { channel: chan, close_on_exec });
-                return i as i32;
-            }
-        }
-        -1
+        self.try_alloc_fd_with_exec_mode(chan, close_on_exec).expect("allocate shared channel")
     }
 
-    pub(crate) fn alloc_fd_pair(&self, pair: [Box<dyn Chan>; 2]) -> Option<[i32; 2]> {
-        let pair = pair.map(SharedChan::wrap);
+    pub(crate) fn try_alloc_fd_with_exec_mode(&self, chan: Box<dyn Chan>, close_on_exec: bool) -> crate::syscall::Result<i32> {
+        let mut chan = SharedChan::try_wrap(chan)?;
+        for (i, slot) in self.channels.lock().iter_mut().enumerate() {
+            if slot.is_none() {
+                chan.publish();
+                *slot = Some(Descriptor { channel: chan, close_on_exec });
+                return Ok(i as i32);
+            }
+        }
+        Ok(-1)
+    }
+
+    pub(crate) fn alloc_fd_pair(&self, [first, second]: [Box<dyn Chan>; 2]) -> crate::syscall::Result<Option<[i32; 2]>> {
+        let pair = [SharedChan::try_wrap(first)?, SharedChan::try_wrap(second)?];
         let mut channels = self.channels.lock();
         let mut free = channels.iter().enumerate().filter_map(|(index, entry)| entry.is_none().then_some(index));
-        let slots = [free.next()?, free.next()?];
+        let (Some(first), Some(second)) = (free.next(), free.next()) else { return Ok(None) };
+        let slots = [first, second];
         for (slot, channel) in slots.into_iter().zip(pair) {
             channels[slot] = Some(Descriptor { channel, close_on_exec: false });
         }
-        Some(slots.map(|slot| slot as i32))
+        Ok(Some(slots.map(|slot| slot as i32)))
     }
 
-    /// Get channel by file descriptor
-    pub fn get_channel(&self, fd: i32) -> Option<Box<dyn Chan>> {
-        self.channels.lock().get(fd as usize)?.as_ref().map(|entry| entry.channel.dup())
+    /// Get channel by file descriptor.
+    pub(crate) fn get_channel(&self, fd: i32) -> Result<Option<Box<dyn Chan>>> {
+        self.channels.lock().get(fd as usize).and_then(Option::as_ref)
+            .map(|entry| entry.channel.try_dup()).transpose()
+    }
+
+    pub(crate) fn has_channel(&self, fd: i32) -> bool {
+        self.channels.lock().get(fd as usize).is_some_and(Option::is_some)
     }
 
     /// Close and free a file descriptor
@@ -1046,32 +1069,43 @@ impl Fgrp {
         if fd < 0 || (fd as usize) >= NFD {
             return false;
         }
-        let chan = SharedChan::wrap(chan);
+        let mut chan = SharedChan::wrap(chan);
+        chan.publish();
         let old = self.channels.lock()[fd as usize].replace(Descriptor { channel: chan, close_on_exec: false });
         drop(old);
         true
     }
 
     pub(crate) fn replace_fd(&self, fd: i32, chan: Box<dyn Chan>, close_on_exec: bool) -> Result<i32> {
-        let channel = SharedChan::wrap(chan);
+        let mut channel = SharedChan::try_wrap(chan).map_err(|_| Error::Enomem)?;
         let mut channels = self.channels.lock();
         let descriptor = channels.get_mut(fd as usize).and_then(Option::as_mut).ok_or(Error::Ebadfd)?;
+        channel.publish();
         let old = core::mem::replace(descriptor, Descriptor { channel, close_on_exec });
         drop(channels);
         drop(old);
         Ok(fd)
     }
 
-    /// Initialize the Plan 9 standard descriptors 0 (stdin), 1 (stdout) and
-    /// 2 (stderr) from a single console channel.  Each descriptor gets a
-    /// duplicate channel so the process owns three independent fd entries,
-    /// just as Plan 9's init does after opening `/dev/console`.
-    pub fn set_stdio(&self, chan: Box<dyn Chan>) -> bool {
-        let chan = SharedChan::wrap(chan);
-        for i in 0..3usize {
-            self.set_fd(i as i32, chan.dup());
-        }
-        true
+    /// Install the three console descriptors together after preparing their owners.
+    pub(crate) fn try_set_stdio(&self, console: crate::vfs::DevChanAdapter) -> crate::syscall::Result<()> {
+        let console = Box::try_new(console).map_err(|_| crate::syscall::Error::Enomem)?;
+        let shared = SharedChan::try_new(console)?;
+        let descriptors = [
+            Box::try_new(shared.clone()).map_err(|_| crate::syscall::Error::Enomem)?,
+            Box::try_new(shared.clone()).map_err(|_| crate::syscall::Error::Enomem)?,
+            Box::try_new(shared).map_err(|_| crate::syscall::Error::Enomem)?,
+        ];
+        let mut channels = self.channels.lock();
+        let [stdin, stdout, stderr] = descriptors;
+        let retired = [
+            channels[0].replace(Descriptor { channel: stdin, close_on_exec: false }),
+            channels[1].replace(Descriptor { channel: stdout, close_on_exec: false }),
+            channels[2].replace(Descriptor { channel: stderr, close_on_exec: false }),
+        ];
+        drop(channels);
+        drop(retired);
+        Ok(())
     }
 
     /// Duplicate a file descriptor into `newfd` or the first free slot.
@@ -1083,7 +1117,7 @@ impl Fgrp {
             0.. if (newfd as usize) < channels.len() => newfd as usize,
             _ => return Err(Error::Ebadfd),
         };
-        let duplicate = Descriptor { channel: source.channel.dup(), close_on_exec: false };
+        let duplicate = Descriptor { channel: source.channel.try_dup()?, close_on_exec: false };
         let old = channels[slot].replace(duplicate);
         drop(channels);
         drop(old);
@@ -1111,15 +1145,21 @@ impl Fgrp {
     }
 
     /// Copy the descriptor table while keeping the same open channels.
-    pub fn fork(&self) -> Self {
+    pub(crate) fn try_fork(&self) -> Result<Self> {
+        let copy = Self::try_new()?;
         let channels = self.channels.lock();
-        let copy = core::array::from_fn(|index| channels[index].as_ref().map(|entry| Descriptor {
-            channel: entry.channel.dup(),
-            close_on_exec: entry.close_on_exec,
-        }));
-        Self {
-            channels: alloc::sync::Arc::new(Spinlock::new(copy)),
+        let mut slots = copy.channels.lock();
+        for (source, destination) in channels.iter().zip(slots.iter_mut()) {
+            if let Some(source) = source {
+                *destination = Some(Descriptor {
+                    channel: source.channel.try_dup()?,
+                    close_on_exec: source.close_on_exec,
+                });
+            }
         }
+        drop(slots);
+        drop(channels);
+        Ok(copy)
     }
 }
 
@@ -1144,6 +1184,8 @@ pub trait Chan: Send + Sync {
     }
     /// Close channel
     fn close(&mut self);
+    /// Activate effects that require successful installation in a descriptor.
+    fn publish(&mut self) {}
     #[doc(hidden)]
     fn pending_close(&mut self) -> Option<crate::devmnt::PendingClose> {
         None
@@ -1180,13 +1222,19 @@ pub trait Chan: Send + Sync {
         Ok(pos)
     }
     /// Duplicate channel
-    fn dup(&self) -> Box<dyn Chan>;
+    fn dup(&self) -> Box<dyn Chan> {
+        self.try_dup().expect("allocate duplicated channel")
+    }
+    fn try_dup(&self) -> Result<Box<dyn Chan>>;
     /// If this channel wraps a raw device channel (DevChanAdapter), hand
     /// back a copy of it.  Used by the VFS to bridge the two process
     /// "current directory" representations (`Proc.dot` and the namespace
     /// `dot`) so relative paths resolve against the real working directory.
     fn dev_chan(&self) -> Option<crate::dev::Chan> {
         None
+    }
+    fn try_dev_chan(&self) -> core::result::Result<Option<crate::dev::Chan>, alloc::collections::TryReserveError> {
+        Ok(self.dev_chan())
     }
     fn io_device_chan(&self) -> Option<crate::dev::Chan> {
         None
@@ -1201,8 +1249,8 @@ pub trait Chan: Send + Sync {
         None
     }
     #[doc(hidden)]
-    fn mount_state(&self) -> Option<alloc::sync::Arc<crate::devmnt::MountState>> {
-        None
+    fn mount_state(&self) -> core::result::Result<Arc<crate::devmnt::MountState>, crate::dev::Error> {
+        Err(crate::dev::Error::Ebadfd)
     }
     /// Get file status (Plan 9 stat shape)
     fn stat(&mut self) -> Result<crate::dev::DirEntry> {
@@ -1228,15 +1276,24 @@ impl Drop for OwnedChan {
 
 impl SharedChan {
     fn wrap(chan: Box<dyn Chan>) -> Box<dyn Chan> {
+        Self::try_wrap(chan).expect("allocate shared channel")
+    }
+
+    fn try_wrap(chan: Box<dyn Chan>) -> crate::syscall::Result<Box<dyn Chan>> {
         if chan.is_shared() {
-            chan
+            Ok(chan)
         } else {
-            let dev = chan.dev();
-            Box::new(Self(alloc::sync::Arc::new(SharedChanState {
-                channel: Spinlock::new(OwnedChan(chan)),
-                mount_state: Spinlock::new(None),
-            }), dev))
+            Ok(Box::try_new(Self::try_new(chan)?).map_err(|_| crate::syscall::Error::Enomem)?)
         }
+    }
+
+    fn try_new(chan: Box<dyn Chan>) -> crate::syscall::Result<Self> {
+        let dev = chan.dev();
+        let state = Arc::try_new(SharedChanState {
+            channel: Spinlock::new(OwnedChan(chan)),
+            mount_state: Spinlock::new(None),
+        }).map_err(|_| crate::syscall::Error::Enomem)?;
+        Ok(Self(state, dev))
     }
 }
 
@@ -1264,6 +1321,11 @@ impl Chan for SharedChan {
         self.0.channel.lock().0.write_at(buf, offset)
     }
     fn close(&mut self) {}
+    fn publish(&mut self) {
+        if let Some(state) = Arc::get_mut(&mut self.0) {
+            state.channel.lock().0.publish();
+        }
+    }
     fn pending_close(&mut self) -> Option<crate::devmnt::PendingClose> {
         alloc::sync::Arc::get_mut(&mut self.0)?.channel.lock().0.pending_close()
     }
@@ -1282,11 +1344,15 @@ impl Chan for SharedChan {
     fn seek(&mut self, offset: i64, whence: u8) -> Result<i64> {
         self.0.channel.lock().0.seek(offset, whence)
     }
-    fn dup(&self) -> Box<dyn Chan> {
-        Box::new(self.clone())
+    fn try_dup(&self) -> Result<Box<dyn Chan>> {
+        let duplicate = Box::try_new(self.clone()).map_err(|_| Error::Enomem)?;
+        Ok(duplicate)
     }
     fn dev_chan(&self) -> Option<crate::dev::Chan> {
         self.0.channel.lock().0.dev_chan()
+    }
+    fn try_dev_chan(&self) -> core::result::Result<Option<crate::dev::Chan>, alloc::collections::TryReserveError> {
+        self.0.channel.lock().0.try_dev_chan()
     }
     fn access_mode(&self) -> u8 {
         self.0.channel.lock().0.access_mode()
@@ -1297,8 +1363,14 @@ impl Chan for SharedChan {
     fn open_id(&self) -> Option<usize> {
         Some(alloc::sync::Arc::as_ptr(&self.0) as usize)
     }
-    fn mount_state(&self) -> Option<alloc::sync::Arc<crate::devmnt::MountState>> {
-        Some(self.0.mount_state.lock().get_or_insert_with(|| alloc::sync::Arc::new(crate::devmnt::MountState::new())).clone())
+    fn mount_state(&self) -> core::result::Result<Arc<crate::devmnt::MountState>, crate::dev::Error> {
+        let mut state = self.0.mount_state.lock();
+        if let Some(state) = state.as_ref() {
+            return Ok(state.clone());
+        }
+        let new = Arc::try_new(crate::devmnt::MountState::new()).map_err(|_| crate::dev::Error::Enomem)?;
+        *state = Some(new.clone());
+        Ok(new)
     }
     fn stat(&mut self) -> Result<crate::dev::DirEntry> {
         self.0.channel.lock().0.stat()
@@ -1352,180 +1424,6 @@ impl From<core::convert::Infallible> for Error {
 // Process Group (Pgrp)
 // ============================================================================
 
-/// Maximum mount points per process group
-const MNTHASH_SIZE: usize = 16;
-
-/// Mount hash entry - for quick lookup of mount points
-pub struct MnthashEntry {
-    /// Mount ID
-    id: u64,
-    /// Source path (device or server)
-    source: Vec<u8>,
-    /// Mount point path
-    path: Vec<u8>,
-    /// File system type
-    fs_type: Vec<u8>,
-    /// Mount flags
-    flags: u32,
-    /// Root channel for this mount
-    root: Option<crate::dev::Chan>,
-    /// Next entry in chain
-    next: Option<Box<MnthashEntry>>,
-}
-
-impl core::fmt::Debug for MnthashEntry {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("MnthashEntry")
-            .field("id", &self.id)
-            .field("source", &self.source)
-            .field("path", &self.path)
-            .field("fs_type", &self.fs_type)
-            .field("flags", &self.flags)
-            .finish()
-    }
-}
-
-/// Mount hash table for process namespace
-/// Provides O(1) lookup of mount points by path
-pub struct Mnthash {
-    /// Hash buckets
-    buckets: [Option<Box<MnthashEntry>>; MNTHASH_SIZE],
-    /// Next mount ID to allocate
-    next_id: u64,
-}
-
-impl core::fmt::Debug for Mnthash {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Mnthash")
-            .field("next_id", &self.next_id)
-            .finish()
-    }
-}
-
-impl Mnthash {
-    /// Create a new mount hash table
-    fn new() -> Self {
-        Self {
-            buckets: [const { None }; MNTHASH_SIZE],
-            next_id: 1,
-        }
-    }
-
-    /// Hash a path to get bucket index
-    fn hash_path(path: &[u8]) -> usize {
-        let mut hash: usize = 0;
-        for &b in path {
-            hash = hash.wrapping_mul(33).wrapping_add(b as usize);
-        }
-        hash % MNTHASH_SIZE
-    }
-
-    /// Insert a mount point
-    fn insert(&mut self, source: &[u8], path: &[u8], fs_type: &[u8], flags: u32, root: Option<crate::dev::Chan>) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-
-        let idx = Self::hash_path(path);
-        let mut entry = Box::new(MnthashEntry {
-            id,
-            source: source.to_vec(),
-            path: path.to_vec(),
-            fs_type: fs_type.to_vec(),
-            flags,
-            root,
-            next: None,
-        });
-
-        entry.next = self.buckets[idx].take();
-        self.buckets[idx] = Some(entry);
-
-        id
-    }
-
-    /// Find a mount point by path
-    fn find(&self, path: &[u8]) -> Option<&MnthashEntry> {
-        let idx = Self::hash_path(path);
-        let mut curr = &self.buckets[idx];
-
-        while let Some(ref entry) = curr {
-            if entry.path == path {
-                return Some(entry);
-            }
-            curr = &entry.next;
-        }
-
-        None
-    }
-
-    /// Remove a mount point by path
-    fn remove(&mut self, path: &[u8]) -> Option<Box<MnthashEntry>> {
-        let idx = Self::hash_path(path);
-        let bucket = &mut self.buckets[idx];
-
-        if let Some(ref mut entry) = bucket {
-            if entry.path == path {
-                let mut removed = bucket.take();
-                if let Some(ref mut r) = removed {
-                    *bucket = r.next.take();
-                }
-                return removed;
-            }
-        }
-
-        // Search in chain
-        let mut curr = bucket;
-        while let Some(ref mut entry) = curr {
-            let next_is_match = if let Some(ref n) = entry.next {
-                n.path == path
-            } else {
-                false
-            };
-            if next_is_match {
-                let mut removed = entry.next.take();
-                if let Some(ref mut r) = removed {
-                    entry.next = r.next.take();
-                }
-                return removed;
-            }
-            curr = &mut entry.next;
-        }
-
-        None
-    }
-
-    /// Find the best matching mount point for a path
-    /// Returns the mount point with the longest path prefix match
-    fn find_best_match(&self, path: &[u8]) -> Option<&MnthashEntry> {
-        let mut best_match: Option<&MnthashEntry> = None;
-        let mut best_len = 0;
-
-        for bucket in &self.buckets {
-            let mut curr: Option<&MnthashEntry> = bucket.as_ref().map(|b| b.as_ref());
-            while let Some(ref entry) = curr {
-                let entry_path = if entry.path.first() == Some(&b'/') {
-                    &entry.path[1..]
-                } else {
-                    &entry.path
-                };
-
-                let path_to_check = if path.first() == Some(&b'/') {
-                    &path[1..]
-                } else {
-                    path
-                };
-
-                if path_to_check.starts_with(entry_path) && entry_path.len() > best_len {
-                    best_match = Some(*entry);
-                    best_len = entry_path.len();
-                }
-                curr = entry.next.as_deref();
-            }
-        }
-
-        best_match
-    }
-}
-
 /// Namespace - represents a process's mount namespace
 /// In Plan 9, each process group has its own namespace
 #[derive(Debug)]
@@ -1536,12 +1434,8 @@ pub struct Namespace {
     pub root: Option<crate::dev::Chan>,
     /// Current working directory channel
     pub dot: Option<crate::dev::Chan>,
-    /// Mount hash table
-    pub mnthash: Mnthash,
     pub(crate) mounts: alloc::sync::Arc<Spinlock<crate::vfs::NamespaceMounts>>,
     pub(crate) noattach: alloc::sync::Arc<core::sync::atomic::AtomicBool>,
-    /// Lock for namespace operations
-    lock: crate::plan9_common::sync::Spinlock<()>,
 }
 
 impl Clone for Namespace {
@@ -1550,41 +1444,38 @@ impl Clone for Namespace {
             refcount: self.refcount,
             root: self.root.clone(),
             dot: self.dot.clone(),
-            mnthash: Mnthash::new(),
             mounts: self.mounts.clone(),
             noattach: self.noattach.clone(),
-            lock: crate::plan9_common::sync::Spinlock::new(()),
         }
     }
 }
 
 impl Namespace {
     /// Create a new namespace
-    pub fn new() -> Self {
-        Self {
+    fn try_new() -> Result<Self> {
+        Ok(Self {
             refcount: 1,
             root: None,
             dot: None,
-            mnthash: Mnthash::new(),
-            mounts: alloc::sync::Arc::new(Spinlock::new(alloc::collections::BTreeMap::new())),
-            noattach: Default::default(),
-            lock: crate::plan9_common::sync::Spinlock::new(()),
-        }
+            mounts: Arc::try_new(Spinlock::new(crate::vfs::NamespaceMounts::default()))
+                .map_err(|_| Error::Enomem)?,
+            noattach: Arc::try_new(core::sync::atomic::AtomicBool::new(false))
+                .map_err(|_| Error::Enomem)?,
+        })
     }
 
     /// Create a child namespace inheriting from parent
-    pub fn fork(parent: &Namespace) -> Self {
-        Self {
+    fn try_fork(parent: &Namespace) -> Result<Self> {
+        let mounts = parent.mounts.lock().try_copy().map_err(|_| Error::Enomem)?;
+        Ok(Self {
             refcount: 1,
-            root: parent.root.as_ref().map(|c| c.dup()),
-            dot: parent.dot.as_ref().map(|c| c.dup()),
-            mnthash: Mnthash::new(),
-            mounts: alloc::sync::Arc::new(Spinlock::new(parent.mounts.lock().clone())),
-            noattach: alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(
+            root: parent.root.as_ref().map(crate::dev::Chan::try_dup).transpose().map_err(|_| Error::Enomem)?,
+            dot: parent.dot.as_ref().map(crate::dev::Chan::try_dup).transpose().map_err(|_| Error::Enomem)?,
+            mounts: Arc::try_new(Spinlock::new(mounts)).map_err(|_| Error::Enomem)?,
+            noattach: Arc::try_new(core::sync::atomic::AtomicBool::new(
                 parent.noattach.load(core::sync::atomic::Ordering::Relaxed),
-            )),
-            lock: crate::plan9_common::sync::Spinlock::new(()),
-        }
+            )).map_err(|_| Error::Enomem)?,
+        })
     }
 
     /// Increment reference count
@@ -1596,21 +1487,6 @@ impl Namespace {
     pub fn decref(&mut self) -> u32 {
         self.refcount = self.refcount.saturating_sub(1);
         self.refcount
-    }
-
-    /// Find mount point for a path
-    pub fn find_mount(&self, path: &[u8]) -> Option<&MnthashEntry> {
-        self.mnthash.find_best_match(path)
-    }
-
-    /// Add a mount point
-    pub fn mount(&mut self, source: &[u8], path: &[u8], fs_type: &[u8], flags: u32, root: Option<crate::dev::Chan>) -> u64 {
-        self.mnthash.insert(source, path, fs_type, flags, root)
-    }
-
-    /// Remove a mount point
-    pub fn unmount(&mut self, path: &[u8]) -> Option<Box<MnthashEntry>> {
-        self.mnthash.remove(path)
     }
 
     /// Set the root of the namespace
@@ -1634,16 +1510,14 @@ impl Namespace {
     }
 
     /// Duplicate for sharing (increments ref count)
-    pub fn dup_shared(&self) -> Self {
-        Self {
+    fn try_dup_shared(&self) -> Result<Self> {
+        Ok(Self {
             refcount: self.refcount,
-            root: self.root.as_ref().map(|c| c.dup()),
-            dot: self.dot.as_ref().map(|c| c.dup()),
-            mnthash: Mnthash::new(), // Don't share the hash table
+            root: self.root.as_ref().map(crate::dev::Chan::try_dup).transpose().map_err(|_| Error::Enomem)?,
+            dot: self.dot.as_ref().map(crate::dev::Chan::try_dup).transpose().map_err(|_| Error::Enomem)?,
             mounts: self.mounts.clone(),
             noattach: self.noattach.clone(),
-            lock: crate::plan9_common::sync::Spinlock::new(()),
-        }
+        })
     }
 }
 
@@ -1664,32 +1538,34 @@ pub struct Pgrp {
 
 impl Pgrp {
     /// Create a new process group
-    pub fn new(pgrpid: Pid) -> Self {
-        Self {
+    pub(crate) fn try_new(pgrpid: Pid) -> Result<Box<Self>> {
+        Box::try_new(Self {
             refcount: 1,
             pgrpid,
             parent: None,
             tgrp: None,
-            ns: Some(Box::new(Namespace::new())),
-        }
+            ns: Some(Box::try_new(Namespace::try_new()?).map_err(|_| Error::Enomem)?),
+        }).map_err(|_| Error::Enomem)
     }
 
     /// Create a child process group inheriting from parent
-    pub fn fork(parent: &Pgrp, pgrpid: Pid) -> Self {
-        Self {
+    pub(crate) fn try_fork(parent: &Pgrp, pgrpid: Pid) -> Result<Box<Self>> {
+        let ns = parent.ns.as_deref().map(|ns| {
+            Box::try_new(Namespace::try_fork(ns)?).map_err(|_| Error::Enomem)
+        }).transpose()?;
+        Box::try_new(Self {
             refcount: 1,
             pgrpid,
-            parent: Some(Box::new(Pgrp {
+            parent: Some(Box::try_new(Pgrp {
                 refcount: 0,
                 pgrpid: parent.pgrpid,
                 parent: None,
                 tgrp: parent.tgrp,
                 ns: None,
-            })),
+            }).map_err(|_| Error::Enomem)?),
             tgrp: None,
-            // Child gets its own namespace (copy-on-write or new)
-            ns: parent.ns.as_ref().map(|ns| Box::new(Namespace::fork(ns))),
-        }
+            ns,
+        }).map_err(|_| Error::Enomem)
     }
 
     /// Increment reference count
@@ -1713,30 +1589,18 @@ impl Pgrp {
         self.ns.as_deref_mut()
     }
 
-    /// Find mount point for a path in this process group's namespace
-    pub fn find_mount(&self, path: &[u8]) -> Option<&MnthashEntry> {
-        self.ns.as_ref().and_then(|ns| ns.find_mount(path))
-    }
-
-    /// Add a mount point to this process group's namespace
-    pub fn mount(&mut self, source: &[u8], path: &[u8], fs_type: &[u8], flags: u32, root: Option<crate::dev::Chan>) -> u64 {
-        self.ns.as_mut().map_or(0, |ns| ns.mount(source, path, fs_type, flags, root))
-    }
-
-    /// Remove a mount point from this process group's namespace
-    pub fn unmount(&mut self, path: &[u8]) -> Option<Box<MnthashEntry>> {
-        self.ns.as_mut().and_then(|ns| ns.unmount(path))
-    }
-
     /// Duplicate for sharing (increments ref count)
-    pub fn dup_shared(&self) -> Self {
-        Self {
+    fn try_dup_shared(&self) -> Result<Box<Self>> {
+        let ns = self.ns.as_ref().map(|ns| {
+            Box::try_new(ns.try_dup_shared()?).map_err(|_| Error::Enomem)
+        }).transpose()?;
+        Box::try_new(Self {
             refcount: self.refcount,
             pgrpid: self.pgrpid,
-            parent: self.parent.clone(),
+            parent: self.parent.as_deref().map(Pgrp::try_dup_shared).transpose()?,
             tgrp: self.tgrp,
-            ns: self.ns.as_ref().map(|ns| Box::new(ns.dup_shared())),
-        }
+            ns,
+        }).map_err(|_| Error::Enomem)
     }
 }
 
@@ -1758,11 +1622,16 @@ impl Egrp {
         }
     }
 
+    pub(crate) fn try_new() -> Result<Self> {
+        let values = Arc::try_new(crate::devenv::EnvGroup::default()).map_err(|_| Error::Enomem)?;
+        Ok(Self { values })
+    }
+
     /// Fork environment group
-    pub fn fork(parent: &Egrp) -> Self {
-        Self {
-            values: alloc::sync::Arc::new(crate::devenv::EnvGroup::copy(&parent.values)),
-        }
+    pub(crate) fn try_fork(parent: &Egrp) -> Result<Self> {
+        let copy = crate::devenv::EnvGroup::try_copy(&parent.values).map_err(|_| Error::Enomem)?;
+        let values = Arc::try_new(copy).map_err(|_| Error::Enomem)?;
+        Ok(Self { values })
     }
 
     pub fn dup_shared(&self) -> Self {
@@ -1855,7 +1724,7 @@ pub struct Waitq {
     pub pid: Pid,
     /// Exit status
     pub status: i32,
-    pub message: Option<alloc::string::String>,
+    pub message: Option<crate::syscall::ExitMessage>,
     pub text: [u8; 32],
     /// Time used
     pub time: u64,
@@ -1909,6 +1778,7 @@ pub struct Proc {
     id: ProcId,
     /// Current state
     pub state: State,
+    pub(crate) user_ready_since: Option<u64>,
 
     // === Scheduling ===
     /// Current priority
@@ -1960,6 +1830,8 @@ pub struct Proc {
     pub nwait: i32,
     /// Wait queue for exiting children
     pub waitq: Option<Box<Waitq>>,
+    /// Entry this process can transfer to its parent when exiting.
+    pub(crate) exit_wait: Option<Box<Waitq>>,
     /// Child pid this process is currently blocked waiting for
     pub waiting_child: Option<(Pid, Option<(u64, usize)>)>,
     pub(crate) awaiting_message: Option<crate::syscall::AwaitOutput>,
@@ -2130,12 +2002,13 @@ impl Proc {
         seg.resize_with(NSEG, || None);
         let rgrp = match parent {
             Some(parent) => Arc::clone(&parent.rgrp),
-            None => Arc::try_new(Spinlock::new(BTreeMap::new())).map_err(|_| Error::Enomem)?,
+            None => Self::try_new_rendezvous_group()?,
         };
         Ok(Self {
             pid: 0,
             id: ProcId::default(),
             state: State::Dead,
+            user_ready_since: None,
             pri: PRI_NORMAL,
             basepri: PRI_NORMAL,
             fixedpri: false,
@@ -2158,6 +2031,7 @@ impl Proc {
             nchild: 0,
             nwait: 0,
             waitq: None,
+            exit_wait: None,
             waiting_child: None,
             awaiting_message: None,
             reading_proc_wait: None,
@@ -2267,66 +2141,59 @@ impl Proc {
     /// - With FLAGFDG: shares file descriptor group
     /// - Without FLAGFMEM: COW fork (copy-on-write memory)
     /// - With FLAGFMEM: shares memory
-    pub fn fork_groups(&mut self, parent: Option<&Proc>, flags: u32) {
+    pub fn fork_groups(&mut self, parent: Option<&Proc>, flags: u32) -> Result<()> {
         if let Some(p) = parent {
             self.rgrp = Arc::clone(&p.rgrp);
             // Credentials are inherited by every child; `su`/`login` change
             // them explicitly through SYS_SETUID.
             self.uid = p.uid;
             self.gid = p.gid;
-            self.groups = p.groups.clone();
+            self.groups.try_reserve_exact(p.groups.len()).map_err(|_| Error::Enomem)?;
+            self.groups.extend_from_slice(&p.groups);
             self.uname = p.uname;
             self.stop_on_exec = p.stop_on_exec;
-            // Handle file descriptor group based on flags
-            if flags & rfork::FLAGFDG == 0 {
-                // Copy file descriptors (default behavior in Plan 9)
-                if let Some(ref pfgrp) = p.fgrp {
-                    self.fgrp = Some(Box::new(pfgrp.fork()));
-                }
+            let files = if flags & rfork::EMPTY_FD != 0 {
+                Some(Fgrp::try_new()?)
+            } else if flags & rfork::FLAGFDG == 0 {
+                p.fgrp.as_deref().map(Fgrp::try_fork).transpose()?
             } else {
-                // Share file descriptor group with parent
-                // Use dup to share - this increments ref count
-                if let Some(ref fgrp) = p.fgrp {
-                    self.fgrp = Some(fgrp.clone());
-                }
-            }
+                p.fgrp.as_deref().cloned()
+            };
+            self.fgrp = files.map(Box::try_new).transpose().map_err(|_| Error::Enomem)?;
 
             // Handle process group (namespace) based on flags
             if flags & rfork::FLAGFNS != 0 {
                 // Copy namespace (default)
                 if let Some(ref ppgrp) = p.pgrp {
-                    self.pgrp = Some(Box::new(Pgrp::fork(ppgrp, self.pid)));
+                    self.pgrp = Some(Pgrp::try_fork(ppgrp, self.pid)?);
                 }
             } else {
                 // Share namespace - use dup_shared
                 if let Some(ref pgrp) = p.pgrp {
-                    self.pgrp = Some(Box::new(pgrp.dup_shared()));
+                    self.pgrp = Some(pgrp.try_dup_shared()?);
                 }
             }
 
-            self.egrp = if flags & rfork::EMPTY_ENV != 0 {
-                Some(Box::new(Egrp::new()))
+            let env = if flags & rfork::EMPTY_ENV != 0 {
+                Some(Egrp::try_new()?)
+            } else if flags & rfork::COPY_ENV != 0 {
+                p.egrp.as_deref().map(Egrp::try_fork).transpose()?
             } else {
-                p.egrp.as_deref().map(|group| {
-                    Box::new(if flags & rfork::COPY_ENV != 0 {
-                        Egrp::fork(group)
-                    } else {
-                        group.dup_shared()
-                    })
-                })
+                p.egrp.as_deref().map(Egrp::dup_shared)
             };
+            self.egrp = env.map(Box::try_new).transpose().map_err(|_| Error::Enomem)?;
 
             // Handle working directory (always share in Plan 9)
-            if let Some(ref dot) = p.dot {
-                self.dot = Some(dot.dup());
-            }
-            self.cwd_path = p.cwd_path.clone();
+            self.dot = p.dot.as_ref().map(|dot| dot.try_dup()).transpose()?;
+            self.cwd_path.try_reserve_exact(p.cwd_path.len()).map_err(|_| Error::Enomem)?;
+            self.cwd_path.extend_from_slice(&p.cwd_path);
         } else {
             // Create new groups for init process
-            self.fgrp = Some(Box::new(Fgrp::new()));
-            self.pgrp = Some(Box::new(Pgrp::new(self.pid)));
-            self.egrp = Some(Box::new(Egrp::new()));
+            self.fgrp = Some(Box::try_new(Fgrp::try_new()?).map_err(|_| Error::Enomem)?);
+            self.pgrp = Some(Pgrp::try_new(self.pid)?);
+            self.egrp = Some(Box::try_new(Egrp::try_new()?).map_err(|_| Error::Enomem)?);
         }
+        Ok(())
     }
 
     /// Set process name
@@ -2789,7 +2656,7 @@ impl<'a> Iterator for ProcTableIter<'a> {
 // Current Process Pointer
 // ============================================================================
 
-#[cfg(not(any(target_arch = "mips64", target_arch = "x86_64")))]
+#[cfg(not(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64")))]
 static CURPROC: core::sync::atomic::AtomicPtr<Proc> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
@@ -2797,14 +2664,14 @@ static CURPROC: core::sync::atomic::AtomicPtr<Proc> =
 static CURPROCS: [core::sync::atomic::AtomicPtr<Proc>; plan9_arch::mips64::MAX_CPUS] =
     [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; plan9_arch::mips64::MAX_CPUS];
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 static CURPROCS: [core::sync::atomic::AtomicPtr<Proc>; plan9_common::sync::MAX_CPUS] =
     [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; plan9_common::sync::MAX_CPUS];
 
 fn curproc_slot() -> &'static core::sync::atomic::AtomicPtr<Proc> {
-    #[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64"))]
     return &CURPROCS[crate::smp::current_cpu()];
-    #[cfg(not(any(target_arch = "mips64", target_arch = "x86_64")))]
+    #[cfg(not(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64")))]
     &CURPROC
 }
 
@@ -4548,6 +4415,8 @@ pub mod rfork {
     pub const COPY_ENV: u32 = 0x0020;
     /// Start with an empty environment.
     pub const EMPTY_ENV: u32 = 0x0800;
+    /// Start with an empty file descriptor group.
+    pub(crate) const EMPTY_FD: u32 = 0x1000;
     /// Wait for child in rfork (Plan 9 specific)
     pub const FLAGFWAIT: u32 = 0x0040;
     /// Clone on fork (for threads)

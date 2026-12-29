@@ -99,7 +99,7 @@ impl RawModuleInfo {
         if self.end <= other.start || other.end <= self.start {
             return false;
         }
-        #[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+        #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
         {
             // Open Firmware points its init tag at the ELF inside the archive.
             let is_embedded_init = |init: &Self, archive: &Self| {
@@ -538,6 +538,8 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
         serial::put_bytes(b"[kernel] invalid boot handoff; expected memory map and init module\n");
         hlt_loop();
     };
+    #[cfg(target_arch = "x86_64")]
+    unsafe { crate::vm::init_kernel_page_table() };
     let cpu_service = boot_info.cmdline.as_str().split_ascii_whitespace()
         .any(|word| word == "service=cpu");
     REBOOT_ON_PANIC.store(cpu_service, Ordering::Relaxed);
@@ -744,7 +746,11 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
         plan9_arch::loongarch64::timer::set_oneshot(1);
     }
     #[cfg(target_arch = "mips64")]
-    plan9_arch::mips64::timer::init_timer();
+    {
+        plan9_arch::mips64::timer::init_timer();
+    }
+    #[cfg(target_arch = "powerpc")]
+    plan9_arch::power32::timer::init_timer();
     #[cfg(target_arch = "powerpc64")]
     plan9_arch::power64::timer::init_timer();
     #[cfg(target_arch = "sparc64")]
@@ -774,7 +780,7 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
             hlt_loop();
         }
     };
-    setup_init(proc, cpu_service);
+    setup_init(proc, cpu_service).expect("prepare initial process environment");
     crate::sched::scheduler().remove_boot_queue_entry(proc);
 
     serial::put_bytes(b"[kstart] switching to user mode (entry=");
@@ -786,14 +792,54 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
     switch_to_user(init_image, program, cpu_service);
 }
 
-fn setup_init(proc: &mut crate::proc::Proc, cpu_service: bool) {
+fn setup_init(proc: &mut crate::proc::Proc, cpu_service: bool) -> crate::syscall::Result<()> {
     proc.set_text(b"init");
-    proc.exec_image = crate::vfs::open(b"/boot/init", 0).ok();
+    proc.exec_image = match crate::vfs::open(b"/boot/init", 0) {
+        Ok(image) => Some(image),
+        Err(crate::vfs::VfsError::Enomem) => return Err(crate::syscall::Error::Enomem),
+        Err(_) => None,
+    };
     if let Some(group) = &proc.egrp {
-        group.values.set_boot_value("cputype", crate::devenv::CPU_TYPE);
-        group.values.set_boot_value("objtype", crate::devenv::CPU_TYPE);
-        group.values.set_boot_value("service", if cpu_service { b"cpu" } else { b"terminal" });
+        group.values.set_boot_value("cputype", crate::devenv::CPU_TYPE)?;
+        group.values.set_boot_value("objtype", crate::devenv::CPU_TYPE)?;
+        group.values.set_boot_value("service", if cpu_service { b"cpu" } else { b"terminal" })?;
     }
+    Ok(())
+}
+
+fn prepare_init_recovery(id: crate::proc::ProcId, cpu_service: bool) -> crate::syscall::Result<alloc::boxed::Box<crate::proc::Proc>> {
+    let mut proc = crate::proc::Proc::try_boxed(None)?;
+    proc.set_id(id);
+    proc.fork_groups(None, 0)?;
+    crate::proc::with_syscall_proc(&mut proc, |proc| {
+        setup_init(proc, cpu_service)?;
+        crate::sched::setup_console_stdio(proc)
+    })?;
+    Ok(proc)
+}
+
+#[cfg(test)]
+#[test_case]
+fn init_recovery_heap_failure_releases_unpublished_process() {
+    use crate::{heap, proc, syscall};
+
+    let id = proc::ProcId::from_qid(1 << 8);
+    let running = proc::curproc().map(|proc| proc as *const proc::Proc);
+    let initial = heap::stats();
+    drop(prepare_init_recovery(id, false).unwrap());
+    let prepared = heap::stats();
+    assert_eq!(prepared.live_bytes, initial.live_bytes);
+    assert!(prepared.allocs > initial.allocs);
+
+    for allocation in 1..=prepared.allocs - initial.allocs {
+        let result = heap::fail_allocation_on(allocation, || prepare_init_recovery(id, false));
+        assert!(matches!(result, Err(syscall::Error::Enomem)), "allocation {allocation}");
+        assert_eq!(heap::stats().live_bytes, initial.live_bytes, "allocation {allocation}");
+        assert_eq!(proc::curproc().map(|proc| proc as *const proc::Proc), running);
+    }
+
+    drop(prepare_init_recovery(id, false).unwrap());
+    assert_eq!(heap::stats().live_bytes, initial.live_bytes);
 }
 
 struct InitRecovery {
@@ -801,6 +847,8 @@ struct InitRecovery {
     frame: crate::proc::SavedUserFrame,
     cpu_service: bool,
     pending: Option<(crate::proc::ProcId, u64)>,
+    #[cfg(feature = "init-recovery-heap-fault")]
+    inject_heap_fault: bool,
 }
 
 static INIT_RECOVERY: plan9_common::sync::Spinlock<Option<InitRecovery>> =
@@ -812,6 +860,8 @@ pub(crate) fn schedule_init_restart(id: crate::proc::ProcId) {
     if let Some(init) = INIT_RECOVERY.lock().as_mut() {
         let now = plan9_arch::hal::timer::ms_since_boot();
         init.pending = Some((id, now.saturating_add(INIT_RETRY_MS)));
+        #[cfg(feature = "init-recovery-heap-fault")]
+        { init.inject_heap_fault = true; }
         serial::put_bytes(b"[init] PID 1 terminated; scheduling recovery\n");
     }
 }
@@ -829,25 +879,26 @@ pub(crate) fn poll_init_restart(now: u64) {
         serial::put_bytes(b"[init] PID 1 identity generation exhausted\n");
         return;
     };
-    let Ok(mut proc) = crate::proc::Proc::try_boxed(None) else {
-        serial::put_bytes(b"[init] PID 1 recovery lacks process metadata; retrying\n");
+    let cpu_service = init.cpu_service;
+    let prepare = || prepare_init_recovery(id, cpu_service);
+    #[cfg(feature = "init-recovery-heap-fault")]
+    let prepared = if core::mem::take(&mut init.inject_heap_fault) {
+        heap::fail_allocation_on(2, prepare)
+    } else {
+        prepare()
+    };
+    #[cfg(not(feature = "init-recovery-heap-fault"))]
+    let prepared = prepare();
+    let Ok(mut proc) = prepared else {
+        serial::put_bytes(b"[init] PID 1 recovery cannot prepare process and console; retrying\n");
         return;
     };
-    proc.set_id(id);
-    proc.fork_groups(None, 0);
-    if !crate::proc::with_syscall_proc(&mut proc, |proc| {
-        setup_init(proc, init.cpu_service);
-        crate::sched::setup_console_stdio(proc)
-    }) {
-        serial::put_bytes(b"[init] PID 1 recovery cannot open console; retrying\n");
-        return;
-    }
     if init.program.load(&mut proc).is_none() {
         serial::put_bytes(b"[init] PID 1 recovery lacks pages; retrying\n");
         return;
     }
     proc.user_frame = Some(init.frame);
-    proc.state = crate::proc::State::Ready;
+    crate::syscall::set_user_ready(&mut proc);
     proc.wtime = now;
     let table = &mut crate::sched::scheduler().procs;
     // Keep an existing login shell and its namespace. The new init drains
@@ -953,6 +1004,7 @@ fn mount_standard_devices() {
         (b"#ctime", b"/dev/time", b"cons"),
         (b"#cbintime", b"/dev/bintime", b"cons"),
         (b"#crandom", b"/dev/random", b"cons"),
+        (b"#csmpstat", b"/dev/smpstat", b"cons"),
         (b"#n", b"/dev/null", b"null"),
         (b"#z", b"/dev/zero", b"zero"),
         (b"#e", b"/env", b"env"),
@@ -1071,14 +1123,18 @@ fn switch_to_user(image: crate::init_loader::InitImage, program: init_loader::In
     { frame.prmd = switch_to_user::USER_PRMD_INIT; }
     #[cfg(target_arch = "mips64")]
     { frame.status = switch_to_user::user_status(); }
-    #[cfg(target_arch = "powerpc64")]
+    #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
     { frame.status = switch_to_user::USER_MSR; }
     unsafe {
         crate::userfp::init_boot();
         #[cfg(target_arch = "riscv64")]
         { frame.sstatus = crate::userfp::user_sstatus(); }
         proc.user_frame = Some(frame);
-        *INIT_RECOVERY.lock() = Some(InitRecovery { program, frame, cpu_service, pending: None });
+        *INIT_RECOVERY.lock() = Some(InitRecovery {
+            program, frame, cpu_service, pending: None,
+            #[cfg(feature = "init-recovery-heap-fault")]
+            inject_heap_fault: false,
+        });
         #[cfg(target_arch = "mips64")]
         {
             crate::smp::mips::enter_kernel();
@@ -1090,7 +1146,12 @@ fn switch_to_user(image: crate::init_loader::InitImage, program: init_loader::In
             crate::smp::start_scheduling();
             crate::syscall::resume_user(proc)
         }
-        #[cfg(not(any(target_arch = "mips64", target_arch = "x86_64")))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            crate::smp::aarch64::start_scheduling();
+            crate::syscall::resume_user(proc)
+        }
+        #[cfg(not(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64")))]
         crate::userfp::resume(proc)
     }
 }
@@ -1136,7 +1197,7 @@ fn panic_smoke() {
     unsafe {
         core::arch::asm!(".word 0x00000037", options(noreturn));
     }
-    #[cfg(target_arch = "powerpc64")]
+    #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
     unsafe {
         core::arch::asm!(".long 0", options(noreturn));
     }
@@ -1267,6 +1328,10 @@ fn panic_backtrace(console: &mut PanicConsole) {
         static _user_trap_area: u8;
         #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
         static _user_trap_end: u8;
+        #[cfg(target_arch = "powerpc")]
+        static _power32_trap_bottom: u8;
+        #[cfg(target_arch = "powerpc")]
+        static _power32_trap_top: u8;
         #[cfg(target_arch = "powerpc64")]
         static _power64_trap_bottom: u8;
         #[cfg(target_arch = "powerpc64")]
@@ -1281,6 +1346,8 @@ fn panic_backtrace(console: &mut PanicConsole) {
     let trap_stack = plan9_arch::hal::gdt::interrupt_stack_range();
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     let trap_stack = (&raw const _user_trap_area as usize)..(&raw const _user_trap_end as usize);
+    #[cfg(target_arch = "powerpc")]
+    let trap_stack = (&raw const _power32_trap_bottom as usize)..(&raw const _power32_trap_top as usize);
     #[cfg(target_arch = "powerpc64")]
     let trap_stack = (&raw const _power64_trap_bottom as usize)..(&raw const _power64_trap_top as usize);
     #[cfg(target_arch = "sparc64")]
@@ -1298,7 +1365,7 @@ fn panic_backtrace(console: &mut PanicConsole) {
         core::arch::asm!("mv {frame}, s0", "mv {stack}, sp", frame = out(reg) frame, stack = out(reg) stack, options(nomem, nostack));
         #[cfg(target_arch = "loongarch64")]
         core::arch::asm!("move {frame}, $fp", "move {stack}, $sp", frame = out(reg) frame, stack = out(reg) stack, options(nomem, nostack));
-        #[cfg(target_arch = "powerpc64")]
+        #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
         core::arch::asm!("mr {frame}, 1", "mr {stack}, 1", frame = out(reg) frame, stack = out(reg) stack, options(nomem, nostack));
         #[cfg(target_arch = "sparc64")]
         core::arch::asm!("flushw", "add %fp, 2047, {frame}", "add %sp, 2047, {stack}", frame = out(reg) frame, stack = out(reg) stack, options(nostack));
@@ -1306,11 +1373,13 @@ fn panic_backtrace(console: &mut PanicConsole) {
     let _ = writeln!(console, "Kernel backtrace (return PCs, sp={stack:#x}):");
     #[cfg(not(any(target_arch = "x86", target_arch = "aarch64")))]
     let bounds = [boot_stack, trap_stack];
-    #[cfg(any(target_arch = "x86", target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86")]
     let bounds = [boot_stack];
+    #[cfg(target_arch = "aarch64")]
+    let bounds = [crate::smp::aarch64::stack_range().unwrap_or(boot_stack)];
     let Some(bounds) = bounds.iter().find(|range| range.contains(&stack)) else { return };
     for depth in 0..32 {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", target_arch = "powerpc64", target_arch = "sparc64"))]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
         let record = frame;
         #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
         let record = frame.saturating_sub(16);
@@ -1340,6 +1409,8 @@ fn panic_backtrace(console: &mut PanicConsole) {
 }
 
 fn reboot_after_panic() {
+    #[cfg(target_arch = "powerpc")]
+    crate::power32::reboot();
     #[cfg(target_arch = "powerpc64")]
     {
         let token = PSERIES_REBOOT_TOKEN.load(Ordering::Relaxed);

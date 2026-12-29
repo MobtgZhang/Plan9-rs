@@ -1,17 +1,20 @@
 //! SMP bring-up.
 //!
-//! Enumerates the CPUs from the ACPI MADT, then wakes the application
+//! AMD64 enumerates the CPUs from the ACPI MADT, then wakes the application
 //! processors through the classic INIT + SIPI handshake.  Each AP runs the
 //! 16-bit real-mode trampoline copied to the low-memory page at
 //! `AP_TRAMPOLINE` (see `arch::x86_64::ap_trampoline.S`), which switches on
 //! paging with a fresh AP page table and calls [`ap_main`] in long mode.
 //!
-//! APs run user processes and service TLB invalidations.
+//! MIPS64EL uses its boot mailbox. AArch64 starts QEMU virt CPUs via PSCI.
+//! Secondary CPUs run user processes and service TLB invalidations.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(any(target_arch = "x86_64", target_arch = "mips64", target_arch = "aarch64"))]
+use core::sync::atomic::AtomicU64;
 #[cfg(target_arch = "x86_64")]
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
+use core::sync::atomic::{AtomicBool, AtomicU8};
 #[cfg(target_arch = "x86_64")]
 use crate::plan9_arch::hal::{idt, mmu, paging::PAGESIZE};
 
@@ -38,13 +41,50 @@ static QUANTUM: [AtomicUsize; 256] = [const { AtomicUsize::new(0) }; 256];
 #[cfg(target_arch = "x86_64")]
 static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(any(target_arch = "x86_64", target_arch = "mips64", target_arch = "aarch64"))]
+static LOCK_WAITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(target_arch = "x86_64", target_arch = "mips64", target_arch = "aarch64"))]
+static LOCK_WAIT_TICKS: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(target_arch = "x86_64", target_arch = "mips64", target_arch = "aarch64"))]
+static LOCK_MAX_WAIT_TICKS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(target_arch = "x86_64", target_arch = "mips64", target_arch = "aarch64"))]
+fn record_lock_wait(ticks: u64) {
+    LOCK_WAITS.fetch_add(1, Ordering::Relaxed);
+    LOCK_WAIT_TICKS.fetch_add(ticks, Ordering::Relaxed);
+    LOCK_MAX_WAIT_TICKS.fetch_max(ticks, Ordering::Relaxed);
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "mips64", target_arch = "aarch64"))]
+pub(crate) fn lock_wait_stats() -> [u64; 4] {
+    #[cfg(target_arch = "x86_64")]
+    let frequency = plan9_arch::x86_64::timer::frequency();
+    #[cfg(target_arch = "mips64")]
+    let frequency = plan9_arch::mips64::timer::frequency();
+    #[cfg(target_arch = "aarch64")]
+    let frequency = plan9_arch::aarch64::timer::frequency();
+    [
+        LOCK_WAITS.load(Ordering::Relaxed),
+        LOCK_WAIT_TICKS.load(Ordering::Relaxed),
+        LOCK_MAX_WAIT_TICKS.load(Ordering::Relaxed),
+        frequency,
+    ]
+}
+
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn enter_kernel() {
+    use plan9_arch::x86_64::timer::counter;
+
     let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
+    if SERVING.load(Ordering::Acquire) == ticket {
+        return;
+    }
+    let start = counter();
     while SERVING.load(Ordering::Acquire) != ticket {
         service_tlb();
         core::hint::spin_loop();
     }
+    record_lock_wait(counter().saturating_sub(start));
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -79,7 +119,9 @@ pub(crate) fn current_cpu() -> usize {
     return plan9_arch::x86_64::smp::current_cpu_id();
     #[cfg(target_arch = "mips64")]
     return plan9_arch::mips64::cpu::cpu_id();
-    #[cfg(not(any(target_arch = "mips64", target_arch = "x86_64")))]
+    #[cfg(target_arch = "aarch64")]
+    return plan9_arch::aarch64::cpu::cpu_id();
+    #[cfg(not(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64")))]
     0
 }
 
@@ -88,7 +130,9 @@ pub(crate) fn is_online(cpu: usize) -> bool {
     return ONLINE.get(cpu).is_some_and(|online| online.load(Ordering::Acquire));
     #[cfg(target_arch = "mips64")]
     return mips::is_online(cpu);
-    #[cfg(not(any(target_arch = "mips64", target_arch = "x86_64")))]
+    #[cfg(target_arch = "aarch64")]
+    return aarch64::is_online(cpu);
+    #[cfg(not(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64")))]
     return cpu == 0;
 }
 
@@ -97,12 +141,12 @@ const AP_TRAMPOLINE: u64 = 0x50000;
 /// Mailbox offset inside the trampoline page.
 const AP_MAILBOX: u64 = AP_TRAMPOLINE + 0x800;
 
-/// Number of CPUs seen in the MADT (never 0; 1 when MADT is unavailable).
+/// Number of CPUs configured by the boot platform (at least 1).
 static CPU_COUNT: AtomicUsize = AtomicUsize::new(1);
-/// APs that reached `ap_main` (BSP counted as 1).
+/// CPUs that completed startup (including the boot CPU).
 static CPUS_ONLINE: AtomicUsize = AtomicUsize::new(1);
 
-/// Number of CPUs configured (from the ACPI MADT).
+/// Number of CPUs configured by the boot platform.
 pub fn cpu_count() -> usize {
     CPU_COUNT.load(Ordering::SeqCst)
 }
@@ -112,12 +156,15 @@ pub fn online_cpus() -> usize {
     CPUS_ONLINE.load(Ordering::SeqCst)
 }
 
+#[cfg(target_arch = "aarch64")]
+pub(crate) mod aarch64;
+
 #[cfg(target_arch = "mips64")]
 pub(crate) mod mips {
     use super::{CPUS_ONLINE, CPU_COUNT, AtomicUsize, Ordering};
     use core::sync::atomic::AtomicU64;
     use plan9_arch::mips64::{cpu, mmu, timer, MAX_CPUS};
-    use plan9_common::types::VirtAddr;
+    use plan9_common::types::{PhysAddr, VirtAddr};
 
     const FW_CFG: u64 = 0x1008_0100;
     const MAILBOX_BASE: u64 = 0x3ff0_1000;
@@ -133,10 +180,16 @@ pub(crate) mod mips {
 
     pub fn enter_kernel() {
         let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
+        if SERVING.load(Ordering::Acquire) == ticket {
+            return;
+        }
+        let start = timer::counter() as u32;
         while SERVING.load(Ordering::Acquire) != ticket {
             service_tlb();
             core::hint::spin_loop();
         }
+        let elapsed = (timer::counter() as u32).wrapping_sub(start);
+        super::record_lock_wait(u64::from(elapsed));
     }
 
     pub fn service_tlb() {
@@ -148,10 +201,16 @@ pub(crate) mod mips {
         }
     }
 
-    pub fn invalidate_page(address: u64) {
+    pub fn invalidate_page(root: PhysAddr, address: u64) {
         mmu::invlpg(VirtAddr::new(address));
         let current = cpu::cpu_id();
-        let targets = ONLINE_MASK.load(Ordering::Acquire) & !(1 << current);
+        // A CPU installs its next root and flushes its TLB before it releases
+        // the kernel lock to run user code. Only CPUs using this root can have
+        // cached the changed PTE when we hold that same lock.
+        let online = ONLINE_MASK.load(Ordering::Acquire) & !(1 << current);
+        let targets = (0..MAX_CPUS)
+            .filter(|&id| online & (1 << id) != 0 && mmu::cpu_page_table(id) == root)
+            .fold(0, |mask, id| mask | (1 << id));
         if targets == 0 {
             return;
         }
@@ -629,17 +688,15 @@ static mut AP_GDT: ApGdt = ApGdt {
 fn start_ap(apic_id: u8, logical_id: u8) -> bool {
     use plan9_arch::hal::gdt::{EMERGENCY_STACK_SIZE, INTERRUPT_STACK_SIZE};
 
-    // AP kernel stack (32 KiB).  Use the identity-mapped virtual address:
-    // the AP page tables keep the 0..1 GiB identity map, while the
-    // high-half mirror (phys_to_virt) is not guaranteed to cover this
-    // freshly allocated frame in every page-table generation.
+    // The physical-memory mapping holds the AP stack under every root.
     const BOOT_STACK_PAGES: usize = 8;
     const STACK_PAGES: usize = BOOT_STACK_PAGES + (INTERRUPT_STACK_SIZE + 3 * EMERGENCY_STACK_SIZE) / PAGESIZE;
     let stack_phys = match crate::vm::alloc_frames(STACK_PAGES) {
         Some(p) => p,
         None => return false,
     };
-    let stack_top_virt = stack_phys.as_u64() + (BOOT_STACK_PAGES * PAGESIZE) as u64;
+    let stack_top_virt = crate::vm::boot_memory_virt(stack_phys.as_u64()).as_u64()
+        + (BOOT_STACK_PAGES * PAGESIZE) as u64;
 
     // Fill the mailbox.
     let mb = AP_MAILBOX as *mut u8;

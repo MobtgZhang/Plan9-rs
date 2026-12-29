@@ -1,5 +1,5 @@
-use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::fmt;
 use plan9_common::sync::Spinlock;
 use plan9_common::types::PhysAddr;
@@ -24,7 +24,7 @@ pub(crate) struct Page {
 
 impl Page {
     fn zeroed() -> Option<Arc<Self>> {
-        Some(Arc::new(Self { address: crate::vm::alloc_frame_zeroed()? }))
+        Arc::try_new(Self { address: crate::vm::alloc_frame_zeroed()? }).ok()
     }
 }
 
@@ -34,10 +34,12 @@ impl Drop for Page {
     }
 }
 
+type Pages = Vec<(u64, Arc<Page>)>;
+
 pub(crate) struct Attachment {
     flags: u64,
     pub(crate) image: bool,
-    pages: Arc<Spinlock<BTreeMap<u64, Arc<Page>>>>,
+    pages: Arc<Spinlock<Pages>>,
 }
 
 impl fmt::Debug for Attachment {
@@ -52,11 +54,16 @@ impl Attachment {
     }
 
     #[cfg(plan9_aout)]
-    pub(crate) fn from_image(root: PhysAddr, base: u64, top: u64) -> Self {
-        let pages = (base..top).step_by(PAGE_SIZE as usize)
-            .filter_map(|address| retain_user_page(root, address).map(|page| (address, page)))
-            .collect();
-        Self { flags: NO_EXECUTE | CLOSE_ON_EXEC, image: true, pages: Arc::new(Spinlock::new(pages)) }
+    pub(crate) fn from_image(root: PhysAddr, base: u64, top: u64) -> Result<Self> {
+        let mut pages = Vec::new();
+        for address in (base..top).step_by(PAGE_SIZE as usize) {
+            if let Some(page) = retain_user_page(root, address)? {
+                pages.try_reserve(1).map_err(|_| Error::Enomem)?;
+                pages.push((address, page));
+            }
+        }
+        let pages = Arc::try_new(Spinlock::new(pages)).map_err(|_| Error::Enomem)?;
+        Ok(Self { flags: NO_EXECUTE | CLOSE_ON_EXEC, image: true, pages })
     }
 
     pub(crate) fn close_on_exec(&self) -> bool {
@@ -67,8 +74,10 @@ impl Attachment {
         if share {
             return Some(Self { pages: Arc::clone(&self.pages), ..*self });
         }
-        let mut pages = BTreeMap::new();
-        for (&address, original) in self.pages.lock().iter() {
+        let originals = self.pages.lock();
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(originals.len()).ok()?;
+        for (address, original) in originals.iter() {
             let page = Page::zeroed()?;
             unsafe {
                 core::ptr::copy_nonoverlapping(
@@ -77,9 +86,9 @@ impl Attachment {
                     PAGE_SIZE as usize,
                 );
             }
-            pages.insert(address, page);
+            pages.push((*address, page));
         }
-        Some(Self { pages: Arc::new(Spinlock::new(pages)), ..*self })
+        Some(Self { pages: Arc::try_new(Spinlock::new(pages)).ok()?, ..*self })
     }
 }
 
@@ -140,6 +149,7 @@ pub(crate) fn resize_backing(proc: &mut Proc, index: usize, new_top: u64) -> Res
                 if overlaps(peer) {
                     return Err(Error::Einval);
                 }
+                peers.try_reserve(1).map_err(|_| Error::Enomem)?;
                 peers.push((peer.pid, slot));
             }
             for (pid, slot) in peers {
@@ -188,6 +198,9 @@ fn attach(proc: &mut Proc, kind: SegType, flags: u64, address: u64, len: u64) ->
 
     let root = proc.mmupdb;
     let stack_floor = crate::syscall::exec_stack_range(proc.native_plan9).start - PAGE_SIZE;
+    #[cfg(target_arch = "powerpc")]
+    let minimum = crate::userelf::PPC32_DATA_BASE;
+    #[cfg(not(target_arch = "powerpc"))]
     let minimum = crate::USER_BASE;
     #[cfg(plan9_aout)]
     let minimum = if proc.native_plan9 { plan9native::TEXT_BASE } else { minimum };
@@ -223,11 +236,11 @@ fn attach(proc: &mut Proc, kind: SegType, flags: u64, address: u64, len: u64) ->
         base
     };
 
-    let mut segment = ProcSegment::new(kind, base, size as usize);
+    let mut segment = ProcSegment::try_new(kind, base, size as usize)?;
     segment.attachment = Some(Attachment {
         flags: flags & (READ_ONLY | CLOSE_ON_EXEC | NO_EXECUTE),
         image: false,
-        pages: Arc::new(Spinlock::new(BTreeMap::new())),
+        pages: Arc::try_new(Spinlock::new(Vec::new())).map_err(|_| Error::Enomem)?,
     });
     proc.seg[slot] = Some(segment);
     Ok(base as usize)
@@ -271,9 +284,10 @@ pub(crate) fn fault(proc: &Proc, address: u64, write: bool, execute: bool) -> Re
     }
 
     let mut pages = attachment.pages.lock();
-    let page = match pages.get(&address) {
-        Some(page) => page.clone(),
-        None => {
+    let (page, new) = match pages.binary_search_by_key(&address, |(address, _)| *address) {
+        Ok(index) => (pages[index].1.clone(), None),
+        Err(index) => {
+            pages.try_reserve(1).map_err(|_| Error::Enomem)?;
             let page = Page::zeroed().ok_or(Error::Enomem)?;
             #[cfg(plan9_aout)]
             if attachment.image {
@@ -281,15 +295,18 @@ pub(crate) fn fault(proc: &Proc, address: u64, write: bool, execute: bool) -> Re
                 let destination = crate::vm::phys_to_virt(page.address).as_u64();
                 unsafe { core::ptr::copy_nonoverlapping(source.as_ptr(), destination as *mut u8, source.len()) };
             }
-            pages.insert(address, page.clone());
-            page
+            (page, Some(index))
         }
     };
     let flags = 1 | 4 | if writable { 2 } else { 0 } | if executable { 0 } else { PTE_NX };
     if execute {
         sync_text(crate::vm::phys_to_virt(page.address).as_u64());
     }
-    unsafe { map_attached_page(proc.mmupdb, address, page, flags) }.ok_or(Error::Enomem)
+    unsafe { map_attached_page(proc.mmupdb, address, page.clone(), flags) }.ok_or(Error::Enomem)?;
+    if let Some(index) = new {
+        pages.insert(index, (address, page));
+    }
+    Ok(())
 }
 
 #[cfg(plan9_aout)]
@@ -311,7 +328,7 @@ pub(crate) fn detach(proc: &mut Proc, address: u64) -> Result<usize> {
     })).ok_or(Error::Einval)?;
     let segment = proc.seg[index].take().unwrap();
     if let Some(attachment) = &segment.attachment {
-        for &address in attachment.pages.lock().keys() {
+        for &(address, _) in attachment.pages.lock().iter() {
             unsafe { unmap_owned_user_page(proc.mmupdb, address) };
         }
     } else {
@@ -342,7 +359,7 @@ pub(crate) fn free(proc: &Proc, address: u64, size: u64) -> Result<usize> {
         return Ok(0);
     };
     let mut pages = attachment.pages.lock();
-    pages.retain(|&page, _| {
+    pages.retain(|&(page, _)| {
         if !(start..end).contains(&page) {
             return true;
         }
@@ -371,7 +388,7 @@ pub(crate) fn flush(proc: &Proc, address: u64, size: u64) -> Result<usize> {
     while page < end {
         let segment = proc.find_segment(page.max(address)).ok_or(Error::Einval)?;
         let next = segment.top.next_multiple_of(PAGE_SIZE).min(end);
-        #[cfg(any(target_arch = "aarch64", target_arch = "powerpc64", target_arch = "sparc64"))]
+        #[cfg(any(target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
         for address in (page..next).step_by(PAGE_SIZE as usize) {
             let physical = unsafe { crate::syscall::translate_user_paddr(proc.mmupdb.as_u64(), address) };
             if physical != 0 {
@@ -386,6 +403,8 @@ pub(crate) fn flush(proc: &Proc, address: u64, size: u64) -> Result<usize> {
 fn sync_text(_address: u64) {
     #[cfg(target_arch = "aarch64")]
     plan9_arch::aarch64::cpu::sync_text(_address, PAGE_SIZE as usize);
+    #[cfg(target_arch = "powerpc")]
+    plan9_arch::power32::cpu::sync_text(_address, PAGE_SIZE as usize);
     #[cfg(target_arch = "powerpc64")]
     plan9_arch::power64::cpu::sync_text(_address, PAGE_SIZE as usize);
     #[cfg(target_arch = "sparc64")]

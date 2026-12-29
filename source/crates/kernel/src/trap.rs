@@ -6,9 +6,9 @@
 //! - System call handling
 //! - Page fault handling
 
-#[cfg(not(any(target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64")))]
+#[cfg(not(any(target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
 use crate::proc::{curproc, Proc};
-#[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
+#[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
 use crate::proc::SavedUserFrame;
 use crate::sched::scheduler;
 use crate::fault::page_fault_handler as do_page_fault;
@@ -482,6 +482,15 @@ fn syscall_handler(
 #[cfg(target_arch = "aarch64")]
 #[no_mangle]
 pub unsafe extern "C" fn aarch64_el0_sync_handler(fp: *mut u64) -> u64 {
+    crate::smp::aarch64::enter_kernel();
+    crate::smp::aarch64::account_clock();
+    let result = aarch64_el0_sync(fp);
+    crate::smp::aarch64::leave_kernel();
+    result
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn aarch64_el0_sync(fp: *mut u64) -> u64 {
     let saved = fp.cast::<SavedUserFrame>().read();
     let esr = saved.exception;
     let ec = (esr >> 26) & 0x3F;
@@ -584,7 +593,11 @@ unsafe fn aarch64_svc_handler(fp: *mut u64, saved: SavedUserFrame) -> u64 {
 #[no_mangle]
 pub unsafe extern "C" fn aarch64_irq_handler(fp: *mut u64) -> u64 {
     if gic_irq_eoi() {
+        crate::smp::aarch64::enter_kernel();
+        crate::smp::aarch64::clock_interrupt();
+        crate::smp::aarch64::account_clock();
         crate::syscall::user_tick(fp.cast::<SavedUserFrame>().read());
+        crate::smp::aarch64::leave_kernel();
     }
     fp as u64
 }
@@ -635,7 +648,9 @@ pub unsafe extern "C" fn aarch64_sync_el1_handler(fp: *mut u64) -> ! {
 #[cfg(target_arch = "aarch64")]
 #[no_mangle]
 pub unsafe extern "C" fn aarch64_irq_el1_handler() {
-    gic_irq_eoi();
+    if gic_irq_eoi() {
+        crate::smp::aarch64::clock_interrupt();
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -691,11 +706,13 @@ mod gic {
         core::ptr::write_volatile((GICC_BASE + off as u64) as *mut u32, v);
     }
 
-    /// Bring up the GIC CPU interface and enable the generic timer IRQ.
-    pub fn init() {
+    pub fn init_distributor() {
+        unsafe { gicd_write(0x000, 0x3) };
+    }
+
+    /// Bring up the banked GIC CPU interface and the private timer IRQ.
+    pub fn init_local() {
         unsafe {
-            // Distributor: enable group 0 + group 1.
-            gicd_write(0x000, 0x3);
             // Route the timer PPI to this CPU and enable it.
             let id = IRQ_CNTV;
             // GICD_ISENABLER<n> for ids 32n..; id 27 lives in ISENABLER0.
@@ -715,8 +732,6 @@ mod gic {
             if id == IRQ_CNTV {
                 // Rearm the oneshot comparator for the next tick.
                 plan9_arch::aarch64::timer::set_oneshot(1);
-                // Account the tick so `sched_ticks()` advances.
-                crate::sched::scheduler().timer_tick();
             }
             gicc_write(0x010, iar);
         }
@@ -732,7 +747,13 @@ fn gic_irq_eoi() -> bool {
 /// Initialize the aarch64 interrupt subsystem (GIC + timer IRQ).
 #[cfg(target_arch = "aarch64")]
 pub fn init_interrupts_aarch64() {
-    gic::init();
+    gic::init_distributor();
+    init_local_interrupts_aarch64();
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn init_local_interrupts_aarch64() {
+    gic::init_local();
 }
 
 // Get whether to use exec context for syscall return
@@ -1568,9 +1589,9 @@ pub unsafe extern "C" fn mips_trap(saved: &mut SavedUserFrame) {
 }
 
 pub(crate) fn set_exec_frame(proc: &mut crate::proc::Proc) {
-    #[cfg(any(target_arch = "x86", target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
     let mut frame = crate::proc::SavedUserFrame::default();
-    #[cfg(not(any(target_arch = "x86", target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64")))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
     let mut frame = proc.user_frame.unwrap_or_default();
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "riscv64"))]
     if proc.native_plan9 {
@@ -1608,6 +1629,8 @@ pub(crate) fn set_exec_frame(proc: &mut crate::proc::Proc) {
     { frame.prmd = plan9_arch::hal::switch_to_user::USER_PRMD_INIT; }
     #[cfg(target_arch = "mips64")]
     { frame.status = plan9_arch::mips64::switch_to_user::user_status(); }
+    #[cfg(target_arch = "powerpc")]
+    { frame.status = plan9_arch::power32::switch_to_user::USER_MSR; }
     #[cfg(target_arch = "powerpc64")]
     { frame.status = plan9_arch::power64::switch_to_user::USER_MSR; }
     proc.user_frame = Some(frame);

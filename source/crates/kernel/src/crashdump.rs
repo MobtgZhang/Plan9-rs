@@ -10,7 +10,7 @@ const NOTE_OFFSET: usize = 3072;
 const NOTE_NAME: &[u8; 8] = b"Plan9rs\0";
 const NOTE_HEADER: usize = 12 + NOTE_NAME.len();
 pub(crate) const DIAGNOSTIC_LIMIT: usize = PAGE - NOTE_OFFSET - NOTE_HEADER;
-const ELF32: bool = cfg!(target_arch = "x86");
+const ELF32: bool = cfg!(target_pointer_width = "32");
 const HEADER_SIZE: usize = if ELF32 { 52 } else { 64 };
 const PROGRAM_SIZE: usize = if ELF32 { 32 } else { 56 };
 const WORD_SIZE: usize = if ELF32 { 4 } else { 8 };

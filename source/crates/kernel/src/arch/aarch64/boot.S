@@ -28,6 +28,7 @@ _start:
     /* Boot stack (from the linker script, in .bss). */
     ldr     x9, =_bootstack_top
     mov     sp, x9
+    msr     tpidr_el1, x9
 
     /* kstart(magic, info) — the UEFI loader passes the Multiboot2 magic
      * in x0 and the info pointer in x1; forward them unchanged.  When
@@ -40,6 +41,21 @@ _start:
 hang:
     wfe
     b       hang
+
+/* PSCI CPU_ON supplies the new kernel stack top in x0. */
+    .balign 16
+    .global aarch64_secondary_start
+aarch64_secondary_start:
+    msr     daifset, #0xf
+    msr     spsel, #1
+    mov     sp, x0
+    msr     tpidr_el1, x0
+    ldr     x9, =_vectors_start
+    msr     vbar_el1, x9
+    mov     x9, #(3 << 20)
+    msr     cpacr_el1, x9
+    isb
+    b       aarch64_secondary_main
 
 /* ----------------------------------------------------------------------------
  * AArch64 vector table: 16 entries × 128-byte slots.
@@ -235,8 +251,7 @@ vec_el0_irq:
     .global aarch64_resume_frame
 aarch64_resume_frame:
     msr     daifset, #0xf
-    adrp    x1, _bootstack_top
-    add     x1, x1, :lo12:_bootstack_top
+    mrs     x1, tpidr_el1
     sub     sp, x1, #816
     RESTORE_AND_ERET
 

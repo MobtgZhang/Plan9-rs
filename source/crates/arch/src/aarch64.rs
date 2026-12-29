@@ -46,7 +46,9 @@ pub use mmu::paging_phys_to_virt;
 pub const RAM_PHYS_BASE: u64 = 0x4000_0000;
 
 /// GiB of RAM identity-mapped at boot (supervisor only).
-pub const IDENTITY_GIB: u64 = 4;
+pub const IDENTITY_GIB: u64 = 8;
+/// Exclusive physical limit of the identity and direct maps.
+pub const MAPPED_PHYS_END: u64 = RAM_PHYS_BASE + (IDENTITY_GIB << 30);
 
 // ============================================================================
 // Frame-allocator hook
@@ -127,7 +129,7 @@ impl ContextArch for AArch64Arch {
 
 impl Arch for AArch64Arch {
     fn name(&self) -> &'static str { "aarch64" }
-    fn cpu_id(&self) -> usize { 0 }
+    fn cpu_id(&self) -> usize { cpu::cpu_id() }
 }
 
 /// Install the AArch64 `Arch` implementation into the trait registry.
@@ -141,6 +143,7 @@ pub fn install_arch() {
 
 /// Early initialization — runs with the MMU off, straight after boot.S.
 pub fn early_init() {
+    unsafe { plan9_common::sync::set_cpu_id_provider(cpu::cpu_id) };
     uart::init();
     install_arch();
     timer::init_timer();
@@ -220,6 +223,21 @@ fn enable_mmu() {
     }
 }
 
+/// Install the already constructed kernel tables on a PSCI secondary CPU.
+///
+/// # Safety
+/// The caller must be executing at EL1 with translation disabled and the
+/// boot CPU must have published the boot tables before starting this CPU.
+pub unsafe fn init_secondary_mmu() {
+    program_mmu_config();
+    enable_mmu();
+}
+
+/// Return to the supervisor-only boot address space before an idle wait.
+pub fn use_boot_root() {
+    mmu::switch_page_table(plan9_common::types::PhysAddr::new(&raw const BOOT_ROOT as u64));
+}
+
 /// Full paging bring-up for AArch64 (the `paging_init` facade):
 ///
 ///  1. Program MAIR/TCR.
@@ -252,7 +270,7 @@ pub fn paging_init() {
         (*root).entries[idx.pml4] =
             l1_phys | paging::PteFlags::PAGE_TABLE.attr_mem().bits();
 
-        for i in 0..IDENTITY_GIB {
+        for i in 0..(MAPPED_PHYS_END >> 30) {
             let va = paging::PHYS_MEMORY_VIRT + (i << 30);
             let vi = paging::PageTableIndices::from_virt(plan9_common::types::VirtAddr::new(va));
             let block_flags = paging::PteFlags::KERNEL_RW.attr_mem();
@@ -272,7 +290,10 @@ pub fn paging_init() {
         // Low 1 GiB: firmware and MMIO devices (PL011 at 0x0900_0000,
         // GIC at 0x0800_0000). Map it as Device-nGnRnE so the UART remains
         // accessible after the MMU is enabled.
-        (*l1).0[0] = paging::PteFlags::KERNEL_RW.attr_dev().bits();
+        // User roots replace part of this block with the native image
+        // window, so its translations are local to the current ASID.
+        (*l1).0[0] = (paging::PteFlags::KERNEL_RW.attr_dev()
+            | paging::PteFlags::NON_GLOBAL).bits();
 
         // PCIe ECAM window (QEMU virt: VIRT_PCIE_ECAM = 0x4010_0000_0000,
         // a 256 MiB configuration space window inside the 1 GiB block at

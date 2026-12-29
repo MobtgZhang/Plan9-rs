@@ -6,7 +6,8 @@
 //! ## Reference
 //! - Plan 9: `/sys/src/9/port/proc.c` (proftimer)
 
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use crate::atomic::AtomicU64;
 use alloc::boxed::Box;
 
 use crate::proc::{ Pid, curproc };use crate::dev::{Chan, Qid, Error, devtype, qidtype, Dev, DirEntry};

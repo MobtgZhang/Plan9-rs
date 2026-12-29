@@ -106,8 +106,11 @@ impl PteFlags {
     /// Shareability: inner-shareable (SH = 0b11, bits 9:8).
     pub const SH_INNER: Self = Self(0b11 << 8);
 
-    /// AP[1] — accessible at EL0 (bit 6).
-    pub const USER: Self = Self(1 << 6);
+    /// nG tags the translation with its ASID.
+    pub const NON_GLOBAL: Self = Self(1 << 11);
+
+    /// AP[1] grants EL0 access. Each user translation is local to an ASID.
+    pub const USER: Self = Self((1 << 6) | Self::NON_GLOBAL.0);
 
     /// AP[2] — read-only (bit 7). VMSAv8-64 has no AP[0]; "writable"
     /// means this bit is clear.
@@ -141,13 +144,13 @@ impl PteFlags {
     pub fn with_writable(self) -> Self { Self(self.0 & !Self::READONLY.0) }
     pub fn with_user(self) -> Self { Self(self.0 | Self::USER.0) }
     pub fn with_no_exec(self) -> Self { Self(self.0 | Self::NX.0) }
-    pub fn with_global(self) -> Self { Self(self.0 | Self::GLOBAL.0) }
+    pub fn with_global(self) -> Self { Self(self.0 & !Self::NON_GLOBAL.0) }
     pub fn withaccessed(self) -> Self { Self(self.0 | Self::ACCESSED.0) }
     pub fn with_dirty(self) -> Self { Self(self.0 | Self::DIRTY.0) }
 
     pub fn is_present(self) -> bool { (self.0 & Self::PRESENT.0) != 0 }
     pub fn is_writable(self) -> bool { (self.0 & Self::READONLY.0) == 0 }
-    pub fn is_user(self) -> bool { (self.0 & Self::USER.0) != 0 }
+    pub fn is_user(self) -> bool { (self.0 & (1 << 6)) != 0 }
     pub fn is_no_exec(self) -> bool { (self.0 & Self::NX.0) != 0 }
     pub fn is_accessed(self) -> bool { (self.0 & Self::ACCESSED.0) != 0 }
     pub fn is_dirty(self) -> bool { (self.0 & Self::DIRTY.0) != 0 }
