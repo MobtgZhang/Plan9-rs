@@ -1,0 +1,11 @@
+PLAN9_SYS_1 {
+    global:
+        plan9_sys_abi_version;
+        plan9_getpid;
+        plan9_open;
+        plan9_create;
+        plan9_read;
+        plan9_write;
+        plan9_close;
+    local: *;
+};

@@ -3,6 +3,9 @@ name = "plan9-init"
 version = "0.1.0"
 edition = "2021"
 
+[dependencies]
+plan9-libsys = { path = "../libsys" }
+
 [[bin]]
 name = "plan9_init"
 path = "src/main.rs"

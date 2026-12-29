@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "plan9-elf-smoke"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+plan9-libsys = { path = "../../crates/libsys" }
+
+[profile.release]
+panic = "abort"

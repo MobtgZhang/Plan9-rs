@@ -24,7 +24,7 @@ const OPEN_FIRMWARE_COMMANDS: &[&str] = &[
     "cat", "echo", "grep", "head", "mkdir", "pwd", "seq", "sleep", "test", "touch", "uname", "wc", "whoami",
     "chmod", "chown", "ls", "printf", "rm", "true", "netcat", "snoopy",
     "group", "passwd", "su", "useradd", "usermod", "newns", "login", "rconnect", "rcpu", "aan",
-    "mount", "bind", "unmount",
+    "mount", "bind", "unmount", "cp", "env", "ln", "mv", "ps", "rmdir",
 ];
 
 /// Build command options (applied globally)
@@ -60,8 +60,14 @@ enum Commands {
     Rootfs(#[allow(dead_code)] BuildOpts),
     /// Build the ISO image
     Iso(#[allow(dead_code)] BuildOpts),
-    /// Build a freestanding kernel test ISO for AMD64 or AArch64
+    /// Build a freestanding kernel test ISO for a UEFI target
     KernelTestIso,
+    /// Build a freestanding kernel test image for an Open Firmware target
+    KernelTestOfboot,
+    /// Build the independent ELF system-call test program
+    ElfAbiFixture,
+    /// Build the C system library and header for the selected Plan9-rs ELF ABI
+    CSdk,
     /// Clean build artifacts
     Clean,
     /// Run `cargo check` for every supported architecture. Used by
@@ -92,10 +98,14 @@ fn main() -> Result<()> {
 
     let opts = &args.opts;
     let build_dir = opts.build_dir.clone().unwrap_or_else(|| project_root.join("build").join(&opts.arch));
-    let build = Builder::new(project_root, source_dir, &build_dir, &opts.arch);
+    let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(path) => std::env::current_dir()?.join(path),
+        None => source_dir.join("target"),
+    };
+    let build = Builder::new(project_root, source_dir, &build_dir, target_dir, &opts.arch);
 
     if matches!(opts.arch.as_str(), "sparc64" | "power64")
-        && !matches!(args.command, Commands::Ofboot | Commands::Clean | Commands::CheckAll)
+        && !matches!(args.command, Commands::Ofboot | Commands::KernelTestOfboot | Commands::ElfAbiFixture | Commands::CSdk | Commands::Clean | Commands::CheckAll)
     {
         anyhow::bail!("{} currently supports the ofboot build command", opts.arch);
     }
@@ -110,16 +120,21 @@ fn main() -> Result<()> {
         Commands::Kernel(_) => build.build_kernel(),
         Commands::Init(_) => build.build_init(),
         Commands::Bootloader(_) => build.build_bootloader(),
-        Commands::Ofboot => build.build_ofboot(),
+        Commands::Ofboot => build.build_ofboot(false),
         Commands::Esp(_) => build.build_esp(false),
         Commands::Rootfs(_) => build.build_rootfs(),
         Commands::Iso(_) => build.build_iso(false),
         Commands::KernelTestIso => {
-            anyhow::ensure!(matches!(build.arch.as_str(), "x86_64" | "aarch64"),
-                            "kernel tests support x86_64 and aarch64");
+            anyhow::ensure!(build.arch != "x86-compat", "use ARCH=x86 or ARCH=x86_64 for kernel tests");
             anyhow::ensure!(opts.build_dir.is_some(), "kernel-test-iso requires a separate --build-dir");
             build.build_iso(true)
         }
+        Commands::KernelTestOfboot => {
+            anyhow::ensure!(opts.build_dir.is_some(), "kernel-test-ofboot requires a separate --build-dir");
+            build.build_ofboot(true)
+        }
+        Commands::ElfAbiFixture => build.build_elf_abi_fixture(),
+        Commands::CSdk => build.build_c_sdk(),
         Commands::CheckAll => build.check_all_archs(),
         Commands::Clean => {
             // Clean uses default paths for all architectures
@@ -144,6 +159,7 @@ struct Builder {
     project_root: PathBuf,
     source_dir: PathBuf,
     build_dir: PathBuf,
+    target_dir: PathBuf,
     arch: String,
 }
 
@@ -152,6 +168,7 @@ impl Builder {
         project_root: &Path,
         source_dir: &Path,
         build_dir: &Path,
+        target_dir: PathBuf,
         arch: &str,
     ) -> Self {
         let arch = match arch {
@@ -162,6 +179,7 @@ impl Builder {
             project_root: project_root.to_path_buf(),
             source_dir: source_dir.to_path_buf(),
             build_dir: build_dir.to_path_buf(),
+            target_dir,
             arch: arch.to_string(),
         }
     }
@@ -214,7 +232,7 @@ impl Builder {
 
     fn cargo(&self, target: &str, action: &str) -> Command {
         let mut cargo = Command::new("cargo");
-        cargo.args([action, "--locked"]);
+        cargo.args([action, "--locked"]).env("CARGO_TARGET_DIR", &self.target_dir);
         if target.ends_with("-plan9") {
             cargo.args(["-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem"]);
         }
@@ -291,8 +309,7 @@ impl Builder {
         std::fs::create_dir_all(&rc_bin_dir)?;
 
         let release = self
-            .source_dir
-            .join("target")
+            .target_dir
             .join(self.kernel_triple())
             .join("release");
         for name in [
@@ -355,10 +372,14 @@ impl Builder {
         println!("[BUILD] Building UEFI boot loader for {} ...", self.arch);
         self.ensure_dirs()?;
 
-        let status = self.cargo(self.target_triple(), "build")
-            .current_dir(&self.source_dir)
-            .args(["-p", "plan9-uefiboot", "--release"])
-            .status()
+        let reproducible_pe = self.is_uefi_target() && std::env::var_os("SOURCE_DATE_EPOCH").is_some();
+        let mut cargo = self.cargo(self.target_triple(), if reproducible_pe { "rustc" } else { "build" });
+        cargo.current_dir(&self.source_dir).args(["-p", "plan9-uefiboot", "--release"]);
+        if reproducible_pe {
+            // COFF debug IDs and timestamps otherwise depend on the link run.
+            cargo.args(["--bin", "uefiboot", "--", "-C", "link-arg=/debug:none", "-C", "link-arg=/Brepro"]);
+        }
+        let status = cargo.status()
             .context("Failed to run Cargo for the UEFI boot loader")?;
         if !status.success() {
             anyhow::bail!("UEFI boot loader build failed for {}", self.arch);
@@ -390,8 +411,7 @@ impl Builder {
         } else {
             "uefiboot"
         };
-        self.source_dir
-            .join("target")
+        self.target_dir
             .join(self.target_triple())
             .join("release")
             .join(base)
@@ -481,8 +501,7 @@ impl Builder {
     }
 
     fn kernel_elf_source(&self) -> PathBuf {
-        self.source_dir
-            .join("target")
+        self.target_dir
             .join(if self.arch == "x86-compat" { "ia32-uefi" } else { "" })
             .join(self.kernel_triple())
             .join("release")
@@ -499,8 +518,7 @@ impl Builder {
 
     fn init_elf_source(&self) -> PathBuf {
         // Init is built with --target x86_64-unknown-none --release
-        self.source_dir
-            .join("target")
+        self.target_dir
             .join(self.kernel_triple())
             .join("release")
             .join("plan9_init")
@@ -511,16 +529,14 @@ impl Builder {
     }
 
     fn bash_elf_source(&self) -> PathBuf {
-        self.source_dir
-            .join("target")
+        self.target_dir
             .join(self.kernel_triple())
             .join("release")
             .join("bash")
     }
 
     fn ssh_elf_source(&self) -> PathBuf {
-        self.source_dir
-            .join("target")
+        self.target_dir
             .join(self.kernel_triple())
             .join("release")
             .join("ssh")
@@ -611,7 +627,8 @@ impl Builder {
         
         // Build init from workspace with bare-metal target and release profile.
         let mut cmd = self.cargo(self.kernel_triple(), "build");
-        cmd.arg("--manifest-path")
+        cmd.env("CARGO_PROFILE_RELEASE_STRIP", "debuginfo")
+           .arg("--manifest-path")
            .arg(self.source_dir.join("Cargo.toml"))
            .arg("-p")
            .arg("plan9-init")
@@ -670,7 +687,7 @@ impl Builder {
         }
         if ia32_to_amd64 {
             cmd.args(["--bin", "plan9_kernel", "--target-dir"])
-                .arg(self.source_dir.join("target/ia32-uefi"))
+                .arg(self.target_dir.join("ia32-uefi"))
                 .args(["--", "-C", "link-arg=--defsym=KERNEL_PHYS_BASE=0x04000000"]);
         }
         let status = cmd.status().context("Failed to build kernel")?;
@@ -693,25 +710,104 @@ impl Builder {
         Ok(())
     }
 
-    fn build_test_kernel(&self) -> Result<()> {
+    fn build_test_kernel(&self, triple: &str, open_firmware: bool) -> Result<()> {
         // Compile a freestanding test executable with the production feature
         // graph. cargo test would resolve the workspace's hosted dev features.
         std::fs::create_dir_all(self.kernel_build_dir())?;
         let temporary = tempfile::tempdir_in(self.kernel_build_dir())?;
         let elf = temporary.path().join("kernel-test.elf");
-        let status = self.cargo(self.kernel_triple(), "rustc")
-            .current_dir(self.source_dir.join("crates/kernel"))
+        let mut command = self.cargo(triple, "rustc");
+        command.current_dir(self.source_dir.join("crates/kernel"))
             .args(["--release", "--lib", "--crate-type", "bin", "--", "--test",
                    "-Z", "panic-abort-tests"])
-            .arg(format!("--emit=link={}", elf.display()))
-            .status()
+            .arg(format!("--emit=link={}", elf.display()));
+        if open_firmware {
+            command.args(["-C", "strip=debuginfo"]);
+        }
+        let status = command.status()
             .context("Failed to compile the kernel test executable")?;
         anyhow::ensure!(status.success(), "kernel test build failed");
         std::fs::rename(&elf, self.kernel_elf()).context("Failed to install the kernel test ELF")?;
         Ok(())
     }
 
-    fn build_ofboot(&self) -> Result<()> {
+    fn user_triple(&self) -> &str {
+        match self.arch.as_str() {
+            "sparc64" => "sparc64-plan9",
+            "power64" => "powerpc64-plan9",
+            _ => self.kernel_triple(),
+        }
+    }
+
+    fn build_elf_abi_fixture(&self) -> Result<()> {
+        let target = self.user_triple();
+        let relocation = match self.arch.as_str() {
+            "x86" | "sparc64" | "power64" => "static",
+            _ => "pic",
+        };
+        let fixture = self.source_dir.join("tests/elf-abi");
+        let target_dir = self.target_dir.join("elf-abi");
+        self.build_c_sdk()?;
+        let status = self.cargo(target, "rustc")
+            .current_dir(fixture)
+            .env("PLAN9_C_SDK", self.build_dir.join("c-sdk"))
+            .env("PLAN9_SDK_LINKER", self.rust_lld()?)
+            .arg("--target-dir").arg(&target_dir)
+            .args(["--release", "--", "-C", "strip=debuginfo", "-C", "linker=rust-lld"])
+            .arg("-C").arg(format!("relocation-model={relocation}"))
+            .status().context("Failed to build the independent ELF ABI fixture")?;
+        anyhow::ensure!(status.success(), "ELF ABI fixture build failed for {target}");
+        std::fs::create_dir_all(&self.build_dir)?;
+        std::fs::copy(target_dir.join(target).join("release/plan9-elf-smoke"),
+                      self.build_dir.join("plan9-elf-smoke"))?;
+        Ok(())
+    }
+
+    fn rust_lld(&self) -> Result<PathBuf> {
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let output = Command::new(rustc).current_dir(&self.source_dir)
+            .args(["--print", "target-libdir"]).output()?;
+        anyhow::ensure!(output.status.success(), "Could not locate the Rust toolchain linker");
+        let libdir = PathBuf::from(std::str::from_utf8(&output.stdout)?.trim());
+        Ok(libdir.parent().context("Missing Rust toolchain target directory")?.join("bin/rust-lld"))
+    }
+
+    fn build_c_sdk(&self) -> Result<()> {
+        let target = self.user_triple();
+        let library = self.source_dir.join("crates/libsys");
+        let sdk = self.build_dir.join("c-sdk");
+        std::fs::create_dir_all(&sdk)?;
+        let temporary = tempfile::tempdir_in(&sdk)?;
+        let archive = temporary.path().join("libplan9sys.a");
+        let shared = temporary.path().join("libplan9sys.so.1");
+        let status = self.cargo(target, "rustc")
+            .current_dir(&self.source_dir)
+            .arg("--target-dir").arg(self.target_dir.join("c-sdk"))
+            .args(["-p", "plan9-libsys", "--release", "--lib", "--crate-type", "staticlib",
+                   "--features", "c-abi", "--", "--cfg", "plan9_c_archive", "-C", "relocation-model=pic"])
+            .arg(format!("--emit=link={}", archive.display()))
+            .status().context("Failed to build the C system library archive")?;
+        anyhow::ensure!(status.success(), "C system library build failed for {target}");
+
+        let status = Command::new(self.rust_lld()?)
+            .args(["-flavor", "gnu", "-shared", "--no-undefined", "-z", "text", "--gc-sections",
+                   "-soname", "libplan9sys.so.1", "--version-script"])
+            .arg(library.join("exports.map"))
+            .arg("-o").arg(&shared)
+            .arg("--whole-archive").arg(&archive).arg("--no-whole-archive")
+            .status().context("Failed to link the C system shared library")?;
+        anyhow::ensure!(status.success(), "C system shared library link failed for {target}");
+        std::fs::rename(archive, sdk.join("libplan9sys.a"))?;
+        std::fs::rename(shared, sdk.join("libplan9sys.so.1"))?;
+        std::fs::copy(library.join("include/plan9_sys.h"), sdk.join("plan9_sys.h"))?;
+        let link = sdk.join("libplan9sys.so");
+        std::os::unix::fs::symlink("libplan9sys.so.1", temporary.path().join("libplan9sys.so"))?;
+        std::fs::rename(temporary.path().join("libplan9sys.so"), link)?;
+        println!("[BUILD] C system library for {target}: {}", sdk.display());
+        Ok(())
+    }
+
+    fn build_ofboot(&self, kernel_test: bool) -> Result<()> {
         let triple = match self.arch.as_str() {
             "sparc64" => "sparc64-plan9",
             "power64" => "powerpc64-plan9",
@@ -719,7 +815,11 @@ impl Builder {
         };
         std::fs::create_dir_all(&self.build_dir)?;
         std::fs::create_dir_all(self.kernel_build_dir())?;
-        self.build_freestanding(triple, "plan9-kernel", "plan9_kernel", &self.kernel_elf())?;
+        if kernel_test {
+            self.build_test_kernel(triple, true)?;
+        } else {
+            self.build_freestanding(triple, "plan9-kernel", "plan9_kernel", &self.kernel_elf())?;
+        }
         let image = self.build_dir.join("plan9-ofboot.elf");
         self.build_freestanding(triple, "plan9-ofboot", "plan9_ofboot", &image)?;
         println!("[BUILD] Open Firmware entry ELF: {}", image.display());
@@ -728,6 +828,9 @@ impl Builder {
         let rc = self.rootfs_dir().join("rc/bin/rc");
         self.build_freestanding(triple, "plan9-init", "plan9_init", &init)?;
         self.build_freestanding(triple, "plan9-cmd", "rc", &rc)?;
+        if kernel_test {
+            return self.package_rootfs();
+        }
         std::fs::create_dir_all(self.rootfs_dir().join("bin"))?;
         std::fs::copy(&rc, self.rootfs_dir().join("bin/rc"))?;
         let bin_dir = self.rootfs_dir().join("bin");
@@ -756,7 +859,7 @@ impl Builder {
     }
 
     fn build_freestanding(&self, triple: &str, package: &str, binary: &str, image: &Path) -> Result<()> {
-        let target_dir = self.source_dir.join("target/freestanding");
+        let target_dir = self.target_dir.join("freestanding");
         let mut command = self.cargo(triple, "rustc");
         command.current_dir(&self.source_dir)
             .args([
@@ -768,6 +871,9 @@ impl Builder {
         }
         if package == "plan9-cmd" && matches!(binary, "exportfs" | "ramfs") {
             command.args(["--features", binary]);
+        }
+        if package == "plan9-kernel" && std::env::var_os("PLAN9_PANIC_SMOKE").is_some_and(|value| value == "1") {
+            command.args(["--features", "panic-smoke"]);
         }
         command.args([
                 "--", "-C", "linker=rust-lld", "-C", "linker-flavor=ld.lld", "-C",
@@ -800,7 +906,7 @@ impl Builder {
         let esp_boot = self.esp_dir().join("boot");
         if kernel_test || self.arch == "x86-probe" {
             if kernel_test {
-                self.build_test_kernel()?;
+                self.build_test_kernel(self.kernel_triple(), false)?;
             } else {
                 self.build_kernel()?;
             }

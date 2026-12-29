@@ -8,6 +8,7 @@ build = "build.rs"
 panic-smoke = []
 
 [dependencies]
+plan9-elf-abi = { path = "../elf-abi", features = ["image"] }
 plan9-bootfs = { path = "../bootfs" }
 plan9-common = { path = "../common", features = ["alloc"] }
 plan9-arch = { path = "../arch" }

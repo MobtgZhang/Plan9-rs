@@ -656,6 +656,7 @@ version = "0.1.0"
 dependencies = [
  "linked_list_allocator",
  "plan9-ipc",
+ "plan9-libsys",
  "plan9-security",
  "plan9-servers",
  "plan9_libplumb",
@@ -665,6 +666,10 @@ dependencies = [
 
 [[package]]
 name = "plan9-common"
+version = "0.1.0"
+
+[[package]]
+name = "plan9-elf-abi"
 version = "0.1.0"
 
 [[package]]
@@ -689,6 +694,9 @@ dependencies = [
 [[package]]
 name = "plan9-init"
 version = "0.1.0"
+dependencies = [
+ "plan9-libsys",
+]
 
 [[package]]
 name = "plan9-ipc"
@@ -709,6 +717,7 @@ dependencies = [
  "plan9-arch",
  "plan9-bootfs",
  "plan9-common",
+ "plan9-elf-abi",
  "plan9-fs",
  "plan9-security",
  "plan9_drivers",
@@ -730,6 +739,9 @@ version = "0.1.0"
 [[package]]
 name = "plan9-libsys"
 version = "0.1.0"
+dependencies = [
+ "plan9-elf-abi",
+]
 
 [[package]]
 name = "plan9-net"

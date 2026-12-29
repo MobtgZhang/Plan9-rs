@@ -10,7 +10,7 @@ SECTIONS {
     .text : { *(.text.start .text .text.*) } :text
     .rodata : { *(.rodata .rodata.*) } :text
     . = ALIGN(8192);
-    .data : { *(.data .data.*) *(.got .got.*) *(.toc .toc.*) } :data
-    .bss : { *(.bss .bss.* COMMON) } :data
+    .data : { *(.data .data.*) *(.got .got.*) *(.toc .toc.*) *(.branch_lt) } :data
+    .bss (NOLOAD) : { *(.bss .bss.* COMMON) } :data
     /DISCARD/ : { *(.eh_frame .eh_frame_hdr .note .note.* .comment) }
 }

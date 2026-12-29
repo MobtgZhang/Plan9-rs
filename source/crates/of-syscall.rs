@@ -1,9 +1,10 @@
 #[cfg(target_arch = "powerpc64")]
 core::arch::global_asm!(
     ".text",
-    ".globl __plan9_of_syscall",
-    ".type __plan9_of_syscall,@function",
-    "__plan9_of_syscall:",
+    ".globl {syscall}",
+    ".hidden {syscall}",
+    ".type {syscall},@function",
+    "{syscall}:",
     "mr 0,3",
     "mr 3,4",
     "mr 4,5",
@@ -12,15 +13,17 @@ core::arch::global_asm!(
     "mr 7,8",
     "sc",
     "blr",
-    ".size __plan9_of_syscall, .-__plan9_of_syscall",
+    ".size {syscall}, .-{syscall}",
+    syscall = sym __plan9_of_syscall,
 );
 
 #[cfg(target_arch = "sparc64")]
 core::arch::global_asm!(
     ".text",
-    ".globl __plan9_of_syscall",
-    ".type __plan9_of_syscall,@function",
-    "__plan9_of_syscall:",
+    ".globl {syscall}",
+    ".hidden {syscall}",
+    ".type {syscall},@function",
+    "{syscall}:",
     "mov %o0, %g1",
     "mov %o1, %o0",
     "mov %o2, %o1",
@@ -30,9 +33,11 @@ core::arch::global_asm!(
     "ta 0x6d",
     "retl",
     " nop",
-    ".size __plan9_of_syscall, .-__plan9_of_syscall",
+    ".size {syscall}, .-{syscall}",
+    syscall = sym __plan9_of_syscall,
 );
 
 extern "C" {
+    #[cfg_attr(plan9_c_archive, link_name = "__plan9_sdk_of_syscall")]
     fn __plan9_of_syscall(number: usize, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> i64;
 }

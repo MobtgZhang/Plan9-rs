@@ -2,3 +2,12 @@
 name = "plan9-libsys"
 version = "0.1.0"
 edition = "2021"
+
+[dependencies]
+plan9-elf-abi = { path = "../elf-abi" }
+
+[features]
+c-abi = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(plan9_c_archive)'] }
