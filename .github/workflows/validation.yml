@@ -26,7 +26,7 @@ jobs:
             checks: kernel-test init-recovery-smoke boot-smoke native-abi-smoke rootdisk-smoke filesystem-smoke panic-smoke mount-smoke
           - arch: x86_64
             packages: qemu-system-x86 ovmf
-            targets: x86_64-unknown-none x86_64-unknown-uefi
+            targets: i686-unknown-uefi x86_64-unknown-none x86_64-unknown-uefi
             checks: kernel-test init-recovery-smoke boot-smoke native-abi-smoke panic-smoke rootdisk-smoke filesystem-smoke ahci-smoke xhci-smoke password-smoke aan-smoke net-smoke mount-smoke
             nics: e1000e virtio-net-pci,disable-legacy=on
           - arch: aarch64
@@ -49,7 +49,7 @@ jobs:
             checks: kernel-test init-recovery-smoke boot-smoke native-abi-smoke rootdisk-smoke filesystem-smoke xhci-smoke password-smoke aan-smoke panic-smoke mount-smoke
             nics: e1000e,romfile= virtio-net-pci,romfile=
           - arch: sparc64
-            packages: binutils-sparc64-linux-gnu qemu-system-sparc
+            packages: gcc-sparc64-linux-gnu qemu-system-sparc fcode-utils xsltproc
             checks: kernel-test init-recovery-smoke ofboot-smoke native-abi-smoke rootdisk-smoke filesystem-smoke xhci-smoke password-smoke aan-smoke panic-smoke mount-smoke
             nics: e1000 virtio-net-pci,disable-legacy=on
           - arch: power64
@@ -82,9 +82,8 @@ jobs:
         run: |
           for check in $PLAN9_CHECKS; do
             case "$check:$PLAN9_ARCH" in
-              *:mips64el) memory=512 ;;
-              kernel-test:*|init-recovery-smoke:power64) memory=256 ;;
-              init-recovery-smoke:*) memory=128 ;;
+              kernel-test:x86) memory=256 ;;
+              init-recovery-smoke:x86) memory=128 ;;
               *) memory=512 ;;
             esac
             make ARCH="$PLAN9_ARCH" MEM="$memory" "$check"
@@ -92,6 +91,45 @@ jobs:
               cp "build/$PLAN9_ARCH/ofboot-serial.log" "build/$PLAN9_ARCH/ofboot-baseline.log"
             fi
           done
+      - name: Check the 512 MiB minimum and boot at 1, 2, 4 and 8 GiB
+        if: matrix.arch != 'x86'
+        env:
+          PLAN9_ARCH: ${{ matrix.arch }}
+        run: |
+          case "$PLAN9_ARCH" in
+            sparc64|power64) image=ofboot ;;
+            *) image=iso ;;
+          esac
+          if make -o "$image" ARCH="$PLAN9_ARCH" MEM=511 memory-smoke >"build/$PLAN9_ARCH/memory-511.log" 2>&1; then
+            echo "QEMU launch accepted less than 512 MiB" >&2
+            exit 1
+          fi
+          grep -F "$PLAN9_ARCH requires at least 512 MiB of RAM." "build/$PLAN9_ARCH/memory-511.log"
+          make -o "$image" ARCH="$PLAN9_ARCH" memory-matrix
+      - name: Check fork, exec, 9P and exit under frame pressure
+        if: matrix.arch != 'x86'
+        env:
+          PLAN9_ARCH: ${{ matrix.arch }}
+        run: |
+          case "$PLAN9_ARCH" in
+            sparc64|power64) image=ofboot ;;
+            *) image=iso ;;
+          esac
+          make -o "$image" ARCH="$PLAN9_ARCH" MEM=512 FRAME_PRESSURE=1 memory-smoke
+      - name: Check AMD64 memory through IA32 UEFI
+        if: matrix.arch == 'x86_64'
+        run: |
+          mkdir -p build/x86-compat
+          if make -o iso ARCH=x86-compat MEM=511 memory-smoke >build/x86-compat/memory-511.log 2>&1; then
+            echo "IA32 UEFI launch accepted less than 512 MiB" >&2
+            exit 1
+          fi
+          grep -F 'x86-compat requires at least 512 MiB of RAM.' build/x86-compat/memory-511.log
+          make ARCH=x86-compat memory-matrix
+          make -o iso ARCH=x86-compat MEM=512 FRAME_PRESSURE=1 memory-smoke
+          make -o iso ARCH=x86-compat MEM=512 init-recovery-smoke
+          make -o iso ARCH=x86-compat MEM=512 mount-smoke
+          make ARCH=x86-compat MEM=512 kernel-test
       - name: Package the C system SDK
         env:
           PLAN9_ARCH: ${{ matrix.arch }}
@@ -119,7 +157,7 @@ jobs:
             *) make -o iso ARCH="$PLAN9_ARCH" tls-smoke ;;
           esac
       - name: Sustained SMP and TLB test
-        if: matrix.arch == 'x86_64' || matrix.arch == 'mips64el'
+        if: matrix.arch == 'x86_64' || matrix.arch == 'aarch64' || matrix.arch == 'mips64el'
         env:
           PLAN9_ARCH: ${{ matrix.arch }}
           STRESS_SECONDS: ${{ github.event_name == 'schedule' && '3600' || '30' }}
@@ -156,6 +194,68 @@ jobs:
             build/${{ matrix.arch }}/panic-smoke/*.log
             build/${{ matrix.arch }}/panic-smoke/panic-images.sha256
             build/${{ matrix.arch }}/panic-smoke/kernel/plan9_kernel.elf
+            build/x86-compat/*.log
+            build/x86-compat/kernel-test/serial.log
+
+  ppc32:
+    name: QEMU PPC32 Mac mini G4
+    runs-on: ubuntu-24.04
+    container: ubuntu:26.04
+    timeout-minutes: 20
+    steps:
+      - name: Install host and emulator dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates clang cpio curl git python3 \
+            qemu-system-ppc dosfstools mtools e2fsprogs ntfs-3g makefs
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+      - name: Install the pinned Rust source component
+        working-directory: source
+        run: rustup component add rust-src
+      - name: Boot the shared kernel at 256, 512 and 1024 MiB
+        run: make ARCH=ppc32 memory-matrix
+      - name: Reject memory outside the Mac mini G4 range
+        run: |
+          for memory in 255 1025; do
+            if make -o ofboot ARCH=ppc32 MEM="$memory" memory-smoke >"build/ppc32/memory-$memory.log" 2>&1; then
+              echo "PPC32 launch accepted $memory MiB of RAM" >&2
+              exit 1
+            fi
+            grep -F 'ppc32 (Mac mini G4 A1103) supports 256..1024 MiB of RAM.' "build/ppc32/memory-$memory.log"
+          done
+      - name: Check fork, exec, 9P and exit under frame pressure
+        run: make -o ofboot ARCH=ppc32 MEM=256 FRAME_PRESSURE=1 memory-smoke
+      - name: Check ELF32 execution, local 9P, and PID 1 recovery
+        run: |
+          make -o ofboot ARCH=ppc32 MEM=512 mount-smoke
+          make -o ofboot ARCH=ppc32 MEM=512 init-recovery-smoke
+      - name: Run freestanding kernel tests
+        run: make ARCH=ppc32 MEM=512 kernel-test
+      - name: Check Mac I/O ATA root checkpoints and recovery
+        run: make -o ofboot ARCH=ppc32 MEM=512 rootdisk-smoke
+      - name: Check whole-volume filesystem images on Mac I/O ATA
+        run: make -o ofboot ARCH=ppc32 MEM=512 filesystem-smoke
+      - name: Check panic, halt, PMU restart, and dump preservation
+        run: make ARCH=ppc32 MEM=512 panic-smoke
+      - name: Package the PPC32 C system SDK
+        run: tar -C build/ppc32 -czf build/ppc32/plan9-c-sdk-ppc32.tar.gz c-sdk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plan9-c-sdk-ppc32
+          path: build/ppc32/plan9-c-sdk-ppc32.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: serial-ppc32
+          path: |
+            build/ppc32/*serial.log
+            build/ppc32/kernel-test/serial.log
+            build/ppc32/panic-smoke/*serial.log
+            build/ppc32/panic-smoke/panic-images.sha256
+            build/ppc32/panic-smoke/kernel/plan9_kernel.elf
 
   host:
     name: Host tests and parser fuzzing
@@ -184,7 +284,8 @@ jobs:
         run: |
           cargo fuzz run wire_parsers -- -max_total_time="$FUZZ_SECONDS" -max_len=4096 -timeout=5
           cargo fuzz run boot_inputs -- -max_total_time="$FUZZ_SECONDS" -max_len=65536 -timeout=5
-          cargo fuzz run elf_image -- -max_total_time="$FUZZ_SECONDS" -max_len=65536 -timeout=5
+          cargo fuzz run elf_image -- -max_total_time="$FUZZ_SECONDS" -max_len=131072 -timeout=5
+          cargo fuzz run mnt_mux -- -max_total_time="$FUZZ_SECONDS" -max_len=8192 -timeout=5
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
