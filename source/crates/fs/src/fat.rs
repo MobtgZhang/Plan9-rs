@@ -26,6 +26,9 @@ use super::common::error::Error;
 use super::common::types::Qid;
 use crate::vfs::{FileOperations, FileType, Result};
 
+mod codepage;
+pub use codepage::FatCodePage;
+
 // ============================================================================
 // FAT Constants
 // ============================================================================
@@ -303,21 +306,23 @@ impl FatDirEntry {
         self.file_size
     }
 
-    /// Get short file name as string
+    /// Decode the 8.3 name using the default OEM code page, CP437.
     pub fn name_str(&self) -> alloc::string::String {
-        let mut name = Vec::new();
-        for &c in &self.name[0..8] {
-            if c == b' ' { break; }
-            name.push(c);
+        self.name_with_code_page(FatCodePage::default())
+    }
+
+    pub fn name_with_code_page(&self, code_page: FatCodePage) -> String {
+        let mut name = alloc::string::String::new();
+        for (index, &byte) in self.name[..8].iter().take_while(|&&byte| byte != b' ').enumerate() {
+            // FAT escapes a leading OEM 0xe5 so it cannot look like a deleted slot.
+            name.push(code_page.decode(if index == 0 && byte == 0x05 { 0xe5 } else { byte }));
         }
-        if !self.name[8..11].iter().all(|&c| c == b' ') {
-            name.push(b'.');
-            for &c in &self.name[8..11] {
-                if c == b' ' { break; }
-                name.push(c);
-            }
+        let extension = self.name[8..].iter().copied().take_while(|&byte| byte != b' ');
+        if self.name[8] != b' ' {
+            name.push('.');
+            name.extend(extension.map(|byte| code_page.decode(byte)));
         }
-        alloc::string::String::from_utf8_lossy(&name).into_owned()
+        name
     }
 
     /// Check if this is "." entry
@@ -1050,7 +1055,9 @@ impl FatFileSystem {
                 }
             }
             // Fall back to the 8.3 short name.
-            if entry.name_str().eq_ignore_ascii_case(name) {
+            if entry.name_str().chars().flat_map(char::to_uppercase)
+                .eq(name.chars().flat_map(char::to_uppercase))
+            {
                 return Ok(Some(entry));
             }
         }

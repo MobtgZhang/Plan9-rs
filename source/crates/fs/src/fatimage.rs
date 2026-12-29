@@ -12,7 +12,7 @@ use super::common::error::Error;
 use super::common::sync::Mutex;
 use super::fat::{
     decode_lfn_sequence, fat_time_to_unix, lfn_checksum, unix_to_fat_time, FatBootSector,
-    FatDevice, FatDirEntry, FatFileSystem, FatLfnEntry, FatType,
+    FatCodePage, FatDevice, FatDirEntry, FatFileSystem, FatLfnEntry, FatType,
 };
 use super::generic::{Filesystem, FsNode, Result};
 use volume::{buffer, Edits, Volume, EOC};
@@ -53,8 +53,8 @@ impl Entry {
         }
     }
 
-    fn matches(&self, name: &str) -> bool {
-        same_name(&self.name, name) || same_name(&short_name(&self.raw), name)
+    fn matches(&self, name: &str, code_page: FatCodePage) -> bool {
+        same_name(&self.name, name) || same_name(&short_name(&self.raw, code_page), name)
     }
 }
 
@@ -123,6 +123,7 @@ impl State {
 
 pub struct FatImage {
     volume: Volume,
+    code_page: FatCodePage,
     state: Mutex<State>,
 }
 
@@ -130,9 +131,14 @@ pub type FatImageArc = Arc<FatImage>;
 
 impl FatImage {
     pub fn new(device: Box<dyn FatDevice>) -> Result<Self> {
+        Self::with_code_page(device, FatCodePage::default())
+    }
+
+    pub fn with_code_page(device: Box<dyn FatDevice>, code_page: FatCodePage) -> Result<Self> {
         let volume = Volume::new(device)?;
         Ok(Self {
             volume,
+            code_page,
             state: Mutex::new(State {
                 ids: BTreeMap::new(),
                 entries: BTreeMap::new(),
@@ -143,6 +149,10 @@ impl FatImage {
                 indexed: false,
             }),
         })
+    }
+
+    pub fn code_page(&self) -> FatCodePage {
+        self.code_page
     }
 
     pub fn fat_type(&self) -> FatType {
@@ -237,7 +247,7 @@ impl FatImage {
                         } else {
                             Vec::new()
                         };
-                        let name = long.unwrap_or_else(|| short_name(&raw));
+                        let name = long.unwrap_or_else(|| short_name(&raw, self.code_page));
                         directory
                             .entries
                             .try_reserve(1)
@@ -271,7 +281,7 @@ impl FatImage {
             .map_err(|_| Error::Enomem)?;
         for entry in entries {
             let name = folded_name(&entry.name);
-            let alias = folded_name(&short_name(&entry.raw));
+            let alias = folded_name(&short_name(&entry.raw, self.code_page));
             let id = state.register(entry)?;
             index.names.entry(name).or_insert(id);
             index.names.entry(alias).or_insert(id);
@@ -366,14 +376,14 @@ impl FatImage {
         mut raw: FatDirEntry,
     ) -> Result<Entry> {
         let mut directory = self.read_directory(state, edits, parent)?;
-        if directory.entries.iter().any(|entry| entry.matches(name)) {
+        if directory.entries.iter().any(|entry| entry.matches(name, self.code_page)) {
             return Err(Error::Eexist);
         }
-        let short = choose_alias(name, &directory.entries)?;
+        let short = choose_alias(name, &directory.entries, self.code_page)?;
         raw.name = short;
         raw.nt_reserved &= !0x18;
         let mut slots = Vec::new();
-        if short_name(&raw) != name {
+        if short_name(&raw, self.code_page) != name {
             let mut chars: Vec<u16> = name.encode_utf16().collect();
             if chars.len() % FatLfnEntry::CHARS_PER_ENTRY != 0 {
                 chars.push(0);
@@ -548,6 +558,85 @@ impl FatImage {
         Ok(())
     }
 
+    pub fn rename(&self, id: u64, parent: u64, name: &str) -> Result<()> {
+        validate_name(name)?;
+        if id == ROOT {
+            return Err(Error::Eperm);
+        }
+        let mut state = self.state.lock();
+        let entry = state.entry(id)?.clone();
+        Self::check_parent(&state, entry.parent)?;
+        Self::check_parent(&state, parent)?;
+        if entry.raw.is_readonly() {
+            return Err(Error::Eperm);
+        }
+        let mut edits = self.mutation(&state)?;
+        let same_parent = parent == entry.parent;
+        if same_parent && name == entry.name {
+            return Ok(());
+        }
+        let reparent = !same_parent && entry.raw.is_directory();
+        if reparent {
+            self.check_move_parent(&state, entry.raw.first_cluster(), parent)?;
+        }
+
+        // In the same directory, the old slots are available for the new name.
+        if same_parent {
+            delete_entry(&mut edits, &entry)?;
+        }
+        let moved = self.insert(&state, &mut edits, parent, name, entry.raw)?;
+        if !same_parent {
+            if reparent {
+                self.reparent_directory(&state, &mut edits, &entry, parent)?;
+            }
+            // Publish the destination before deleting the source's directory slots.
+            delete_entry(&mut edits, &entry)?;
+        }
+        state.commit(edits)?;
+        state.directories.remove(&entry.parent);
+        state.directories.remove(&parent);
+        state.ids.remove(&entry.slot);
+        state.ids.insert(moved.slot, id);
+        state.entries.insert(id, moved);
+        Ok(())
+    }
+
+    fn check_move_parent(&self, state: &State, cluster: u32, mut ancestor: u64) -> Result<()> {
+        for _ in 0..=state.entries.len() {
+            if ancestor == ROOT {
+                return Ok(());
+            }
+            if self.dir_cluster(state, ancestor)? == cluster {
+                return Err(Error::Einval);
+            }
+            ancestor = state.entry(ancestor)?.parent;
+        }
+        Err(Error::Eio)
+    }
+
+    fn reparent_directory(
+        &self,
+        state: &State,
+        edits: &mut Edits<'_>,
+        entry: &Entry,
+        parent: u64,
+    ) -> Result<()> {
+        let old_parent = self.dir_cluster(state, entry.parent)?;
+        let new_parent = if parent == ROOT { 0 } else { self.dir_cluster(state, parent)? };
+        let sector = self.volume.cluster_sector(entry.raw.first_cluster())?;
+        let mut bytes = buffer(self.volume.boot.bytes_per_sector())?;
+        edits.read(sector, &mut bytes)?;
+        let mut dotdot = FatDirEntry::from_bytes(bytes[SLOT_SIZE..2 * SLOT_SIZE].try_into().unwrap());
+        let recorded = dotdot.first_cluster();
+        if dotdot.name != *b"..         " || !dotdot.is_directory()
+            || recorded != old_parent && (recorded != 0 || entry.parent != ROOT)
+        {
+            return Err(Error::Eio);
+        }
+        dotdot.set_first_cluster(new_parent);
+        edits.patch(sector, SLOT_SIZE, &FatFileSystem::entry_to_bytes(&dotdot))
+    }
+
     pub fn times(&self, id: u64) -> Result<(u32, u32)> {
         if id == ROOT {
             return Ok((0, 0));
@@ -679,7 +768,7 @@ impl Filesystem for FatImage {
             .read_directory(&state, &self.edits(&state)?, dir)?
             .entries
             .into_iter()
-            .find(|entry| entry.matches(name))
+            .find(|entry| entry.matches(name, self.code_page))
             .ok_or(Error::Enoent)?;
         state.register(entry)
     }
@@ -763,21 +852,21 @@ fn same_name(a: &str, b: &str) -> bool {
         .eq(b.chars().flat_map(char::to_uppercase))
 }
 
-fn short_name(entry: &FatDirEntry) -> String {
-    let name = entry.name_str();
+fn short_name(entry: &FatDirEntry, code_page: FatCodePage) -> String {
+    let name = entry.name_with_code_page(code_page);
     if entry.nt_reserved & 0x18 == 0 {
         return name;
     }
     let (base, ext) = name.split_once('.').unwrap_or((&name, ""));
     let mut name = if entry.nt_reserved & 8 != 0 {
-        base.to_ascii_lowercase()
+        base.chars().flat_map(char::to_lowercase).collect()
     } else {
         base.to_string()
     };
     if !ext.is_empty() {
         name.push('.');
         if entry.nt_reserved & 16 != 0 {
-            name.extend(ext.chars().map(|c| c.to_ascii_lowercase()));
+            name.extend(ext.chars().flat_map(char::to_lowercase));
         } else {
             name.push_str(ext);
         }
@@ -821,7 +910,7 @@ fn sfn_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"$%'-_@~`!(){}^#&".contains(&byte)
 }
 
-fn choose_alias(name: &str, entries: &[Entry]) -> Result<[u8; 11]> {
+fn choose_alias(name: &str, entries: &[Entry], code_page: FatCodePage) -> Result<[u8; 11]> {
     let upper = name.to_ascii_uppercase();
     let (base, extension) = upper.rsplit_once('.').unwrap_or((&upper, ""));
     let used = |alias: &[u8; 11]| {
@@ -830,7 +919,7 @@ fn choose_alias(name: &str, entries: &[Entry]) -> Result<[u8; 11]> {
             ..FatDirEntry::default()
         };
         let alias = raw.name_str();
-        entries.iter().any(|entry| entry.matches(&alias))
+        entries.iter().any(|entry| entry.matches(&alias, code_page))
     };
     let mut short = [b' '; 11];
     let extension_bytes: Vec<u8> = extension.bytes().filter(|&b| sfn_byte(b)).take(3).collect();
@@ -977,6 +1066,58 @@ mod tests {
     }
 
     #[test]
+    fn legacy_oem_short_names_survive_lookup_and_rename() {
+        let (disk, image) = disk();
+        let root_sector = image.volume.cluster_sector(2).unwrap();
+        let mut sector = [0; 512];
+        sector[..11].copy_from_slice(b"R\x90SUM\x90  T\x90X");
+        sector[12] = 0x18;
+        sector[32..43].copy_from_slice(b"\x05       TXT");
+        disk.sectors.lock().insert(root_sector, sector);
+
+        let first = image.lookup(ROOT, "RÉSUMÉ.TÉX".as_bytes()).unwrap();
+        assert_eq!(image.node_info(first).unwrap().name, "résumé.téx".as_bytes());
+        let second = image.lookup(ROOT, "Σ.txt".as_bytes()).unwrap();
+        assert_eq!(image.node_info(second).unwrap().name, "σ.TXT".as_bytes());
+        assert!(matches!(image.create(ROOT, "RÉSUMÉ.TÉX", false, 0o644, 0), Err(Error::Eexist)));
+        image.wstat(first, "résumé nouveau.téx", 0o755, 0, 0, 0).unwrap();
+        assert_eq!(image.lookup(ROOT, "RÉSUMÉ NOUVEAU.TÉX".as_bytes()), Ok(first));
+        let reopened = FatImage::new(Box::new(Device(disk))).unwrap();
+        assert!(reopened.lookup(ROOT, "résumé nouveau.téx".as_bytes()).is_ok());
+        assert!(reopened.lookup(ROOT, "Σ.txt".as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn alternate_oem_code_pages_apply_to_indexed_and_uncached_lookup() {
+        let fixtures = [
+            (FatCodePage::Cp850, 0x9d, "Ø.TXT", "ø.txt"),
+            (FatCodePage::Cp852, 0xa4, "Ą.TXT", "ą.txt"),
+            (FatCodePage::Cp866, 0x8f, "П.TXT", "п.txt"),
+        ];
+        for (code_page, byte, uppercase, lowercase) in fixtures {
+            let (disk, default) = disk();
+            let root_sector = default.volume.cluster_sector(2).unwrap();
+            let mut sector = [0; 512];
+            sector[..11].copy_from_slice(b"X       TXT");
+            sector[0] = byte;
+            sector[12] = 0x18;
+            disk.sectors.lock().insert(root_sector, sector);
+            assert_eq!(default.lookup(ROOT, uppercase.as_bytes()), Err(Error::Enoent));
+
+            let image = FatImage::with_code_page(Box::new(Device(disk.clone())), code_page).unwrap();
+            let id = image.lookup(ROOT, uppercase.as_bytes()).unwrap();
+            assert_eq!(image.node_info(id).unwrap().name, lowercase.as_bytes());
+            image.check_writable().unwrap();
+            assert_eq!(image.lookup(ROOT, lowercase.as_bytes()), Ok(id));
+            assert_eq!(image.create(ROOT, uppercase, false, 0o755, 0), Err(Error::Eexist));
+            image.rename(id, ROOT, "新文件.txt").unwrap();
+            let reopened = FatImage::with_code_page(Box::new(Device(disk)), code_page).unwrap();
+            assert_eq!(reopened.lookup(ROOT, uppercase.as_bytes()), Err(Error::Enoent));
+            assert!(reopened.lookup(ROOT, "新文件.txt".as_bytes()).is_ok());
+        }
+    }
+
+    #[test]
     fn directory_growth_reopen_short_alias_and_stale_identity() {
         let (disk, image) = disk();
         let dir = image.create(ROOT, "Long parent", true, 0o755, 0).unwrap();
@@ -1064,6 +1205,90 @@ mod tests {
             reopened.create(ROOT, "EXTRA.TXT", false, 0o644, 0),
             Err(Error::Erofs)
         );
+    }
+
+    #[test]
+    fn cross_directory_rename_preserves_identity_and_parent_links() {
+        let (disk, image) = disk();
+        let source = image.create(ROOT, "Source Directory", true, 0o755, 0).unwrap();
+        let target = image.create(ROOT, "Target Directory", true, 0o755, 0).unwrap();
+        let child = image.create(source, "Subdirectory", true, 0o755, 0).unwrap();
+        let data = image.create(child, "Original Data.txt", false, 0o755, 0).unwrap();
+        let guard = image.create(target, "Guard.txt", false, 0o555, 0).unwrap();
+        let locked = image.create(ROOT, "Read Only", true, 0o555, 0).unwrap();
+        assert_eq!(image.write(data, 127, b"data", 0), Ok(4));
+        assert!(image.list_dir(target).is_ok());
+        assert!(image.list_dir(child).is_ok());
+
+        let snapshot = disk.sectors.lock().clone();
+        assert_eq!(image.rename(source, child, "Cycle"), Err(Error::Einval));
+        assert_eq!(image.rename(data, target, "GUARD.TXT"), Err(Error::Eexist));
+        assert_eq!(image.rename(guard, source, "Guard.txt"), Err(Error::Eperm));
+        assert_eq!(image.rename(data, locked, "Data.txt"), Err(Error::Eperm));
+        assert_eq!(*disk.sectors.lock(), snapshot);
+
+        image.rename(data, target, "Moved Data.txt").unwrap();
+        image.rename(child, target, "Moved Subdirectory").unwrap();
+        image.rename(source, target, "Former Source").unwrap();
+        assert_eq!(image.lookup(child, b"Original Data.txt"), Err(Error::Enoent));
+        assert_eq!(image.lookup(target, b"moved data.txt"), Ok(data));
+        assert_eq!(image.lookup(target, b"moved subdirectory"), Ok(child));
+        assert_eq!(image.parent_id(data), Ok(target));
+        assert_eq!(image.parent_id(child), Ok(target));
+        assert_eq!(image.list_dir(child).unwrap().len(), 0);
+        assert_eq!(image.lookup(ROOT, b"Source Directory"), Err(Error::Enoent));
+        let mut bytes = [0; 4];
+        assert_eq!(image.read_file(data, 127, &mut bytes), Ok(4));
+        assert_eq!(&bytes, b"data");
+
+        let reopened = FatImage::new(Box::new(Device(disk))).unwrap();
+        reopened.check_writable().unwrap();
+        let target = reopened.lookup(ROOT, b"target directory").unwrap();
+        let child = reopened.lookup(target, b"MOVED SUBDIRECTORY").unwrap();
+        let data = reopened.lookup(target, b"MOVED DATA.TXT").unwrap();
+        assert_eq!(reopened.parent_id(child), Ok(target));
+        assert_eq!(reopened.parent_id(data), Ok(target));
+        let state = reopened.state.lock();
+        let target_cluster = reopened.dir_cluster(&state, target).unwrap();
+        let child_cluster = reopened.dir_cluster(&state, child).unwrap();
+        let child_sector = reopened.volume.cluster_sector(child_cluster).unwrap();
+        let mut bytes = [0; 512];
+        reopened.volume.read(child_sector, &mut bytes).unwrap();
+        let dotdot = FatDirEntry::from_bytes(bytes[32..64].try_into().unwrap());
+        assert_eq!(dotdot.first_cluster(), target_cluster);
+    }
+
+    #[test]
+    fn cross_directory_rename_keeps_source_on_staging_failure_and_marks_io_failure_dirty() {
+        let (disk, image) = disk();
+        let source = image.create(ROOT, "SOURCE", true, 0o755, 0).unwrap();
+        let target = image.create(ROOT, "TARGET", true, 0o755, 0).unwrap();
+        let data = image.create(source, "SAVED.TXT", false, 0o755, 0).unwrap();
+        image.write(data, 0, b"saved", 0).unwrap();
+        for index in 0..13 {
+            image.create(target, &alloc::format!("FILE{index:02}.TXT"), false, 0o755, 0).unwrap();
+        }
+
+        {
+            let mut sectors = disk.sectors.lock();
+            for sector in 32..32 + 2 * 1024 {
+                sectors.insert(sector, [0xff; 512]);
+            }
+        }
+        let snapshot = disk.sectors.lock().clone();
+        assert_eq!(image.rename(data, target, "Long file name.txt"), Err(Error::Enospc));
+        assert_eq!(image.lookup(source, b"SAVED.TXT"), Ok(data));
+        assert_eq!(image.lookup(target, b"Long file name.txt"), Err(Error::Enoent));
+        assert_eq!(*disk.sectors.lock(), snapshot);
+
+        let source_slot = image.state.lock().entry(data).unwrap().slot;
+        disk.fail_sector.store(source_slot.sector, Ordering::Relaxed);
+        assert_eq!(image.rename(data, target, "SAVED.TXT"), Err(Error::Eio));
+        assert_eq!(image.rename(data, target, "SAVED.TXT"), Err(Error::Eio));
+        let reopened = FatImage::new(Box::new(Device(disk))).unwrap();
+        assert_eq!(reopened.check_writable(), Err(Error::Eio));
+        let source = reopened.lookup(ROOT, b"SOURCE").unwrap();
+        assert!(reopened.lookup(source, b"SAVED.TXT").is_ok());
     }
 
     #[test]
