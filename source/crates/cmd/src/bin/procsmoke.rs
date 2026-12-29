@@ -2,7 +2,7 @@
 #![no_main]
 #![cfg_attr(any(target_arch = "mips64", target_arch = "sparc64"), feature(asm_experimental_arch))]
 
-use cmd::syscall::{self, EINTR, RFCFDG, RFFDG, RFMEM, RFNOWAIT, RFPROC};
+use plan9_libsys::{self as syscall, EINTR, RFCFDG, RFFDG, RFMEM, RFNOWAIT, RFPROC};
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use core::sync::atomic::AtomicUsize;
 
@@ -196,6 +196,96 @@ fn check_sd_io(raw: *const u8, partition: *const u8, start: u64, sector: usize) 
     syscall::close(part);
     syscall::close(raw);
     cmd::outln("sd-io-stress-ok");
+    syscall::exit(0);
+}
+
+fn check_image_tail(path: *const u8) -> ! {
+    let fd = syscall::open(path, syscall::OREAD);
+    let mut bytes = [0; 21];
+    check(fd >= 0 && syscall::pread(fd, &mut bytes, 256 * 1024) == bytes.len() as i64
+        && &bytes == b"\ndistributed-read-ok\n", "read the marker beyond direct volume blocks");
+    syscall::close(fd);
+    cmd::outln("distributed-read-ok");
+    syscall::exit(0);
+}
+
+fn check_fat32_write(raw_path: *const u8) -> ! {
+    const OTRUNC: u32 = 0x10;
+    let parent = c"/tmp/fs-image/nested/directory with a long name";
+    let original = c"/tmp/fs-image/nested/directory with a long name/Mixed name.bin";
+    let renamed = c"/tmp/fs-image/nested/directory with a long name/Renamed file.bin";
+    let child = syscall::create3(parent.as_ptr().cast(), syscall::OREAD, syscall::DMDIR | 0o755);
+    check(child >= 0 && syscall::close(child) == 0, "create a long FAT32 directory name");
+    let empty = c"/tmp/fs-image/nested/empty";
+    let empty2 = c"/tmp/fs-image/nested/empty2";
+    let first = syscall::create3(empty.as_ptr().cast(), syscall::ORDWR, 0o644);
+    let second = syscall::create3(empty2.as_ptr().cast(), syscall::ORDWR, 0o644);
+    let (mut stat1, mut stat2) = ([0; 256], [0; 256]);
+    check(first >= 0 && second >= 0 && syscall::fstat(first, &mut stat1) > 21
+        && syscall::fstat(second, &mut stat2) > 21 && stat1[13..21] != stat2[13..21],
+        "give clusterless FAT32 files distinct identities");
+    syscall::close(first);
+    syscall::close(second);
+    check(syscall::remove(empty.as_ptr().cast()) == 0 && syscall::remove(empty2.as_ptr().cast()) == 0,
+        "delete clusterless FAT32 files");
+    let fd = syscall::create3(original.as_ptr().cast(), syscall::ORDWR, 0o644);
+    let mut output = [0xff; 96];
+    let marker = b"fat32-guest-write-ok\n";
+    check(fd >= 0 && syscall::pwrite(fd, b"start", 0) == 5
+        && syscall::pwrite(fd, marker, 8195) == marker.len() as i64,
+        "extend a FAT32 file across several clusters");
+    check(syscall::pread(fd, &mut output, 8140) == (55 + marker.len()) as i64
+        && output[..55].iter().all(|&b| b == 0) && &output[55..55 + marker.len()] == marker,
+        "zero-fill a FAT32 extension and read across the cluster boundary");
+    check(syscall::remove(parent.as_ptr().cast()) < 0, "refuse to remove a nonempty FAT32 directory");
+    let new_name = b"Renamed file.bin";
+    let mut change = [0xff; 49 + 16];
+    change[..2].copy_from_slice(&63u16.to_le_bytes());
+    change[41..43].copy_from_slice(&16u16.to_le_bytes());
+    change[43..59].copy_from_slice(new_name);
+    change[59..].fill(0);
+    check(syscall::fwstat(fd, &change) == change.len() as i64,
+        "rename an open FAT32 file and keep its identity");
+    let other = syscall::open(renamed.as_ptr().cast(), syscall::OREAD);
+    check(other >= 0 && syscall::open(original.as_ptr().cast(), syscall::OREAD) < 0
+        && syscall::fstat(fd, &mut stat1) > 21 && syscall::fstat(other, &mut stat2) > 21
+        && stat1[13..21] == stat2[13..21], "preserve FAT32 qid across a rename");
+    syscall::close(other);
+    let mut resize = [0xff; 49];
+    resize[..2].copy_from_slice(&47u16.to_le_bytes());
+    resize[33..41].copy_from_slice(&4u64.to_le_bytes());
+    resize[41..].fill(0);
+    check(syscall::fwstat(fd, &resize) == resize.len() as i64
+        && syscall::pread(fd, &mut output, 0) == 4 && &output[..4] == b"star",
+        "shrink a FAT32 file across cluster boundaries");
+    check(syscall::chmod(renamed.as_ptr().cast(), 0o555) == 0
+        && syscall::pwrite(fd, b"x", 0) < 0
+        && syscall::open(renamed.as_ptr().cast(), syscall::ORDWR) < 0
+        && syscall::remove(renamed.as_ptr().cast()) < 0,
+        "apply the FAT32 read-only attribute to new and existing handles");
+    check(syscall::chmod(renamed.as_ptr().cast(), 0o755) == 0
+        && syscall::pwrite(fd, b"fat32-guest-write-ok\n", 0) == marker.len() as i64,
+        "clear the FAT32 read-only attribute and rewrite the file");
+    syscall::close(fd);
+    check(syscall::chmod(renamed.as_ptr().cast(), 0o555) == 0, "persist FAT32 read-only permission");
+    check(syscall::open(raw_path, syscall::OWRITE) < 0, "reserve the FAT32 device against raw writes");
+    let scratch = c"/tmp/fs-image/nested/scratch";
+    let scratch_file = c"/tmp/fs-image/nested/scratch/out";
+    let dir = syscall::create3(scratch.as_ptr().cast(), syscall::OREAD, syscall::DMDIR | 0o755);
+    check(dir >= 0 && syscall::close(dir) == 0, "create a scratch directory");
+    let fd = syscall::create3(scratch_file.as_ptr().cast(), syscall::ORDWR, 0o644);
+    check(fd >= 0 && syscall::pwrite(fd, marker, 0) == marker.len() as i64,
+        "write data before truncation");
+    let truncated = syscall::open(scratch_file.as_ptr().cast(), syscall::OWRITE | OTRUNC);
+    check(truncated >= 0 && syscall::close(truncated) == 0
+        && syscall::pread(fd, &mut output, 0) == 0, "truncate a FAT32 file through an open pathname");
+    check(syscall::setuid(1000, 1000, c"glenda".as_ptr().cast()) == 0
+        && syscall::pwrite(fd, marker, 0) < 0
+        && syscall::open(scratch_file.as_ptr().cast(), syscall::OWRITE) < 0
+        && syscall::remove(scratch_file.as_ptr().cast()) < 0,
+        "deny FAT32 mutations after dropping privileges, including inherited open files");
+    syscall::close(fd);
+    cmd::outln("fat32-write-ok");
     syscall::exit(0);
 }
 
@@ -454,7 +544,7 @@ fn check_private_exportfs_mount() -> ! {
     syscall::exit(0)
 }
 
-fn mount_ramfs(target: &core::ffi::CStr) -> i64 {
+fn mount_ramfs(target: &core::ffi::CStr, backing: &core::ffi::CStr) -> i64 {
     let mut transport = [-1; 2];
     check(syscall::pipe(&mut transport) == 0, "open ramfs transport");
     let [client, server] = transport;
@@ -464,7 +554,7 @@ fn mount_ramfs(target: &core::ffi::CStr) -> i64 {
         syscall::close(client);
         check(syscall::dup2(server, 0) == 0 && syscall::dup2(server, 1) == 1, "redirect ramfs transport");
         syscall::close(server);
-        let argv = [c"ramfs".as_ptr().cast(), c"-s".as_ptr().cast(), core::ptr::null()];
+        let argv = [c"ramfs".as_ptr().cast(), c"-s".as_ptr().cast(), backing.as_ptr().cast(), core::ptr::null()];
         syscall::exec(c"/bin/ramfs".as_ptr().cast(), argv.as_ptr());
         syscall::exits("cannot execute ramfs");
     }
@@ -480,6 +570,25 @@ fn check_ramfs_mount() -> ! {
     let target = c"/tmp/ramfs-private";
     let original = c"/tmp/ramfs-private/original";
     let renamed = c"/tmp/ramfs-private/renamed";
+    let backing = c"/tmp/ramfs-private.ext4";
+    let image = syscall::create3(backing.as_ptr().cast(), syscall::ORDWR | syscall::OEXCL, 0o600);
+    check(image >= 0, "create a private backing file");
+    // Include a legacy P9RAMFS1 image to exercise migration through the real
+    // stdio mount. The root record is followed by one regular-file record.
+    let mut legacy = [0; 12 + 25 + 24 + 8 + PAYLOAD.len()];
+    legacy[..8].copy_from_slice(b"P9RAMFS1");
+    let legacy_len = legacy.len() as u32;
+    for (offset, value) in [
+        (8, legacy_len), (12, u32::MAX), (16, syscall::DMDIR | 0o700),
+        (28, 1), (41, 0o600), (53, 8), (57, PAYLOAD.len() as u32),
+    ] {
+        legacy[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    legacy[36] = b'/';
+    legacy[61..69].copy_from_slice(b"original");
+    legacy[69..].copy_from_slice(PAYLOAD);
+    check(syscall::pwrite(image, &legacy, 0) == legacy.len() as i64 && syscall::close(image) == 0,
+        "prepare legacy data for EXT4 migration");
     let fd = syscall::create3(target.as_ptr().cast(), syscall::OREAD, syscall::DMDIR | 0o700);
     check(fd >= 0 && syscall::close(fd) == 0, "create ramfs mountpoint");
 
@@ -487,10 +596,13 @@ fn check_ramfs_mount() -> ! {
     check(worker >= 0, "fork private ramfs client");
     if worker == 0 {
         syscall::alarm(15_000);
-        let server = mount_ramfs(target);
-        let fd = syscall::create3(original.as_ptr().cast(), syscall::ORDWR, 0o600);
+        let server = mount_ramfs(target, backing);
+        let fd = syscall::open(original.as_ptr().cast(), syscall::ORDWR);
+        let mut output = [0; 64];
+        check(fd >= 0 && syscall::pread(fd, &mut output, 0) == PAYLOAD.len() as i64
+            && &output[..PAYLOAD.len()] == PAYLOAD, "read the migrated legacy file");
         check(fd >= 0 && syscall::write(fd, PAYLOAD.as_ptr(), PAYLOAD.len()) == PAYLOAD.len() as i64,
-            "create and write server-owned file");
+            "write the migrated EXT4 file");
         check(syscall::pwrite(fd, b"x", 32 * 1024) < 0, "reject writes beyond the ramfs file limit");
 
         let mut rename = [0xff; 49 + 7];
@@ -506,7 +618,6 @@ fn check_ramfs_mount() -> ! {
         let (mut before, mut after) = ([0; 128], [0; 128]);
         check(syscall::fstat(fd, &mut before) > 21 && syscall::fstat(new_fd, &mut after) > 21
             && before[13..21] == after[13..21], "retain the file qid after rename");
-        let mut output = [0; 64];
         for open_fd in [fd, new_fd] {
             check(syscall::pread(open_fd, &mut output, 0) == PAYLOAD.len() as i64
                 && &output[..PAYLOAD.len()] == PAYLOAD, "read the unchanged data through both fids");
@@ -522,9 +633,11 @@ fn check_ramfs_mount() -> ! {
             "close the final ramfs references");
         check(syscall::wait(server as i32) == 0, "reap ramfs after transport EOF");
 
-        let server = mount_ramfs(target);
-        check(syscall::open(renamed.as_ptr().cast(), syscall::OREAD) == syscall::ENOENT,
-            "start a new ramfs instance with an empty tree");
+        let server = mount_ramfs(target, backing);
+        let restored = syscall::open(renamed.as_ptr().cast(), syscall::OREAD);
+        check(restored >= 0 && syscall::pread(restored, &mut output, 0) == PAYLOAD.len() as i64
+            && &output[..PAYLOAD.len()] == PAYLOAD, "restore renamed data from EXT4");
+        check(syscall::close(restored) == 0, "close the restored file");
         check(syscall::unmount(core::ptr::null(), target.as_ptr().cast()) == 0
             && syscall::wait(server as i32) == 0, "detach and reap the replacement ramfs");
         syscall::exit(0);
@@ -536,8 +649,129 @@ fn check_ramfs_mount() -> ! {
         "hide the private ramfs file from the parent namespace");
     check(syscall::rendezvous(0x9f61, 2) == 1 && syscall::wait(worker as i32) == 0,
         "release and reap the ramfs client");
-    check(syscall::remove(target.as_ptr().cast()) == 0, "remove the ramfs mountpoint");
+    check(syscall::remove(target.as_ptr().cast()) == 0
+        && syscall::remove(backing.as_ptr().cast()) == 0, "remove the mountpoint and EXT4 fixture");
     cmd::outln("ramfs-mount-ok");
+    syscall::exit(0)
+}
+
+fn read_service_pid(fd: i64) -> i64 {
+    let mut line = [0; 24];
+    for end in 0..line.len() {
+        check(syscall::read(fd, line[end..].as_mut_ptr(), 1) == 1, "read ramfs readiness");
+        if line[end] == b'\n' {
+            return core::str::from_utf8(&line[..end]).ok().and_then(|text| text.parse().ok())
+                .filter(|pid| *pid > 0).unwrap_or(-1);
+        }
+    }
+    -1
+}
+
+fn check_ramfs_supervised(backing: *const u8, recovered: bool) -> ! {
+    let target = c"/tmp/ramfs-supervised".as_ptr().cast();
+    let service = c"/srv/procsmoke-ramfs".as_ptr().cast();
+    let file = c"/tmp/ramfs-supervised/data".as_ptr().cast();
+    let dir = syscall::create3(target, syscall::OREAD, syscall::DMDIR | 0o700);
+    check(dir >= 0 && syscall::close(dir) == 0, "create a dedicated mountpoint");
+    let mut status = [-1; 2];
+    check(syscall::pipe(&mut status) == 0, "create supervisor readiness pipe");
+    let supervisor = syscall::rfork(RFPROC | RFFDG);
+    check(supervisor >= 0, "fork ramfs supervisor");
+    if supervisor == 0 {
+        syscall::close(status[0]);
+        check(syscall::dup2(status[1], 1) == 1, "redirect ramfs readiness");
+        syscall::close(status[1]);
+        let program = c"/bin/ramfs".as_ptr().cast();
+        let argv = [program, service, target, backing, core::ptr::null()];
+        syscall::exec(program, argv.as_ptr());
+        syscall::exits("cannot execute ramfs supervisor");
+    }
+    syscall::close(status[1]);
+    syscall::alarm(20_000);
+    let first = read_service_pid(status[0]);
+    check(first > 0, "announce the first mounted generation");
+    let published = syscall::open(service, syscall::ORDWR);
+    check(published >= 0 && syscall::close(published) == 0, "open published service as its owner");
+    let mut output = [0; 8];
+    let old = if recovered {
+        let fd = syscall::open(file, syscall::ORDWR);
+        check(fd >= 0 && syscall::pread(fd, &mut output, 0) == 6 && &output[..6] == b"second",
+            "restore the file from the booted checkpoint");
+        fd
+    } else {
+        syscall::create3(file, syscall::ORDWR, 0o600)
+    };
+    let first_payload: &[u8] = if recovered { b"replay" } else { b"first" };
+    check(old >= 0 && syscall::pwrite(old, first_payload, 0) == first_payload.len() as i64,
+        "write in the first generation");
+    check(ctl(first, b"kill"), "terminate the first service worker");
+    check(syscall::pread(old, &mut output, 0) < 0, "fail a read on the previous generation's fid");
+    let second = read_service_pid(status[0]);
+    check(second > 0 && second != first, "announce a fresh service worker");
+    let new = syscall::open(file, syscall::ORDWR);
+    check(new >= 0 && syscall::pread(new, &mut output, 0) == first_payload.len() as i64
+        && &output[..first_payload.len()] == first_payload, "restore data after service restart");
+    check(new >= 0 && syscall::pwrite(new, b"second", 0) == 6 &&
+        syscall::pread(new, &mut output, 0) == 6 && &output[..6] == b"second",
+        "read and write through the replacement mount");
+    syscall::close(old);
+    syscall::close(new);
+    let note = open_proc(supervisor, b"/note", syscall::OWRITE);
+    check(note >= 0 && syscall::write(note, b"interrupt".as_ptr(), 9) == 9, "stop the supervisor");
+    syscall::close(note);
+    check(syscall::wait(supervisor as i32) == 0, "stop and reap the supervisor");
+    check(syscall::open(service, syscall::OREAD) == syscall::ENOENT, "remove the published channel on stop");
+    check(syscall::open(file, syscall::OREAD) == syscall::ENOENT, "detach the stopped service");
+    check(syscall::close(status[0]) == 0 && syscall::remove(target) == 0, "clean up the readiness pipe and mountpoint");
+    syscall::alarm(0);
+    let image = syscall::open(backing, syscall::OREAD);
+    let mut magic = [0; 2];
+    check(image >= 0 && syscall::pread(image, &mut magic, 1080) == 2 && magic == [0x53, 0xef]
+        && syscall::close(image) == 0, "backing file contains an EXT superblock");
+    cmd::outln("ramfs-persistent-ok");
+    syscall::exit(0)
+}
+
+fn network_stat(field: &str) -> usize {
+    let fd = syscall::open(c"/net/ipifc/stats".as_ptr().cast(), syscall::OREAD);
+    check(fd >= 0, "open network statistics");
+    let mut output = [0; 512];
+    let count = syscall::read(fd, output.as_mut_ptr(), output.len());
+    syscall::close(fd);
+    check(count > 0, "read network statistics");
+    core::str::from_utf8(&output[..count as usize]).ok()
+        .and_then(|text| text.lines().find_map(|line| line.strip_prefix(field)?.parse().ok()))
+        .unwrap_or_else(|| syscall::exits("missing network statistic"))
+}
+
+fn check_network_budget() -> ! {
+    let clone = c"/net/udp/clone".as_ptr().cast();
+    let before = network_stat("Conversations: ");
+    let refused = network_stat("ConversationsRefused: ");
+    let limit = if syscall::getuid() == 0 {
+        network_stat("ConversationLimit: ").saturating_sub(before)
+    } else {
+        network_stat("UserConversationLimit: ")
+    };
+    let mut sockets = [-1; 64];
+    check((2..=sockets.len()).contains(&limit), "usable network conversation budget");
+    for fd in &mut sockets[..limit] {
+        *fd = syscall::open(clone, syscall::ORDWR);
+        check(*fd >= 0, "allocate a conversation within its budget");
+    }
+    check(syscall::open(clone, syscall::ORDWR) < 0, "reject a conversation above its budget");
+    check(network_stat("ConversationsRefused: ") == refused + 1, "count the rejected conversation");
+    let mut id = [0; 32];
+    check(syscall::read(sockets[0], id.as_mut_ptr(), id.len()) > 0,
+        "previous conversation stays usable at capacity");
+    check(syscall::close(sockets[limit - 1]) == 0, "release one conversation");
+    sockets[limit - 1] = syscall::open(clone, syscall::ORDWR);
+    check(sockets[limit - 1] >= 0, "reuse the released capacity");
+    for fd in &sockets[..limit] {
+        check(syscall::close(*fd) == 0, "release a conversation");
+    }
+    check(network_stat("Conversations: ") == before, "restore the conversation count");
+    cmd::outln("network-budget-ok");
     syscall::exit(0)
 }
 
@@ -3810,6 +4044,8 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
             cmd::outln("pci-smoke-ok");
             syscall::exit(0);
         }
+        Some("fs-image-tail") if argc == 3 => check_image_tail(unsafe { *(argv as *const *const u8).add(2) }),
+        Some("fat32-write") if argc == 3 => check_fat32_write(unsafe { *(argv as *const *const u8).add(2) }),
         Some("sd-io") if argc == 5 || argc == 6 => {
             let start = cmd::arg(argc as usize, argv as *const *const u8, 4)
                 .and_then(|arg| arg.parse::<u64>().ok()).unwrap_or(0);
@@ -3845,6 +4081,11 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
         Some("exportfs-mount") => check_exportfs_mount(),
         Some("private-exportfs-mount") => check_private_exportfs_mount(),
         Some("ramfs-mount") => check_ramfs_mount(),
+        Some("ramfs-persistent") if argc == 3 || argc == 4 => {
+            let argv = argv as *const *const u8;
+            check_ramfs_supervised(unsafe { *argv.add(2) }, argc == 4)
+        }
+        Some("network-budget") => check_network_budget(),
         Some("note-groups") => {
             check_note_groups();
             cmd::outln("note-groups-ok");

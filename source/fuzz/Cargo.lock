@@ -70,7 +70,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "plan9-bootfs"
+version = "0.1.0"
+
+[[package]]
 name = "plan9-common"
+version = "0.1.0"
+
+[[package]]
+name = "plan9-elf-abi"
 version = "0.1.0"
 
 [[package]]
@@ -85,6 +93,8 @@ name = "plan9-net-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "plan9-bootfs",
+ "plan9-elf-abi",
  "plan9-net",
 ]
 

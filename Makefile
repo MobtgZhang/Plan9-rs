@@ -54,22 +54,22 @@ build-tool:
 	$(CARGO_CMD) build -p build-tool
 
 kernel: build-tool
-	$(CARGO_CMD) run -p build-tool -- --arch $(ARCH) kernel
+	$(CARGO_CMD) run -p build-tool -- --arch $(ARCH) --build-dir "$(BUILD_DIR)" kernel
 
 init: build-tool
-	$(CARGO_CMD) run -p build-tool -- --arch $(ARCH) init
+	$(CARGO_CMD) run -p build-tool -- --arch $(ARCH) --build-dir "$(BUILD_DIR)" init
 
 esp: build-tool
-	$(CARGO_CMD) run -p build-tool -- --arch $(ARCH) esp
+	$(CARGO_CMD) run -p build-tool -- --arch $(ARCH) --build-dir "$(BUILD_DIR)" esp
 
 rootfs: build-tool
-	$(CARGO_CMD) run -p build-tool -- --arch $(ARCH) rootfs
+	$(CARGO_CMD) run -p build-tool -- --arch $(ARCH) --build-dir "$(BUILD_DIR)" rootfs
 
 iso: build-tool
-	$(CARGO_CMD) run -p build-tool -- --arch $(ARCH) iso
+	$(CARGO_CMD) run -p build-tool -- --arch $(ARCH) --build-dir "$(BUILD_DIR)" iso
 
 alpha:
-	bash "$(PROJECT_ROOT)/scripts/build-alpha.sh"
+	bash "$(PROJECT_ROOT)/scripts/build-alpha.sh" "$(ARCH)"
 
 ofboot: build-tool
 	$(CARGO_CMD) run -p build-tool -- --arch $(ARCH) --build-dir "$(BUILD_DIR)" ofboot
@@ -179,7 +179,7 @@ $(IA32_FIRMWARE_CODE) $(IA32_FIRMWARE_VARS): $(IA32_FIRMWARE_DIR)/edk2-i386-%.fd
 		mv "$$temporary" "$@"
 
 ifneq ($(filter x86 x86-compat x86-probe,$(BOOT_ARCH)),)
-run run-console run-serial boot-smoke net-smoke mount-smoke native-abi-smoke native-9p-smoke panic-smoke rootdisk-smoke rc-diff acid-smoke: $(filter $(IA32_FIRMWARE_CODE) $(IA32_FIRMWARE_VARS),$(UEFI_FW) $(UEFI_VARS))
+run run-console run-serial boot-smoke init-recovery-smoke net-smoke mount-smoke native-abi-smoke native-9p-smoke kernel-test panic-smoke rootdisk-smoke filesystem-smoke rc-diff acid-smoke: $(filter $(IA32_FIRMWARE_CODE) $(IA32_FIRMWARE_VARS),$(UEFI_FW) $(UEFI_VARS))
 endif
 
 firmware-mips64el: $(MIPS_FIRMWARE)
@@ -192,13 +192,13 @@ $(MIPS_FIRMWARE):
 		mv "$$temporary" "$@"
 
 ifeq ($(ARCH):$(UEFI_FW),mips64el:$(MIPS_FIRMWARE))
-run run-console run-serial boot-smoke net-smoke aan-smoke tls-smoke mount-smoke run-native-abi native-9p-smoke panic-smoke rootdisk-smoke smp-stress rc-diff acid-smoke xhci-smoke password-smoke: firmware-mips64el
+run run-console run-serial boot-smoke init-recovery-smoke net-smoke aan-smoke tls-smoke mount-smoke run-native-abi native-9p-smoke kernel-test panic-smoke rootdisk-smoke filesystem-smoke smp-stress rc-diff acid-smoke xhci-smoke password-smoke: firmware-mips64el
 endif
 
 run: QEMU_OUTPUT = -display gtk $(if $(filter mips64el,$(ARCH)),-serial stdio)
 run-console: QEMU_OUTPUT = -display none -serial stdio
 run-serial: QEMU_OUTPUT = -display none -serial file:"$(BUILD_DIR)/serial.log"
-boot-smoke net-smoke mount-smoke native-9p-smoke native-abi-smoke rootdisk-smoke smp-stress rc-diff acid-smoke: QEMU_OUTPUT = -display none -serial stdio
+boot-smoke net-smoke mount-smoke native-9p-smoke native-abi-smoke rootdisk-smoke filesystem-smoke smp-stress rc-diff acid-smoke: QEMU_OUTPUT = -display none -serial stdio
 boot-smoke run-native-abi rootdisk-smoke smp-stress: QEMU_MACHINE_x86_64 = -cpu qemu64,+rdtscp -smp $(SMP)
 boot-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" "$(ARCH)" "$(BUILD_DIR)/smoke-serial.log" --
 ifeq ($(ARCH),x86_64)
@@ -285,13 +285,29 @@ endif
 endif
 .PHONY: aan-smoke
 AAN_SMOKE_FLAGS = --aan $(if $(NATIVE_AAN_ISO),--native-aan-iso "$(NATIVE_AAN_ISO)")
-mount-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --mount "$(ARCH)" "$(BUILD_DIR)/mount-serial.log" --
+.PHONY: c-sdk elf-abi-fixture
+c-sdk: build-tool
+	$(CARGO_CMD) run --locked -p build-tool -- --arch $(ARCH) --build-dir "$(BUILD_DIR)" c-sdk
+
+elf-abi-fixture: build-tool
+	$(CARGO_CMD) run --locked -p build-tool -- --arch $(ARCH) --build-dir "$(BUILD_DIR)" elf-abi-fixture
+MOUNT_SMOKE_FLAGS = --mount --elf-abi-fixture "$(BUILD_DIR)/plan9-elf-smoke"
+mount-smoke: elf-abi-fixture
 ifneq ($(filter $(ARCH),sparc64 power64),)
+mount-smoke: OF_SMOKE_FLAGS = $(MOUNT_SMOKE_FLAGS)
+mount-smoke: OF_SMOKE_LOG = mount-serial.log
+mount-smoke: OF_SEED_sparc64 =
+mount-smoke: QEMU_NIC = $(if $(filter power64,$(ARCH)),e1000e,e1000)
+mount-smoke: OF_QEMU_DEVICES = -netdev user,id=net0 -device $(OF_NET_NIC),netdev=net0
+mount-smoke: ofboot
+	$(run-of-smoke)
 native-abi-smoke: OF_SMOKE_FLAGS = --native-abi $(if $(NATIVE_PLAN9_ECHO),--native-plan9-echo "$(NATIVE_PLAN9_ECHO)")
 native-abi-smoke: OF_SMOKE_LOG = native-abi-serial.log
 native-abi-smoke: ofboot
 	$(run-of-smoke)
 else
+UEFI_MOUNT_SMOKE = mount-smoke
+mount-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" $(MOUNT_SMOKE_FLAGS) "$(ARCH)" "$(BUILD_DIR)/mount-serial.log" --
 native-abi-smoke: run-native-abi
 run-native-abi: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --native-abi $(if $(NATIVE_PLAN9_ECHO),--native-plan9-echo "$(NATIVE_PLAN9_ECHO)") $(if $(NATIVE_PLAN9_UTILITIES),--native-plan9-utilities "$(NATIVE_PLAN9_UTILITIES)") "$(ARCH)" "$(BUILD_DIR)/native-abi-serial.log" --
 run-native-abi: QEMU_OUTPUT = -display none -serial stdio
@@ -299,30 +315,89 @@ run-native-abi: QEMU_OUTPUT = -display none -serial stdio
 endif
 native-9p-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --plan9port "$(PLAN9PORT)" $(if $(PLAN9_TICKET_PORT),--ticket-port "$(PLAN9_TICKET_PORT)") $(if $(PLAN9_TICKET_PROTOCOL),--ticket-protocol "$(PLAN9_TICKET_PROTOCOL)") $(if $(RUST_VENTI),--rust-venti "$(RUST_VENTI)") $(if $(RUST_FOSSIL),--rust-fossil "$(RUST_FOSSIL)") $(if $(RUST_FACTOTUM),--rust-factotum "$(RUST_FACTOTUM)") $(if $(RUST_FACTOTUM_SERVER),--rust-factotum-server "$(RUST_FACTOTUM_SERVER)") "$(ARCH)" "$(BUILD_DIR)/native-9p-serial.log" --
 rc-diff: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --rc-reference "$(RC_REFERENCE)" "$(ARCH)" "$(BUILD_DIR)/rc-diff-serial.log" --
+ifneq ($(filter $(ARCH),sparc64 power64),)
+rootdisk-smoke: OF_SMOKE_FLAGS = --rootdisk
+rootdisk-smoke: OF_SMOKE_LOG = rootdisk-serial.log
+rootdisk-smoke: OF_SEED_sparc64 =
+rootdisk-smoke: OF_QEMU_DEVICES =
+rootdisk-smoke: ofboot
+	$(run-of-smoke)
+else
+UEFI_ROOTDISK_SMOKE = rootdisk-smoke
 rootdisk-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --rootdisk "$(ARCH)" "$(BUILD_DIR)/rootdisk-serial.log" --
+endif
+.PHONY: filesystem-smoke
+ifneq ($(filter $(ARCH),sparc64 power64),)
+filesystem-smoke: OF_SMOKE_FLAGS = --filesystem-images
+filesystem-smoke: OF_SMOKE_LOG = filesystem-serial.log
+filesystem-smoke: OF_SEED_sparc64 =
+filesystem-smoke: OF_QEMU_DEVICES =
+filesystem-smoke: ofboot
+	$(run-of-smoke)
+else
+UEFI_FILESYSTEM_SMOKE = filesystem-smoke
+filesystem-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --filesystem-images "$(ARCH)" "$(BUILD_DIR)/filesystem-serial.log" --
+endif
+.PHONY: init-recovery-smoke
+ifneq ($(filter $(ARCH),sparc64 power64),)
+init-recovery-smoke: OF_SMOKE_FLAGS = --init-recovery
+init-recovery-smoke: OF_SMOKE_LOG = init-recovery-serial.log
+init-recovery-smoke: OF_SEED_sparc64 =
+init-recovery-smoke: OF_QEMU_DEVICES =
+init-recovery-smoke: ofboot
+	$(run-of-smoke)
+else
+UEFI_INIT_RECOVERY_SMOKE = init-recovery-smoke
+init-recovery-smoke: QEMU_OUTPUT = -display none -serial stdio
+init-recovery-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --init-recovery "$(ARCH)" "$(BUILD_DIR)/init-recovery-serial.log" --
+endif
 STRESS_SECONDS ?= 60
 smp-stress: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --smp-stress-seconds "$(STRESS_SECONDS)" "$(ARCH)" "$(BUILD_DIR)/smp-stress-serial.log" --
 acid-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --acid "$(PLAN9PORT)/bin/acid" $(if $(NATIVE_ACID_ISO),--native-acid-iso "$(NATIVE_ACID_ISO)") "$(ARCH)" "$(BUILD_DIR)/acid-serial.log" --
 
 kernel-test: BUILD_DIR := $(PROJECT_ROOT)/build/$(ARCH)/kernel-test
+ifneq ($(filter $(ARCH),sparc64 power64),)
+kernel-test: OF_SMOKE_FLAGS = --kernel-test
+kernel-test: OF_SMOKE_LOG = serial.log
+kernel-test: OF_SEED_sparc64 =
+kernel-test: OF_QEMU_DEVICES =
+kernel-test: build-tool
+	$(CARGO_CMD) run --locked -p build-tool -- --arch $(ARCH) --build-dir "$(BUILD_DIR)" kernel-test-ofboot
+	$(run-of-smoke)
+else
 kernel-test: QEMU_OUTPUT = -display none -serial stdio
 kernel-test: build-tool
-	@test "$(ARCH)" = x86_64 || test "$(ARCH)" = aarch64
+	@test "$(BOOT_ARCH)" != x86-probe && test "$(BOOT_ARCH)" != x86-compat
 	@test -f "$(UEFI_FW)" || { echo "No UEFI firmware for $(ARCH)." >&2; exit 1; }
 	rm -f "$(BUILD_DIR)/serial.log"
 	cd "$(SOURCE_DIR)" && $(CARGO) run --locked -p build-tool -- --arch $(ARCH) --build-dir "$(BUILD_DIR)" kernel-test-iso
 	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --kernel-test "$(ARCH)" "$(BUILD_DIR)/serial.log" -- $(QEMU_CMD) $(QEMU_OUTPUT)
+endif
 
 panic-smoke: BUILD_DIR := $(PROJECT_ROOT)/build/$(ARCH)/panic-smoke
+ifneq ($(filter $(ARCH),sparc64 power64),)
+panic-smoke: OF_SMOKE_FLAGS = --panic
+panic-smoke: OF_SMOKE_LOG = halt-serial.log
+panic-smoke: OF_SEED_sparc64 =
+panic-smoke: OF_QEMU_DEVICES =
+panic-smoke: build-tool
+	cd "$(SOURCE_DIR)" && PLAN9_PANIC_SMOKE=1 $(CARGO) run --locked -p build-tool -- --arch $(ARCH) --build-dir "$(BUILD_DIR)" ofboot
+	cd "$(BUILD_DIR)" && sha256sum kernel/plan9_kernel.elf plan9-ofboot.elf rootfs.cpio > panic-images.sha256
+	$(run-of-smoke)
+	$(subst --panic,--panic --cpu-service,$(subst halt-serial.log,reboot-serial.log,$(run-of-smoke))) -append service=cpu
+	$(subst --panic,--dump --dump-kernel "$(BUILD_DIR)/kernel/plan9_kernel.elf",$(subst halt-serial.log,dump-serial.log,$(run-of-smoke)))
+else
 panic-smoke: QEMU_OUTPUT = -display none -serial stdio
 panic-smoke: build-tool
 	@test -f "$(UEFI_FW)" || { echo "No UEFI firmware for $(ARCH)." >&2; exit 1; }
-	cd "$(SOURCE_DIR)" && PLAN9_PANIC_SMOKE=1 $(CARGO) run -p build-tool -- --arch $(ARCH) --build-dir "$(BUILD_DIR)" iso
+	cd "$(SOURCE_DIR)" && PLAN9_PANIC_SMOKE=1 $(CARGO) run --locked -p build-tool -- --arch $(ARCH) --build-dir "$(BUILD_DIR)" iso
+	cd "$(BUILD_DIR)" && sha256sum kernel/plan9_kernel.elf plan9.iso > panic-images.sha256
 	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --panic "$(ARCH)" "$(BUILD_DIR)/halt-serial.log" -- $(QEMU_CMD) $(QEMU_OUTPUT)
 	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --panic --cpu-service "$(ARCH)" "$(BUILD_DIR)/reboot-serial.log" -- $(QEMU_CMD) $(QEMU_OUTPUT)
 	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --dump "$(ARCH)" "$(BUILD_DIR)/dump-serial.log" -- $(QEMU_CMD) $(QEMU_OUTPUT)
+endif
 
-run run-console run-serial boot-smoke cpu-smoke $(UEFI_TLS_SMOKE) $(UEFI_PASSWORD_SMOKE) $(AMD64_DEVICE_SMOKES) $(USB_DEVICE_SMOKES) plumb-smoke $(UEFI_NET_SMOKE) $(UEFI_AAN_SMOKE) mount-smoke native-9p-smoke run-native-abi rootdisk-smoke smp-stress rc-diff acid-smoke: iso
+run run-console run-serial boot-smoke cpu-smoke $(UEFI_TLS_SMOKE) $(UEFI_INIT_RECOVERY_SMOKE) $(UEFI_PASSWORD_SMOKE) $(AMD64_DEVICE_SMOKES) $(USB_DEVICE_SMOKES) plumb-smoke $(UEFI_NET_SMOKE) $(UEFI_AAN_SMOKE) $(UEFI_MOUNT_SMOKE) native-9p-smoke run-native-abi $(UEFI_ROOTDISK_SMOKE) $(UEFI_FILESYSTEM_SMOKE) smp-stress rc-diff acid-smoke: iso
 	@test -f "$(UEFI_FW)" || { echo "No UEFI firmware for $(ARCH); set UEFI_FW_$(BOOT_ARCH)." >&2; exit 1; }
 	@if [ "$(ARCH)" = "riscv64" ] || [ -n "$(UEFI_VARS)" ]; then \
 		test -f "$(UEFI_VARS)" || { echo "No UEFI variables image for $(ARCH); set UEFI_VARS_$(BOOT_ARCH)." >&2; exit 1; }; \
@@ -362,9 +437,12 @@ help:
 	@echo "                     Set RUST_FOSSIL=/path/to/rust-fossil to inspect the native images"
 	@echo "                    Set PLAN9_TICKET_PORT to test an independent Plan 9 authsrv instead"
 	@echo "  native-abi-smoke - Test native a.out on IA32, AMD64, AArch64, RISC-V64, MIPS64EL, POWER64 or SPARC64"
-	@echo "  kernel-test  - Run the freestanding kernel tests in QEMU on AMD64 or AArch64"
+	@echo "  c-sdk        - Build the Plan9-rs C system library and header for ARCH"
+	@echo "  kernel-test  - Run the freestanding kernel tests for the selected architecture in QEMU"
 	@echo "  panic-smoke  - Test panic diagnostics, halt and restart in QEMU"
-	@echo "  rootdisk-smoke - Test local NVMe root checkpoint and recovery in QEMU"
+	@echo "  rootdisk-smoke - Test local root checkpoint and recovery in QEMU"
+	@echo "  filesystem-smoke - Check FAT32 read/write and EXT4, NTFS, UFS reads in QEMU"
+	@echo "  init-recovery-smoke - Restart PID 1 while preserving the active login"
 	@echo "  ahci-smoke     - Test AMD64 AHCI block I/O across two controllers in QEMU"
 	@echo "  password-smoke - Test local password provisioning on UEFI and Open Firmware guests"
 	@echo "  ac97-smoke     - Test AMD64 AC'97 DMA, IRQ, playback and capture (QEMU with ALSA)"
