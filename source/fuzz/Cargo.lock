@@ -94,6 +94,7 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "plan9-bootfs",
+ "plan9-common",
  "plan9-elf-abi",
  "plan9-net",
 ]
