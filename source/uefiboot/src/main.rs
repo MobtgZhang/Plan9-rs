@@ -45,6 +45,9 @@ use core::mem::size_of;
 
 #[cfg(target_arch = "x86")]
 mod ia32;
+#[cfg(target_arch = "mips64")]
+mod loongson_virt;
+mod smbios;
 
 // ===========================================================================
 // Minimal UEFI API surface
@@ -53,7 +56,6 @@ mod ia32;
 pub const EFI_SUCCESS: usize = 0;
 const EFI_ERROR_BIT: usize = 1 << (usize::BITS - 1);
 const EFI_LOAD_ERROR: usize = 1 | EFI_ERROR_BIT;
-const EFI_INVALID_PARAMETER: usize = 2 | EFI_ERROR_BIT;
 const EFI_UNSUPPORTED: usize = 3 | EFI_ERROR_BIT;
 const EFI_BUFFER_TOO_SMALL: usize = 5 | EFI_ERROR_BIT;
 const EFI_NOT_FOUND: usize = 14 | EFI_ERROR_BIT;
@@ -189,6 +191,7 @@ const CHAR_Q: u16 = 0x71;
 const SLOT_ALLOCATE_PAGES: usize = 2;
 const SLOT_GET_MEMORY_MAP: usize = 4;
 const SLOT_ALLOCATE_POOL: usize = 5;
+const SLOT_FREE_POOL: usize = 6;
 #[cfg(not(target_arch = "mips64"))]
 const SLOT_WAIT_FOR_EVENT: usize = 9;
 const SLOT_HANDLE_PROTOCOL: usize = 16;
@@ -216,13 +219,16 @@ pub struct EfiMemoryDescriptor {
 
 const MEM_TYPE_LOADER_DATA: usize = 2;
 const MEM_TYPE_BOOT_SERVICES_DATA: usize = 4;
-#[cfg(not(target_arch = "x86"))]
+#[cfg(target_arch = "mips64")]
 const ALLOCATE_ANY_PAGES: usize = 0;
-#[cfg(target_arch = "x86")]
+#[cfg(not(target_arch = "mips64"))]
 const ALLOCATE_MAX_ADDRESS: usize = 1;
 const ALLOCATE_ADDRESS: usize = 2;
 #[cfg(target_arch = "x86")]
-const IA32_BOOT_MAX_ADDRESS: u64 = 0x3fff_ffff;
+const BOOT_MAX_ADDRESS: u64 = 0x3fff_ffff;
+#[cfg(not(any(target_arch = "x86", target_arch = "mips64")))]
+// The exclusive end in the Multiboot2 module tag must also fit in u32.
+const BOOT_MAX_ADDRESS: u64 = u32::MAX as u64 - 4096;
 
 // SimpleFileSystem protocol.
 #[repr(C)]
@@ -321,12 +327,14 @@ fn allocate_pages(kind: usize, memory_type: usize, pages: usize, address: &mut u
 }
 
 fn allocate_boot_buffer(memory_type: usize, pages: usize, address: &mut u64) -> usize {
-    #[cfg(target_arch = "x86")]
+    #[cfg(not(target_arch = "mips64"))]
     {
-        *address = IA32_BOOT_MAX_ADDRESS;
+        *address = BOOT_MAX_ADDRESS;
         allocate_pages(ALLOCATE_MAX_ADDRESS, memory_type, pages, address)
     }
-    #[cfg(not(target_arch = "x86"))]
+    // The Loongson firmware publishes boot allocations in the low RAM window
+    // using XKPHYS pointers, which are normalized before handoff serialization.
+    #[cfg(target_arch = "mips64")]
     allocate_pages(ALLOCATE_ANY_PAGES, memory_type, pages, address)
 }
 
@@ -355,6 +363,41 @@ fn out(s: &str) {
 fn outln(s: &str) {
     out(s);
     out("\r\n");
+}
+
+fn check_memory_capacity() -> Result<(), usize> {
+    const MINIMUM: u64 = 512 * 1024 * 1024;
+    #[cfg(target_arch = "mips64")]
+    let installed = loongson_virt::installed_memory();
+    #[cfg(not(target_arch = "mips64"))]
+    let installed: Option<u64> = None;
+    if let Some(bytes) = installed {
+        if bytes >= MINIMUM {
+            return Ok(());
+        }
+    } else {
+        let (_, map) = unsafe { get_memmap()? };
+        let installed = smbios::installed_memory(map);
+        let enough_memory = installed.unwrap_or_else(|| described_ram(map)) >= MINIMUM;
+        free_pool(map.as_ptr().cast());
+        if enough_memory {
+            return Ok(());
+        }
+        if installed.is_none() {
+            outln("!! Firmware could not confirm 512 MiB of installed RAM.");
+        }
+    }
+    outln("!! The 64-bit kernel requires at least 512 MiB of RAM.");
+    Err(EFI_UNSUPPORTED)
+}
+
+fn described_ram(map: &[EfiMemoryDescriptor]) -> u64 {
+    const EFI_MEMORY_NV: u64 = 0x8000;
+    // Loader, boot services and conventional RAM provide a lower bound
+    // when the installed capacity is unavailable. Reserved ranges may include MMIO.
+    map.iter()
+        .filter(|entry| matches!(entry.kind, 1..=4 | 7) && entry.attribute & EFI_MEMORY_NV == 0)
+        .fold(0u64, |bytes, entry| bytes.saturating_add(entry.pages.saturating_mul(4096)))
 }
 
 const ATTR_DEFAULT: usize = 0x07;
@@ -1575,7 +1618,10 @@ unsafe fn build_mb2_info(
     // After w32(type), w.len points at the tag's size field.
     let size_pos = w.len;
     w.w32(0);
-    for e in memmap {
+    let descriptors = memmap.iter().copied();
+    #[cfg(target_arch = "mips64")]
+    let descriptors = descriptors.chain(loongson_virt::additional_memory(memmap));
+    for e in descriptors {
         w.w32(24); // entry size (MB1 convention, includes this field)
         w.w32(0);  // alignment pad
         #[cfg(target_arch = "mips64")]
@@ -1696,6 +1742,11 @@ fn allocate_pool(kind: usize, size: usize) -> Result<usize, usize> {
     }
 }
 
+fn free_pool(ptr: *const u8) {
+    let free: efi_fn!(fn(*const u8) -> usize) = bs_call(SLOT_FREE_POOL);
+    let _ = free(ptr);
+}
+
 /// GetMemoryMap with retry; returns (key, entries) with the entries
 /// borrowed from a BootServicesData pool allocation.
 unsafe fn get_memmap() -> Result<(usize, &'static [EfiMemoryDescriptor]), usize> {
@@ -1713,10 +1764,10 @@ unsafe fn get_memmap() -> Result<(usize, &'static [EfiMemoryDescriptor]), usize>
     let mut dver = 0u32;
     // Learn the needed size.
     let _ = gmm(&mut size, core::ptr::null_mut(), &mut key, &mut dsize, &mut dver);
-    let mut buf = allocate_pool(MEM_TYPE_BOOT_SERVICES_DATA, size + 4096)?;
-
     loop {
-        let mut sz = size + 4096;
+        let capacity = size.checked_add(4096).ok_or(EFI_LOAD_ERROR)?;
+        let buf = allocate_pool(MEM_TYPE_BOOT_SERVICES_DATA, capacity)?;
+        let mut sz = capacity;
         let rc = gmm(
             &mut sz,
             buf as *mut EfiMemoryDescriptor,
@@ -1724,7 +1775,9 @@ unsafe fn get_memmap() -> Result<(usize, &'static [EfiMemoryDescriptor]), usize>
             &mut dsize,
             &mut dver,
         );
-        if rc == EFI_SUCCESS && dsize > 0 {
+        if rc == EFI_SUCCESS && dsize >= size_of::<EfiMemoryDescriptor>()
+            && sz <= capacity && sz.is_multiple_of(dsize)
+        {
             let n = sz / dsize;
             // The firmware may report a descriptor stride (DescriptorSize)
             // larger than sizeof(EfiMemoryDescriptor) — this OVMF build
@@ -1745,12 +1798,12 @@ unsafe fn get_memmap() -> Result<(usize, &'static [EfiMemoryDescriptor]), usize>
             }
             return Ok((key, core::slice::from_raw_parts(buf as *const EfiMemoryDescriptor, n)));
         }
-        if rc == EFI_BUFFER_TOO_SMALL || rc == EFI_INVALID_PARAMETER {
-            size = sz + 4096;
-            buf = allocate_pool(MEM_TYPE_BOOT_SERVICES_DATA, size)?;
+        free_pool(buf as *const u8);
+        if rc == EFI_BUFFER_TOO_SMALL && sz > capacity {
+            size = sz;
             continue;
         }
-        return Err(rc);
+        return Err(if rc == EFI_SUCCESS { EFI_LOAD_ERROR } else { rc });
     }
 }
 
@@ -1946,6 +1999,11 @@ fn efi_main_impl(image_handle: EfiHandle, system_table: *const SystemTable) -> u
     set_color(ATTR_DEFAULT);
     outln("  Rust UEFI Boot Loader (GRUB-free)\n");
 
+    #[cfg(not(target_arch = "x86"))]
+    if let Err(status) = check_memory_capacity() {
+        return status;
+    }
+
     let gfx = gfx_init();
 
     let fs = match open_boot_volume() {
@@ -2007,6 +2065,12 @@ fn efi_main_impl(image_handle: EfiHandle, system_table: *const SystemTable) -> u
     #[cfg(target_arch = "x86")]
     let elf32 = kernel_elf.starts_with(b"\x7fELF\x01");
     #[cfg(target_arch = "x86")]
+    if !elf32 {
+        if let Err(status) = check_memory_capacity() {
+            return status;
+        }
+    }
+    #[cfg(target_arch = "x86")]
     if !elf32 && !ia32::supports_kernel() {
         outln("!! The AMD64 kernel requires long mode, NX, RDTSCP, and 1 GiB page support.");
         return EFI_UNSUPPORTED;
@@ -2039,7 +2103,12 @@ fn efi_main_impl(image_handle: EfiHandle, system_table: *const SystemTable) -> u
             match read_file(fs, path) {
                 Ok(data) => {
                     let start = data.as_ptr() as u64;
-                    let end = start + data.len() as u64;
+                    #[cfg(target_arch = "mips64")]
+                    let start = start & 0x0000_ffff_ffff_ffff;
+                    let Some(end) = start.checked_add(data.len() as u64).filter(|&end| end <= u32::MAX as u64) else {
+                        outln("!! Boot module address exceeds the Multiboot2 limit.");
+                        return EFI_LOAD_ERROR;
+                    };
                     mods[nmods] = (start, end, name);
                     nmods += 1;
                     let mut nb = [0u8; 24];

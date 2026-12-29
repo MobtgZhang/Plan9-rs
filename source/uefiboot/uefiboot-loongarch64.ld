@@ -12,14 +12,14 @@
  * (linked at 0x0020_0000).
  *
  *   0x0020_0000  — kernel image (linked by crates/kernel)
- *   0x0040_0000  — this loader
+ *   0x0200_0000  — this loader, leaving space for the kernel's BSS
  * ============================================================================ */
 
 OUTPUT_FORMAT("elf64-loongarch")
 OUTPUT_ARCH(loongarch64)
 ENTRY(_start)
 
-LOADER_BASE = 0x400000;
+LOADER_BASE = 0x2000000;
 
 /* Boot stack for the loader itself — 64 KiB, grows downward. */
 LOADER_STACK_SIZE = 64K;
