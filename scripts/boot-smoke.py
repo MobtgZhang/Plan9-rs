@@ -94,6 +94,8 @@ class Qmp:
         self.stream = sock.makefile("rb")
         self.deleted_devices = set()
         greeting = self.receive()
+        while "event" in greeting:
+            greeting = self.receive()
         if "QMP" not in greeting:
             raise RuntimeError(f"invalid QMP greeting: {greeting}")
         self.call("qmp_capabilities")
@@ -169,6 +171,10 @@ def kernel_arch(boot_arch):
     return "x86_64" if boot_arch == "x86-compat" else boot_arch
 
 
+def uname_arch(boot_arch):
+    return "x86" if boot_arch == "x86-compat" else boot_arch
+
+
 def check_boot(arch, shell, qmp, output_dir):
     shell.read_until(re.compile(MENU_MARKER), 90, "UEFI GOP menu")
     qmp.capture(output_dir / "smoke-menu.ppm",
@@ -193,7 +199,7 @@ def check_boot(arch, shell, qmp, output_dir):
     before = qmp.capture(output_dir / "smoke-shell.ppm", shows_console, "kernel console", 5)
     for key in ("u", "n", "a", "m", "e", "ret"):
         qmp.key(key)
-    identity = f"Plan9 plan9rs 1.0 {'x86' if arch == 'x86-compat' else arch}".encode()
+    identity = f"Plan9 plan9rs 1.0 {uname_arch(arch)}".encode()
     if identity not in shell.read_prompt(25).splitlines():
         raise RuntimeError("uname did not identify the requested architecture")
     uname = qmp.capture(output_dir / "smoke-uname.ppm",
@@ -274,7 +280,20 @@ def check_local_service_permissions(shell):
                 b"service-cleanup")
 
 
-def check_init_recovery(shell):
+def check_init_recovery(shell, arch, qmp, boot=None):
+    memory_mib = qmp.call("query-memory-size-summary")["base-memory"] >> 20
+    heap_fault = os.environ.get("PLAN9_INIT_RECOVERY_HEAP_FAULT") == "1"
+    if heap_fault:
+        cpus = len(qmp.call("query-cpus-fast"))
+        if memory_mib != 512 or cpus < 2 or arch not in ("x86_64", "x86-compat", "aarch64", "mips64el"):
+            raise RuntimeError("PID 1 combined heap/frame fault smoke requires an SMP guest at 512 MiB")
+        if kernel_arch(arch) == "x86_64":
+            check_amd64_smp(shell, qmp, boot)
+        else:
+            platform = "mips" if arch == "mips64el" else arch
+            for cpu in range(1, cpus):
+                if f"[smp] {platform} cpu {cpu:08x} online".encode() not in boot:
+                    raise RuntimeError(f"{arch} did not bring CPU {cpu} online")
     expect_line(shell, b"echo $pid > /tmp/plan9-login-pid && echo login-recorded", b"login-recorded")
     for _ in range(2):
         output = shell.command(b"{ echo restart-init > /proc/1/note && sleep 2 && "
@@ -285,10 +304,33 @@ def check_init_recovery(shell):
         if b"\nretired-begin\nretired-end\n" not in output:
             raise RuntimeError(f"old PID 1 status descriptor returned data: {output!r}")
         expect_line(shell, b"~ $pid `{cat /tmp/plan9-login-pid} && echo same-login", b"same-login")
+    if memory_mib == 512 or (arch == "ppc32" and memory_mib == 256):
+        command = f"/bin/aux/procsmoke init-recovery-pressure {memory_mib}".encode()
+        output = shell.command(command, timeout=120).partition(b"\n")[2]
+        failures = output.count(b"[init] PID 1 recovery lacks pages; retrying")
+        if (b"init-recovery-pressure-ok" not in output or failures < 2
+                or b"[init] PID 1 recovered from boot image" not in output):
+            raise RuntimeError(f"PID 1 did not retry recovery while frames were unavailable: {output!r}")
+        if heap_fault:
+            heap_failure = b"[init] PID 1 recovery cannot prepare process and console; retrying\n"
+            before_heap, found, after_heap = output.partition(heap_failure)
+            if not found or b"recovery lacks pages" in before_heap or after_heap.count(b"recovery lacks pages") < 2:
+                raise RuntimeError(f"PID 1 recovery did not encounter heap and frame faults in order: {output!r}")
+        expect_line(shell, b"~ $pid `{cat /tmp/plan9-login-pid} && echo same-login", b"same-login")
     shell.send(b"exit")
     shell.read_prompt(30)
     expect_line(shell, b"! ~ $pid `{cat /tmp/plan9-login-pid} && echo new-login", b"new-login")
-    expect_line(shell, b"rm /tmp/plan9-login-pid && echo recovery-ok", b"recovery-ok")
+    target = kernel_arch(arch)
+    cputype = {"x86_64": "amd64", "x86": "386", "aarch64": "arm64"}.get(target, target).encode()
+    expect_line(shell, b"echo $cputype $objtype $service", cputype + b" " + cputype + b" terminal")
+    expect_line(shell, b"cat '#ec/cputype'", cputype)
+    output = shell.command(b"RECOVERY_ENV=parent; echo 'rfork e; echo $RECOVERY_ENV; RECOVERY_ENV=child; "
+                           b"echo $RECOVERY_ENV' > /tmp/plan9-env-copy; rc /tmp/plan9-env-copy")
+    if output.partition(b"\n")[2].splitlines() != [b"parent", b"child"]:
+        raise RuntimeError(f"copied environment after PID 1 recovery: {output!r}")
+    expect_line(shell, b"echo $RECOVERY_ENV", b"parent")
+    expect_line(shell, b"rm /tmp/plan9-login-pid /tmp/plan9-env-copy && echo recovery-ok", b"recovery-ok")
+    expect_line(shell, b"/bin/aux/procsmoke ramfs-dependencies", b"ramfs-dependencies-ok", 60)
 
 
 def check_amd64_smp(shell, qmp, boot):
@@ -303,11 +345,44 @@ def check_amd64_smp(shell, qmp, boot):
     return cpus
 
 
+def scheduler_stats(shell):
+    output = shell.command(b"cat /dev/smpstat")
+    fields = dict(re.findall(rb"(?m)^(lock_\w+|clock_hz|ready_\w+) +(\d+)\r?$", output))
+    return {name: int(value) for name, value in fields.items()}
+
+
+def check_ready_wait(arch, before, after):
+    names = (b"ready_dispatches", b"ready_wait_ms", b"ready_max_wait_ms")
+    if any(name not in snapshot for snapshot in (before, after) for name in names):
+        raise RuntimeError(f"missing scheduler ready counters: {before!r}, {after!r}")
+    initial_dispatches, initial_wait, initial_max = (before[name] for name in names)
+    dispatches, wait, longest = (after[name] for name in names)
+    if dispatches <= initial_dispatches or wait < initial_wait or not initial_max <= longest <= wait:
+        raise RuntimeError(f"invalid scheduler ready counters: {before!r}, {after!r}")
+    print(f"{arch}: {dispatches - initial_dispatches} ready dispatches, "
+          f"{wait - initial_wait}ms cumulative ready wait, {longest}ms maximum since boot", flush=True)
+
+
 def check_smp_stress(shell, qmp, arch, seconds):
+    lock_names = (b"lock_waits", b"lock_wait_ticks", b"lock_max_wait_ticks", b"clock_hz")
+
+    def kernel_lock_stats(snapshot):
+        if any(name not in snapshot for name in lock_names):
+            raise RuntimeError(f"missing SMP lock counters: {snapshot!r}")
+        return tuple(snapshot[name] for name in lock_names)
+
     boot = shell.read_prompt(90)
     cpus = check_amd64_smp(shell, qmp, boot) if arch == "x86_64" else len(qmp.call("query-cpus-fast"))
-    if not 2 <= cpus <= 16:
-        raise RuntimeError(f"SMP stress requires 2 to 16 CPUs, got {cpus}")
+    max_cpus = 8 if arch == "aarch64" else 16
+    if not 2 <= cpus <= max_cpus:
+        raise RuntimeError(f"SMP stress requires 2 to {max_cpus} CPUs, got {cpus}")
+    if arch == "aarch64":
+        for cpu in range(1, cpus):
+            if f"[smp] aarch64 cpu {cpu:08x} online".encode() not in boot:
+                raise RuntimeError(f"AArch64 boot did not bring CPU {cpu} online")
+        expect_line(shell, b"/bin/aux/procsmoke smp-control", b"smp-control-ok", 60)
+    before = scheduler_stats(shell)
+    initial_waits, initial_ticks, initial_max, clock_hz = kernel_lock_stats(before)
     started = time.monotonic()
     rounds = 0
     while time.monotonic() - started < seconds:
@@ -318,6 +393,16 @@ def check_smp_stress(shell, qmp, arch, seconds):
         if rounds % 100 == 0:
             print(f"{arch}: {rounds} SMP stress rounds completed", flush=True)
     print(f"{arch}: {rounds} SMP stress rounds on {cpus} CPUs in {time.monotonic() - started:.1f}s", flush=True)
+    after = scheduler_stats(shell)
+    waits, ticks, max_ticks, final_clock_hz = kernel_lock_stats(after)
+    if (not clock_hz or clock_hz != final_clock_hz or waits < initial_waits
+            or ticks < initial_ticks or max_ticks < initial_max or max_ticks > ticks):
+        raise RuntimeError(f"invalid SMP lock counters: {waits=}, {ticks=}, {max_ticks=}, {final_clock_hz=}")
+    waited = waits - initial_waits
+    print(f"{arch}: {waited} contended kernel lock acquisitions during stress, "
+          f"{(ticks - initial_ticks) / clock_hz:.3f}s cumulative wait, "
+          f"{1000 * max_ticks / clock_hz:.3f}ms maximum since boot", flush=True)
+    check_ready_wait(arch, before, after)
 
 
 def check_kernel_tests(shell):
@@ -339,6 +424,8 @@ def check_kernel_tests(shell):
 
 def select_boot(shell, qmp, arch, open_firmware=False, cpu_service=False):
     if open_firmware:
+        if arch == "ppc32":
+            return
         shell.read_until(re.compile(rb"direct console ready\r*\n"), 90, "Open Firmware console")
         shell.process.stdin.write(b"Z")
         shell.process.stdin.flush()
@@ -362,6 +449,7 @@ def check_panic(shell, qmp, arch, cpu_service, dump_image=None, open_firmware=Fa
         "riscv64": rb"RISC-V trap: scause=0x2 sepc=0x[0-9a-f]+ stval=0x[0-9a-f]+",
         "loongarch64": rb"LoongArch kernel fault: ecode=13 ESTAT=0x[0-9a-f]+ ERA=0x[0-9a-f]+ BADV=0x[0-9a-f]+",
         "mips64el": rb"MIPS kernel trap: cause=0x[0-9a-f]+ pc=0x[0-9a-f]+ address=0x[0-9a-f]+",
+        "ppc32": rb"PPC32 kernel exception 0x700: pc=0x[0-9a-f]+, msr=0x[0-9a-f]+, dar=0x[0-9a-f]+, dsisr=0x[0-9a-f]+",
         "power64": rb"POWER64 kernel exception 0x700: pc=0x[0-9a-f]+, msr=0x[0-9a-f]+, dar=0x[0-9a-f]+, dsisr=0x[0-9a-f]+",
         "sparc64": rb"SPARC64 kernel exception 0x10 pc=0x[0-9a-f]+ tstate=0x[0-9a-f]+ data=0x[0-9a-f]+",
     }[kernel_arch(arch)]
@@ -372,13 +460,14 @@ def check_panic(shell, qmp, arch, cpu_service, dump_image=None, open_firmware=Fa
     shell.read_until(re.compile(rb"Kernel backtrace .*\n\s*#0 0x[0-9a-f]+"), 5, "kernel backtrace")
     if dump_image:
         shell.read_until(re.compile(rb"Saved kernel memory dump\."), 180, "saved panic dump")
+    restart = rb"direct console ready" if open_firmware else MENU_MARKER
+    if arch == "ppc32":
+        restart = rb"Plan 9 Rust Open Firmware entry \(ppc32\)"
     if cpu_service:
         shell.read_until(re.compile(rb"CPU server: attempting reboot"), 5, "panic reboot decision")
-        restart = rb"direct console ready" if open_firmware else MENU_MARKER
         shell.read_until(re.compile(restart), 90, "boot console after reset")
     else:
         shell.read_until(re.compile(rb"System halted\."), 5, "panic halt decision")
-        restart = rb"direct console ready" if open_firmware else MENU_MARKER
         try:
             shell.read_until(re.compile(restart), 2, "unexpected terminal reset")
         except TimeoutError:
@@ -399,7 +488,7 @@ def check_panic(shell, qmp, arch, cpu_service, dump_image=None, open_firmware=Fa
 
 
 def check_of_dump_code(disk, segments, diagnostic, kernel_path, arch):
-    # Both Open Firmware kernels map their text at its physical address.
+    # The Open Firmware kernels map their text at its physical address.
     # Compare memory around the fault with the exact ELF used for the boot.
     match = re.search(rb"kernel exception [^\n]*?\bpc=0x([0-9a-f]+)", diagnostic)
     if match is None:
@@ -407,18 +496,23 @@ def check_of_dump_code(disk, segments, diagnostic, kernel_path, arch):
     pc = int(match[1], 16)
     start = pc & -32
     length = 32
+    elf32 = arch == "ppc32"
     with kernel_path.open("rb") as kernel:
         header = kernel.read(64)
-        if len(header) != 64 or header[:7] != b"\x7fELF\x02\x02\x01" \
+        if len(header) != 64 or header[:7] != b"\x7fELF" + bytes((1 if elf32 else 2, 2, 1)) \
                 or struct.unpack_from(">H", header, 18)[0] != MACHINES[arch]:
             raise RuntimeError("invalid Open Firmware kernel ELF")
-        table = struct.unpack_from(">Q", header, 32)[0]
-        stride, count = struct.unpack_from(">HH", header, 54)
-        if stride != 56:
+        table = struct.unpack_from(">I" if elf32 else ">Q", header, 28 if elf32 else 32)[0]
+        stride, count = struct.unpack_from(">HH", header, 42 if elf32 else 54)
+        if stride != (32 if elf32 else 56):
             raise RuntimeError("invalid Open Firmware kernel program header size")
         kernel.seek(table)
         for _ in range(count):
-            kind, flags, offset, va, pa, size, _, _ = struct.unpack(">II6Q", kernel.read(stride))
+            entry = kernel.read(stride)
+            if elf32:
+                kind, offset, va, pa, size, _, flags, _ = struct.unpack(">8I", entry)
+            else:
+                kind, flags, offset, va, pa, size, _, _ = struct.unpack(">II6Q", entry)
             if kind == 1 and flags & 1 and va <= start and start + length <= va + size:
                 kernel.seek(offset + start - va)
                 expected = kernel.read(length)
@@ -723,11 +817,7 @@ def check_rc_and_processes(shell):
     expect(b"/bin/aux/procsmoke", b"proc-smoke-ok")
     expect(b"/bin/aux/procsmoke errstr", b"errstr-smoke-ok")
     expect(b"/bin/aux/procsmoke pipe", b"pipe-smoke-ok")
-    output = expect(b"mkdir /tmp/pipe9p && /bin/aux/procsmoke pipe-mount", b"pipe-mount-ok")
-    if b"pipe-exec-ok /tmp/pipe9p/script" not in output:
-        raise RuntimeError(f"mounted interpreter did not run: {output!r}")
-    if b"pipe-exec-cancel-ok" not in output:
-        raise RuntimeError(f"interrupted mounted exec did not return: {output!r}")
+    check_pipe_mount(shell)
     shell.command(b"fn sigint { echo interrupt-note }; fn sigterm { echo term-note }")
     shell.command(b"{ while (! test -f /tmp/note-done) true; true } & p=$apid; echo stop > /proc/$p/ctl")
     output = expect(b"echo interrupt > /proc/$p/note && echo term > /proc/$p/notepg && "
@@ -771,6 +861,7 @@ def check_system_files(shell, arch):
         output = lines(command)
         if expected not in output:
             raise RuntimeError(f"{command!r}: expected {expected!r}, got {output!r}")
+        return output
 
     expect(b"pwd", b"/usr/root")
     for device in (b"console", b"cons", b"null", b"zero", b"sd", b"pipe"):
@@ -846,7 +937,9 @@ def check_system_files(shell, arch):
     expect(b"echo $user $home", b"glenda /usr/glenda")
     expect(b"echo $cputype $objtype", cputype + b" " + cputype)
     expect(b"pwd", b"/usr/glenda")
-    expect(b"/bin/aux/procsmoke network-budget", b"network-budget-ok")
+    output = expect(b"/bin/aux/procsmoke network-budget", b"network-budget-ok")
+    if b"network-socket-budget-ok" not in output:
+        raise RuntimeError(f"UID socket buffer budget did not run: {output!r}")
     expect(b"cat '#ec/smoke'", b"shared-config")
     expect(b"echo forbidden > '#ec/smoke'", b"rc: can't open > file")
     lines(b"echo 'login=glenda' > $home/lib/profile")
@@ -857,7 +950,8 @@ def check_system_files(shell, arch):
     check_help(shell.command(b"help"))
 
 
-def serve_9p(listener, factotum=False, disconnect=False, executables=None, version_offer=None, elf_fixture=None):
+def serve_9p(listener, factotum=False, disconnect=False, executables=None, version_offer=None, elf_fixture=None,
+             interp_fixtures=None):
     def string(value):
         return struct.pack("<H", len(value)) + value
 
@@ -910,6 +1004,9 @@ def serve_9p(listener, factotum=False, disconnect=False, executables=None, versi
     if elf_fixture is not None:
         files[b"libsys"] = elf_fixture
         modes[b"libsys"] = 0o755
+    if interp_fixtures:
+        files.update(interp_fixtures)
+        modes.update(dict.fromkeys(interp_fixtures, 0o755))
     full_mount = not (factotum or disconnect or executables is not None)
     fids = {}
     requests = []
@@ -1387,10 +1484,48 @@ def serve_9p(listener, factotum=False, disconnect=False, executables=None, versi
         raise RuntimeError(f"incomplete 9P exchange, live fids {fids}, requests {requests}")
 
 
+def check_pipe_mount(shell):
+    command = b"mkdir /tmp/pipe9p && /bin/aux/procsmoke pipe-mount"
+    output = shell.command(command, 45).partition(b"\n")[2].splitlines()
+    for expected in (b"pipe-mount-ok", b"pipe-exec-ok /tmp/pipe9p/script", b"pipe-exec-cancel-ok"):
+        if expected not in output:
+            raise RuntimeError(f"{command!r}: expected {expected!r}, got {output!r}")
+
+
+def check_elf_interpreter(shell):
+    expect_line(shell, b"/tmp/mnt9p/interp-main elf-auxv", b"elf-interpreter-smoke-ok")
+    expect_line(shell, b"cp /tmp/mnt9p/interp-main /tmp/interp-no-loader && chmod 755 /tmp/interp-no-loader "
+                b"&& @ { rfork n; unmount /tmp/mnt9p && { "
+                b"/tmp/interp-no-loader elf-auxv || echo elf-missing-interpreter-rejected } }",
+                b"elf-missing-interpreter-rejected")
+
+
+def check_elf_dynamic(shell, program):
+    expect_line(shell, program, b"elf-dynamic-smoke-ok")
+    expect_line(shell, b"mkdir /tmp/elf-lib && @ { rfork n; bind /tmp/elf-lib /lib && { "
+                + program + b" || echo elf-missing-library-rejected } }", b"elf-missing-library-rejected")
+    expect_line(shell, b"echo invalid > /tmp/elf-lib/libplan9sys.so.1; "
+                b"@ { rfork n; bind /tmp/elf-lib /lib && { "
+                + program + b" || echo elf-invalid-library-rejected } }", b"elf-invalid-library-rejected")
+    expect_line(shell, program, b"elf-dynamic-smoke-ok")
+
+
 def expect_line(shell, command, expected, timeout=25):
     output = shell.command(command, timeout).partition(b"\n")[2]
     if expected not in output.splitlines():
         raise RuntimeError(f"{command!r}: expected {expected!r}, got {output!r}")
+
+
+def check_network_waits_and_limits(shell):
+    expect_line(shell, b"/bin/aux/procsmoke network-pending", b"network-pending-ok")
+    shell.command(b"su glenda")
+    expect_line(shell, b"echo $user", b"glenda")
+    output = shell.command(b"/bin/aux/procsmoke network-budget").partition(b"\n")[2].splitlines()
+    markers = {b"network-socket-budget-ok", b"network-packet-budget-ok", b"network-budget-ok"}
+    if not markers.issubset(output):
+        raise RuntimeError(f"network budget checks incomplete: {output!r}")
+    shell.command(b"exit")
+    expect_line(shell, b"echo $user", b"root")
 
 
 def check_descriptor_device(shell):
@@ -1680,10 +1815,11 @@ def check_native_abi(shell, arch, upstream_echo=None, upstream_utilities=None, c
             version_peer.result(timeout=10)
 
 
-def check_9p_mount(shell, elf_fixture=None):
+def check_9p_mount(shell, elf_fixture=None, interp_fixtures=None):
     def expect(command, expected, timeout=25):
         expect_line(shell, command, expected, timeout)
 
+    check_network_waits_and_limits(shell)
     expect(b"mkdir /tmp/ns-source /tmp/ns-target /tmp/ns-parent; "
            b"echo ns-binds > /tmp/ns-source/proof; bind /tmp/ns-source /tmp/ns-parent; "
            b"printf '%s\\n' 'bind ''/tmp/ns-source'' /tmp/ns-target' 'cd /tmp/ns-target' > /tmp/ns-include; "
@@ -1715,11 +1851,15 @@ def check_9p_mount(shell, elf_fixture=None):
                b"session-reused")
         publish_tcp(shell, listen_local(listener), b"smoke9p")
         expect(b"chmod 600 /srv/smoke9p && ls -l /srv/smoke9p", b"-600 0 /srv/smoke9p")
-        peer = workers.submit(serve_9p, listener, elf_fixture=elf_fixture)
+        peer = workers.submit(serve_9p, listener, elf_fixture=elf_fixture, interp_fixtures=interp_fixtures)
         expect(b"mkdir /tmp/mnt9p; mount -cCk 'user=root' smoke9p /tmp/mnt9p test-tree && ls /tmp/mnt9p", b"/tmp/mnt9p/remote")
         if elf_fixture is not None:
             expect(b"mkdir /tmp/libsys-source /tmp/libsys-target && /tmp/mnt9p/libsys",
                    b"libsys-elf-smoke-ok")
+        if interp_fixtures and b"interp-main" in interp_fixtures:
+            check_elf_interpreter(shell)
+        if interp_fixtures and b"elf-dynamic" in interp_fixtures:
+            check_elf_dynamic(shell, b"/tmp/mnt9p/elf-dynamic")
         expect(b"/bin/aux/procsmoke mount-cache", b"mount-cache-ok")
         expect(b"/bin/aux/procsmoke mount-errors", b"mount-errors-ok")
         expect(b"mkdir /tmp/fallback9p; echo fallback > /tmp/fallback9p/walk-remote-miss; "
@@ -1753,6 +1893,7 @@ def check_9p_mount(shell, elf_fixture=None):
                b"mount-disconnect-ok")
         expect(b"unmount /tmp/drop9p && rm /srv/drop9p && echo drop-cleanup", b"drop-cleanup")
         peer.result(timeout=10)
+    expect(b"/bin/aux/procsmoke pipe-mux-budget", b"pipe-mux-budget-ok")
 
 
 def relay_factotum(listener, endpoint, log, service=b"factotum"):
@@ -2068,7 +2209,10 @@ def fossil_console(binaries, environment, disk, venti_address, log, *, open_flag
     commands = [f"fsys main config {disk}"]
     if venti_address:
         commands.append(f"fsys main venti {venti_address}")
-    commands.extend((f"fsys main open {open_flags} -c 1000", "uname root :root", f"listen tcp!127.0.0.1!{port}"))
+    # Give the recovery fixture an explicit retention period. The pinned
+    # Fossil's default lifetime can expire a fresh snapshot at its first sweep.
+    commands.extend((f"fsys main open {open_flags} -c 1000", "fsys main snaptime -t 1440",
+                     "uname root :root", f"listen tcp!127.0.0.1!{port}"))
     argv = ["setsid", "--ctty", binaries / "fossil/fossil", "-t"]
     for command in commands:
         argv.extend(("-c", command))
@@ -2126,6 +2270,83 @@ def fossil_read(program, image, path, log, address=None, command="cat"):
     return subprocess.check_output([program, image, *venti, command, path], stderr=log, timeout=30)
 
 
+def gate_fossil_reads(listener, port, log):
+    # Hold the first pair of read replies to make overlap and cancellation
+    # observable on the wire. All requests, including Tflush, reach Fossil.
+    with listener.accept()[0] as guest, socket.create_connection(("127.0.0.1", port), timeout=10) as fossil, \
+            selectors.DefaultSelector() as selector:
+        guest.settimeout(10)
+        selector.register(guest, selectors.EVENT_READ, (fossil, bytearray()))
+        selector.register(fossil, selectors.EVENT_READ, (guest, bytearray()))
+        reads = {}
+        replies = {}
+        attached = False
+        flush = None
+        flushed = False
+        retried = False
+        while events := selector.select(30):
+            for key, _ in events:
+                outgoing, buffered = key.data
+                data = key.fileobj.recv(65536)
+                if not data:
+                    if not (flushed and retried):
+                        raise RuntimeError("Fossil relay closed before the flush and retry completed")
+                    return
+                buffered.extend(data)
+                while len(buffered) >= 7:
+                    size, kind, tag = struct.unpack_from("<IBH", buffered)
+                    if not 7 <= size <= 1 << 20:
+                        raise RuntimeError(f"invalid Fossil relay frame size {size}")
+                    if len(buffered) < size:
+                        break
+                    frame = bytes(buffered[:size])
+                    del buffered[:size]
+                    if not attached:
+                        attached = key.fileobj is fossil and kind == 105
+                        outgoing.sendall(frame)
+                        continue
+                    if key.fileobj is guest:
+                        if kind == 116:
+                            fid, offset, count = struct.unpack_from("<IQI", frame, 7)
+                            if not flushed:
+                                if offset not in (0, 1) or count != 1 or offset in reads:
+                                    raise RuntimeError("unexpected concurrent Fossil read")
+                                reads[offset] = (tag, fid)
+                            elif (offset, count, fid) == (0, 1, reads[0][1]):
+                                retried = True
+                        elif kind == 108:
+                            old_tag, = struct.unpack_from("<H", frame, 7)
+                            if old_tag != reads[0][0] or reads[0][1] == reads[1][1] or len(replies) != 2:
+                                raise RuntimeError("Fossil flush did not target the withheld read on its own fid")
+                            flush = tag
+                    elif kind == 117 and not flushed:
+                        replies[tag] = frame
+                        if len(replies) == 2:
+                            outgoing.sendall(replies[reads[1][0]])
+                            log.write(b"Fossil relay observed two concurrent reads on distinct fids\n")
+                        continue
+                    elif kind == 109 and tag == flush:
+                        flushed = True
+                        log.write(b"Fossil acknowledged Tflush for the withheld read\n")
+                    outgoing.sendall(frame)
+        raise RuntimeError("timed out relaying concurrent Fossil reads")
+
+
+def check_fossil_concurrent_reads(shell, port, log):
+    service = b"fossil-io"
+    expect_line(shell, b"printf AB > /tmp/fossil/concurrent && mkdir /tmp/fossil-io && echo fossil-io-ready",
+                b"fossil-io-ready")
+    with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as workers:
+        publish_tcp(shell, listen_local(listener), service)
+        relay = workers.submit(gate_fossil_reads, listener, port, log)
+        try:
+            expect_line(shell, b"mount -k 'user=root' fossil-io /tmp/fossil-io && "
+                        b"/bin/aux/procsmoke external-mount-reads", b"external-9p-flush-ok", timeout=40)
+        finally:
+            shell.command(b"unmount /tmp/fossil-io; rm /srv/fossil-io; rmdir /tmp/fossil-io")
+        relay.result(timeout=35)
+
+
 def check_fossil_recovery(shell, binaries, environment, disk, venti_address, log, rust_fossil):
     with fossil_console(binaries, environment, disk, venti_address, log) as (port, console, _):
         publish_tcp(shell, port, b"fossil")
@@ -2144,12 +2365,17 @@ def check_fossil_recovery(shell, binaries, environment, disk, venti_address, log
                     b"chmod 600 /tmp/fossil/crash.snap && "
                     b"cmp /tmp/procsmoke.snap /tmp/fossil/crash.snap && echo crash-snapshot-copied",
                     b"crash-snapshot-copied", timeout=90)
+        expect_line(shell, b"ls /tmp/fossil", b"/tmp/fossil/crash.snap")
+        expect_line(shell, b"cmp /tmp/fossil/crash.snap /tmp/fossil/crash.snap && echo independent-fids",
+                    b"independent-fids", timeout=90)
+        check_fossil_concurrent_reads(shell, port, log)
         if rust_fossil:
             expect_line(shell, b"cp /tmp/procsmoke.snap /tmp/fossil/public.snap && "
                         b"chmod 644 /tmp/fossil/public.snap && echo fossil-public-copy", b"fossil-public-copy")
         console(b"fsys main sync", rb"main sync: wrote [0-9]+ blocks")
         console(b"fsys main snap -s /active -d /snapshot/smoke")
         expect_line(shell, b"mount -k 'user=root' fossil /tmp/snapshot main/snapshot && "
+                    b"~ `{cat /tmp/snapshot/smoke/version} before && "
                     b"cmp /tmp/procsmoke.snap /tmp/snapshot/smoke/crash.snap && "
                     b"unmount /tmp/snapshot && echo crash-snapshot-created", b"crash-snapshot-created", timeout=90)
         expect_line(shell, b"echo after > /tmp/fossil/version && cat /tmp/fossil/version", b"after")
@@ -3356,8 +3582,92 @@ def check_pseries_ethernet(shell):
             raise RuntimeError(f"{driver.decode()} TX/RX failed on pSeries: {output!r}")
 
 
+def measure_network(shell):
+    latency = shell.command(b"ip/ping -n 100 -i 10 10.0.2.2", 45)
+    samples = sorted(map(int, re.findall(rb"icmp_seq=\d+ time=(\d+) ms", latency)))
+    if len(samples) != 100:
+        raise RuntimeError(f"ICMP baseline received {len(samples)} of 100 replies")
+    print(f"IPv4 ICMP RTT on QEMU user networking (100 samples): "
+          f"p50 {samples[49]} ms, p95 {samples[94]} ms, p99 {samples[98]} ms", flush=True)
+
+    payload = b"p" * (2 << 20)
+
+    def send_payload(listener):
+        with listener.accept()[0] as peer, peer.makefile("rb") as stream:
+            peer.settimeout(25)
+            if stream.read(len(b"baseline")) != b"baseline":
+                raise RuntimeError("TCP baseline did not receive the guest request")
+            start = time.monotonic()
+            peer.sendall(payload)
+            peer.shutdown(socket.SHUT_WR)
+            return start
+
+    with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as workers:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(25)
+        transfer = workers.submit(send_payload, listener)
+        port = str(listener.getsockname()[1]).encode()
+        result = shell.command(b"netcat -m baseline 10.0.2.2 " + port + b" | wc -c", 45)
+        end = time.monotonic()
+        if not re.search(rb"(?m)^ *" + str(len(payload)).encode() + rb" *\r?$", result):
+            raise RuntimeError(f"TCP baseline byte count mismatch: {result!r}")
+        elapsed = end - transfer.result()
+    print(f"TCP host-to-guest receive (2 MiB, netcat | wc -c): {2 / elapsed:.2f} MiB/s", flush=True)
+
+
+def check_network_recovery(shell, qmp):
+    def usage():
+        output = shell.command(b"cat /net/ipifc/stats")
+        counters = re.findall(rb"(?m)^(?:Conversations|SocketBufferBytes): (\d+)$", output)
+        if len(counters) != 2:
+            raise RuntimeError(f"missing TCP resource counters: {output!r}")
+        return tuple(map(int, counters))
+
+    def wait_for(check, description):
+        deadline = time.monotonic() + 10
+        while not check():
+            if time.monotonic() >= deadline:
+                raise TimeoutError(description)
+            time.sleep(0.1)
+
+    wait_for_dhcp(shell)
+    initial = usage()
+    ping = b"ping -n 1 10.0.2.2"
+    with socket.socket() as listener:
+        port = str(listen_local(listener)).encode()
+        shell.command(b"netcat -m hold 10.0.2.2 " + port + b" > /tmp/held-tcp &")
+        with listener.accept()[0] as peer, peer.makefile("rb") as stream:
+            peer.settimeout(10)
+            if stream.read(4) != b"hold":
+                raise RuntimeError("slow TCP peer did not receive the guest request")
+            active = usage()
+            if active[0] != initial[0] + 1 or active[1] <= initial[1]:
+                raise RuntimeError(f"TCP socket reservation missing: {initial!r} to {active!r}")
+            qmp.call("set_link", name="net0", up=False)
+            start = time.monotonic()
+            try:
+                output = shell.command(ping)
+                if b"1 sent, 0 received" not in output:
+                    raise RuntimeError(f"QEMU link-down still delivered traffic: {output!r}")
+                expect_line(shell, b"/bin/aux/procsmoke network-pending", b"network-pending-ok")
+                expect_line(shell, b"wc -c </tmp/held-tcp", b"0")
+                print(f"QEMU link-down and independent loopback Note after {time.monotonic() - start:.2f} s")
+            finally:
+                qmp.call("set_link", name="net0", up=True)
+            wait_for(lambda: b"1 sent, 1 received" in shell.command(ping),
+                     "ICMP did not recover after QEMU link-up")
+            peer.sendall(b"slow-peer-resumed\n")
+            peer.shutdown(socket.SHUT_WR)
+            wait_for(lambda: b"slow-peer-resumed" in shell.command(b"cat /tmp/held-tcp").splitlines(),
+                     "existing TCP flow did not resume")
+    wait_for(lambda: usage() == initial, "TCP resource usage did not return to the initial level")
+    shell.command(b"rm /tmp/held-tcp")
+
+
 def check_network(shell, qmp):
     wait_for_dhcp(shell)
+    expect_line(shell, b"/bin/aux/procsmoke network-connect-cancel", b"network-connect-cancel-ok")
     check_9p_mount(shell)
     for command, expected in (
         (b"cat /net/ether0/addr", b"525400123456"),
@@ -3379,6 +3689,7 @@ def check_network(shell, qmp):
     output = shell.command(b"ping -q -i 20 -c 2 127.0.0.1")
     if b"2 sent, 2 received" not in output or b"reply from" in output:
         raise RuntimeError(f"repeated ping failed: {output!r}")
+    measure_network(shell)
 
     def echo(server, stream):
         if stream:
@@ -3697,7 +4008,39 @@ def check_wire_network(shell, peer, lock, esp_packets, raw_packets, udp_port):
     output = shell.read_prompt(25)
     if b"198.18.0.1 > 10.0.2.2 proto=253 ttl=63" not in output:
         raise RuntimeError(f"IPv4 forwarding failed: {output!r}")
+    check_transit_queue(shell, peer, lock, packet("10.0.2.199", b"unresolved next hop"))
     check_ipv6_forwarding(shell, peer, lock, raw_packets)
+
+
+def check_transit_queue(shell, peer, lock, frame):
+    def stats():
+        output = shell.command(b"cat /net/ipifc/stats").partition(b"\n")[2]
+        values = dict(re.findall(rb"(?m)^(Transit\w+): (\d+)\r?$", output))
+        if len(values) != 5:
+            raise RuntimeError(f"missing transit queue counters: {output!r}")
+        return {key: int(value) for key, value in values.items()}
+
+    before = stats()
+    for _ in range(96):
+        send_frame(peer, lock, frame)
+        time.sleep(0.015)
+    limits = stats()
+    if (limits[b"TransitRefused"] <= before[b"TransitRefused"]
+            or not 0 < limits[b"TransitPackets"] <= 32
+            or not 0 < limits[b"TransitBytes"] <= limits[b"TransitByteLimit"]
+            or limits[b"TransitByteLimit"] != 48000):
+        raise RuntimeError(f"transit queue did not apply its budget: {limits!r}")
+
+    deadline = time.monotonic() + 8
+    while True:
+        current = stats()
+        if current[b"TransitPackets"] == current[b"TransitBytes"] == 0:
+            if current[b"TransitExpired"] <= before[b"TransitExpired"]:
+                raise RuntimeError(f"transit queue drained without expiration: {current!r}")
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"transit queue did not release expired packets: {current!r}")
+        time.sleep(0.1)
 
 
 def forwarded_count(shell):
@@ -3862,7 +4205,7 @@ def check_ahci_storage(qemu, log, directory):
 
 
 def checkpoint_drive(arch, image, unit=0, logical_block_size=512):
-    if arch == "sparc64":
+    if arch in ("ppc32", "sparc64"):
         return ["-drive", f"if=ide,index={unit},file={image},format=raw,cache=writeback"]
     name = f"p9checkpoint{unit}"
     return ["-drive", f"if=none,id={name},file={image},format=raw,cache=writeback",
@@ -3870,7 +4213,32 @@ def checkpoint_drive(arch, image, unit=0, logical_block_size=512):
                        f"logical_block_size={logical_block_size},physical_block_size={logical_block_size}"]
 
 
-def check_filesystem_images(arch, qemu, log, directory):
+def seed_fat32_oem_names(image, source):
+    names = {
+        b"RESUME  TEX": b"R\x90SUM\x90  T\x90X",
+        b"NORD    DOC": b"N\x9dRD    DOC",
+    }
+    for name in names:
+        path = name[:8].strip().decode("ascii") + "." + name[8:].decode("ascii")
+        subprocess.run(["mcopy", "-i", image, source, "::/" + path], check=True)
+    # Write OEM short names directly so the fixture is independent of the host locale.
+    with image.open("r+b") as disk:
+        bpb = disk.read(512)
+        sector_size, cluster_sectors, reserved, fats = struct.unpack_from("<HBHB", bpb, 11)
+        fat_sectors, root = struct.unpack_from("<I4xI", bpb, 36)
+        root_offset = (reserved + fats * fat_sectors + (root - 2) * cluster_sectors) * sector_size
+        disk.seek(root_offset)
+        entries = disk.read(cluster_sectors * sector_size)
+        for offset in range(0, len(entries), 32):
+            replacement = names.pop(entries[offset:offset + 11], None)
+            if replacement is not None:
+                disk.seek(root_offset + offset)
+                disk.write(replacement)
+        if names:
+            raise RuntimeError(f"FAT32: short-name fixtures missing from root directory: {names!r}")
+
+
+def check_filesystem_images(arch, qemu, log, directory, fat32_stress_seconds=None):
     directory = Path(directory)
     source = directory / "source"
     nested = source / "nested"
@@ -3905,6 +4273,7 @@ def check_filesystem_images(arch, qemu, log, directory):
                 subprocess.run(["mkfs.fat", "-F", "32", image], check=True)
                 subprocess.run(["mmd", "-i", image, "::/nested"], check=True)
                 subprocess.run(["mcopy", "-i", image, nested / "message", "::/nested/"], check=True)
+                seed_fat32_oem_names(image, nested / "message")
             else:
                 subprocess.run(["mkfs.ntfs", "-F", "-Q", image], check=True)
                 # ntfscp cannot create directories. Use a distinct file at the root.
@@ -3927,6 +4296,8 @@ def check_filesystem_images(arch, qemu, log, directory):
                 expect_line(shell, b"mkdir /tmp/fs-image && bind " + device + b" /tmp/fs-image && echo bound", b"bound")
                 path = b"/tmp/fs-image/message" if kind == "ntfs" else b"/tmp/fs-image/nested/message"
                 expect_line(shell, b"cat " + path, b"filesystem-image-ok")
+                if kind == "fat32":
+                    expect_line(shell, "cat /tmp/fs-image/résumé.téx".encode(), b"filesystem-image-ok")
                 if kind in ("ext4", "ntfs") or kind.startswith("ufs"):
                     distributed = b"/tmp/fs-image/distributed" if kind == "ntfs" else b"/tmp/fs-image/nested/distributed"
                     expect_line(shell, b"/bin/aux/procsmoke fs-image-tail " + distributed,
@@ -3943,12 +4314,63 @@ def check_filesystem_images(arch, qemu, log, directory):
                 raise RuntimeError(f"{kind}: disk changed after a read-only mount")
         print(f"{arch}: {kind} lookup, data read and read-only image passed", flush=True)
         if kind == "fat32":
-            check_fat32_writes(arch, qemu, log, image)
+            check_fat32_writes(arch, qemu, log, image, fat32_stress_seconds)
+            check_fat32_code_pages(arch, qemu, log, image)
 
 
-def check_fat32_writes(arch, qemu, log, image):
+def check_fat32_code_pages(arch, qemu, log, image):
     command = qemu + checkpoint_drive(arch, image)
-    name = b"'/tmp/fs-image/nested/directory with a long name/Renamed file.bin'"
+    # Each boot gets a fresh mount cache, which fixes the code page per disk.
+    for code_page in ("cp852", "cp866"):
+        with selectors.DefaultSelector() as selector, subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT) as process:
+            try:
+                shell = SerialShell(process, selector, log)
+                shell.read_prompt(90)
+                units = sorted(set(re.findall(rb"/dev/sd/sd(\d+)", shell.command(b"ls /dev/sd"))))
+                if len(units) != 1:
+                    raise RuntimeError(f"FAT32: expected one data disk, found {units!r}")
+                device = b"'#fsd" + units[0] + b"," + code_page.encode() + b"'"
+                expect_line(shell, b"mkdir /tmp/fs-image && bind " + device +
+                            b" /tmp/fs-image && echo bound", b"bound")
+                short_name = b"N\x9dRD.DOC".decode(code_page).encode()
+                expect_line(shell, b"cat /tmp/fs-image/" + short_name, b"filesystem-image-ok")
+                expect_line(shell, b"! test -e /tmp/fs-image/n\xc3\xb8rd.doc && echo wrong-page-hidden",
+                            b"wrong-page-hidden")
+                expect_line(shell, b"unmount /tmp/fs-image && echo detached", b"detached")
+            finally:
+                process.kill()
+                process.wait()
+        print(f"{arch}: FAT32 {code_page.upper()} short-name lookup passed", flush=True)
+
+
+def check_fat32_stress(shell, arch, seconds):
+    expect_line(shell, b"mkdir /tmp/fs-image/from /tmp/fs-image/to && echo started", b"started")
+    expect_line(shell, b"fn fatwork { for(j in 1 2 3 4 5) { "
+                b"echo $j > /tmp/fs-image/from/w$1 || exit create; "
+                b"mv /tmp/fs-image/from/w$1 /tmp/fs-image/to/w$1 || exit move; "
+                b"x=`{cat /tmp/fs-image/to/w$1}; ~ $x $j || exit verify; "
+                b"rm /tmp/fs-image/to/w$1 || exit remove }; echo ok }; echo defined", b"defined")
+    start = time.monotonic()
+    rounds = 0
+    while time.monotonic() - start < seconds:
+        expect_line(shell, b"fatwork 0 & w0=$apid; fatwork 1 & w1=$apid; "
+                    b"fatwork 2 & w2=$apid; fatwork 3 & w3=$apid; "
+                    b"wait $w0 && wait $w1 && wait $w2 && wait $w3 && echo round-done", b"round-done", 90)
+        rounds += 1
+    expect_line(shell, b"ls /tmp/fs-image/from | wc -l", b"0")
+    expect_line(shell, b"ls /tmp/fs-image/to | wc -l", b"0")
+    expect_line(shell, b"rmdir /tmp/fs-image/from /tmp/fs-image/to && echo cleaned", b"cleaned")
+    print(f"{arch}: four FAT32 workers completed {rounds * 20} create/move/read/remove cycles "
+          f"in {time.monotonic() - start:.1f} seconds", flush=True)
+
+
+def check_fat32_writes(arch, qemu, log, image, stress_seconds=None):
+    command = qemu + checkpoint_drive(arch, image)
+    original = b"'/tmp/fs-image/nested/directory with a long name'"
+    moved = b"'/tmp/fs-image/moved long directory'"
+    name = b"'/tmp/fs-image/moved long directory/Renamed file.bin'"
     for reboot in (False, True):
         with selectors.DefaultSelector() as selector, subprocess.Popen(
                 command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -3960,7 +4382,10 @@ def check_fat32_writes(arch, qemu, log, image):
                 if len(units) != 1:
                     raise RuntimeError(f"FAT32: expected one writable disk, found {units!r}")
                 sd = b"sd" + units[0]
-                expect_line(shell, b"mkdir /tmp/fs-image && bind -c '#f" + sd + b",rw' /tmp/fs-image && echo bound", b"bound")
+                expect_line(shell, b"mkdir /tmp/fs-image && bind -c '#f" + sd + b",rw,cp850' /tmp/fs-image && echo bound", b"bound")
+                expect_line(shell, "cat /tmp/fs-image/nørd.doc".encode(), b"filesystem-image-ok")
+                expect_line(shell, b"! bind '#f" + sd + b",cp437' /tmp/fs-image && echo code-page-conflict",
+                            b"code-page-conflict")
                 if not reboot:
                     expect_line(shell, b"/bin/aux/procsmoke fat32-write /dev/sd/" + sd + b"/raw", b"fat32-write-ok", 90)
                     expect_line(shell, b"rm /tmp/fs-image/nested/scratch/out && "
@@ -3969,15 +4394,32 @@ def check_fat32_writes(arch, qemu, log, image):
                                 b"echo $i > /tmp/fs-image/nested/'long entry number '^$i }; "
                                 b"cat /tmp/fs-image/nested/'long entry number 12'", b"12", 90)
                     expect_line(shell, b"cp /bin/echo /tmp/fs-image/echo.elf && echo elf-copied", b"elf-copied", 90)
+                    expect_line(shell, b"echo moved-file-ok > /tmp/fs-image/nested/source; "
+                                b"! mv /tmp/fs-image/nested/source /tmp/fs-image/nested/message && "
+                                b"cat /tmp/fs-image/nested/source && cat /tmp/fs-image/nested/message",
+                                b"moved-file-ok")
+                    expect_line(shell, b"cat /tmp/fs-image/nested/message", b"filesystem-image-ok")
+                    expect_line(shell, b"! mv " + original + b" " + original + b"/cycle && echo cycle-rejected",
+                                b"cycle-rejected")
+                    expect_line(shell, b"mv /tmp/fs-image/nested/source /tmp/fs-image/'moved file' && "
+                                b"mv " + original + b" " + moved + b" && echo moved", b"moved")
+                expect_line(shell, b"! test -e " + original + b" && "
+                            b"! test -e /tmp/fs-image/nested/source && echo source-removed", b"source-removed")
+                expect_line(shell, b"cat /tmp/fs-image/'moved file'", b"moved-file-ok")
                 expect_line(shell, b"cat " + name, b"fat32-guest-write-ok")
                 expect_line(shell, b"! echo unsafe > " + name + b" && echo read-only", b"read-only")
                 expect_line(shell, b"/tmp/fs-image/echo.elf fat32-exec-ok", b"fat32-exec-ok")
                 expect_line(shell, b"cat /tmp/fs-image/nested/'long entry number 12'", b"12")
                 expect_line(shell, b"ls /tmp/fs-image/nested", b"/tmp/fs-image/nested/long entry number 12")
-                expect_line(shell, b"ls '/tmp/fs-image/nested/directory with a long name'", name[1:-1])
+                expect_line(shell, b"ls " + moved, name[1:-1])
+                if not reboot and stress_seconds is not None:
+                    check_fat32_stress(shell, arch, stress_seconds)
                 expect_line(shell, b"unmount /tmp/fs-image && echo detached", b"detached")
-                expect_line(shell, b"bind '#f" + sd + b",noexec' /tmp/fs-image && "
+                expect_line(shell, b"bind -c '#f" + sd + b",noexec' /tmp/fs-image && "
                             b"! /tmp/fs-image/echo.elf forbidden && echo execution-denied", b"execution-denied")
+                expect_line(shell, b"! mv /tmp/fs-image/'moved file' /tmp/fs-image/nested/denied && "
+                            b"cat /tmp/fs-image/'moved file'", b"moved-file-ok")
+                expect_line(shell, "cat /tmp/fs-image/nørd.doc".encode(), b"filesystem-image-ok")
                 expect_line(shell, b"cat " + name, b"fat32-guest-write-ok")
             finally:
                 process.kill()
@@ -3985,13 +4427,30 @@ def check_fat32_writes(arch, qemu, log, image):
         subprocess.run(["fsck.fat", "-n", image], check=True)
 
     contents = subprocess.check_output(["mtype", "-i", image,
-        "::/nested/directory with a long name/Renamed file.bin"])
+        "::/moved long directory/Renamed file.bin"])
     if contents != b"fat32-guest-write-ok\n":
         raise RuntimeError(f"FAT32: host could not read the guest's data: {contents!r}")
-    print(f"{arch}: FAT32 read, write, rename, permissions, ELF execution and reboot passed", flush=True)
+    moved_contents = subprocess.check_output(["mtype", "-i", image, "::/moved file"])
+    if moved_contents != b"moved-file-ok\n":
+        raise RuntimeError(f"FAT32: host could not read the moved file: {moved_contents!r}")
+    print(f"{arch}: FAT32 reads, writes, cross-directory moves, CP850, permissions, ELF execution and reboot passed", flush=True)
 
 
-def check_rootdisk(arch, qemu, log, directory):
+def check_rootdisk_workload(shell, ctl, memory_mib, rounds):
+    for round_number in range(1, rounds + 1):
+        expect_line(shell, b"/bin/aux/procsmoke pipe-mux-budget", b"pipe-mux-budget-ok", 60)
+        output = shell.command(f"/bin/aux/procsmoke init-recovery-pressure {memory_mib}".encode(), 120)
+        if (b"init-recovery-pressure-ok" not in output
+                or output.count(b"[init] PID 1 recovery lacks pages; retrying") < 2):
+            raise RuntimeError(f"root workload failed to recover PID 1 on round {round_number}: {output!r}")
+        expect_line(shell, b"/bin/aux/procsmoke ramfs-dependencies", b"ramfs-dependencies-ok", 60)
+        marker = f"root-workload-{round_number}".encode()
+        expect_line(shell, b"echo " + marker + b" > /usr/root/workload && echo rootsync > " + ctl +
+                    b" && cat /usr/root/workload", marker, 90)
+    return marker
+
+
+def check_rootdisk(arch, qemu, log, directory, workload_rounds=0):
     block = 4096
     size = 64 * 1024 * 1024
     image = Path(directory) / "root.img"
@@ -3999,6 +4458,8 @@ def check_rootdisk(arch, qemu, log, directory):
     command = qemu + checkpoint_drive(arch, image)
     latest_header = (1 + (size // block - 1) // 2) * block
     original_header = None
+    workload_marker = None
+    memory_mib = int(qemu[qemu.index("-m") + 1]) if workload_rounds else None
 
     def check_rescue(shell, boot):
         if b"[rootdisk] read-only rescue root" not in boot:
@@ -4052,6 +4513,11 @@ def check_rootdisk(arch, qemu, log, directory):
                     expect_line(shell, b"touch /usr/root/service.vol && chmod 600 /usr/root/service.vol && "
                                 b"/bin/aux/procsmoke ramfs-persistent /usr/root/service.vol",
                                 b"ramfs-persistent-ok", 45)
+                    if workload_rounds:
+                        workload_marker = check_rootdisk_workload(shell, ctl, memory_mib, workload_rounds)
+                        # Keep the two subsequent checkpoints in their usual slots.
+                        if workload_rounds % 2:
+                            expect_line(shell, b"echo rootsync > " + ctl + b" && echo synced", b"synced", 90)
                     expect_line(shell, b"cd /usr/root && echo previous > durable && chmod 600 durable && "
                                 b"ln -s durable durable-link && echo rootsync > " + ctl + b" && echo synced",
                                 b"synced", 90)
@@ -4077,6 +4543,8 @@ def check_rootdisk(arch, qemu, log, directory):
                     if current:
                         expect_line(shell, b"/bin/aux/procsmoke ramfs-persistent /usr/root/service.vol recovered",
                                     b"ramfs-persistent-ok", 45)
+                        if workload_marker is not None:
+                            expect_line(shell, b"cat /usr/root/workload", workload_marker)
                     expect_line(shell, b"cat /usr/root/durable", b"current" if current else b"previous")
                     expect_line(shell, b"ls -l /usr/root/durable", b"-600 " + (b"8" if current else b"9") + b" /usr/root/durable")
                     expect_line(shell, b"cat /usr/root/durable-link", b"current" if current else b"previous")
@@ -4121,7 +4589,7 @@ def check_rootdisk(arch, qemu, log, directory):
     if [digest(path) for path in images] != before:
         raise RuntimeError("a marked disk changed despite ambiguous root selection")
 
-    if arch == "sparc64":
+    if arch in ("ppc32", "sparc64"):
         return
     image = Path(directory) / "nvme4k.img"
     create_image(image, "root", size)
@@ -4151,7 +4619,7 @@ def check_rootdisk(arch, qemu, log, directory):
                 process.wait()
 
 
-def check_firmware_boot_info(qmp, path, address, length, ranges, rootfs, machine, seed):
+def check_firmware_boot_info(qmp, path, address, length, ranges, rootfs, machine, seed, loaded_kernel=None):
     qmp.call("pmemsave", val=address, size=length, filename=str(path))
     block = path.read_bytes()
     path.unlink()
@@ -4201,8 +4669,11 @@ def check_firmware_boot_info(qmp, path, address, length, ranges, rootfs, machine
             raise RuntimeError("invalid Sabre INTx route table size")
         if (0x00fff807, 0x00020001, 0x10) not in struct.iter_unpack(">III", routes):
             raise RuntimeError("missing firmware INTx route for direct E1000")
-    expected_memory = b"".join(struct.pack(">IIQQII", 24, 0, start, end - start, 7, 0)
-                               for start, end in ranges)
+    regions = [(start, end, 7) for start, end in ranges]
+    if loaded_kernel is not None:
+        regions.append((*loaded_kernel, 1))
+    expected_memory = b"".join(struct.pack(">IIQQII", 24, 0, start, end - start, kind, 0)
+                               for start, end, kind in sorted(regions))
     if memory != expected_memory or meminfo != struct.pack(">II", 0, sum(end - start for start, end in ranges) // 1024):
         raise RuntimeError("Open Firmware boot info memory map differs from reserved memory listing")
     if (archive != struct.pack(">II", *rootfs) + b"rootfs.cpio\0"
@@ -4213,7 +4684,8 @@ def check_firmware_boot_info(qmp, path, address, length, ranges, rootfs, machine
         raise RuntimeError("Open Firmware boot info init module is outside the initial rootfs")
     qmp.call("pmemsave", val=init_start, size=20, filename=str(path))
     header = path.read_bytes()
-    if header[:7] != b"\x7fELF\x02\x02\x01" or struct.unpack_from(">HH", header, 16) != (2, machine):
+    elf_class = 1 if machine == 20 else 2
+    if len(header) != 20 or header[:7] != bytes((0x7f, ord("E"), ord("L"), ord("F"), elf_class, 2, 1)) or struct.unpack_from(">HH", header, 16) != (2, machine):
         raise RuntimeError("Open Firmware init module does not point to the expected ELF image")
     if not has_seed:
         return None
@@ -4258,11 +4730,15 @@ def prepare_native_of_image(arch, scratch, qemu, upstream_echo=None):
         path = scratch / name
         path.write_bytes(image)
         path.chmod(0o755)
-    rootfs = scratch / "native-rootfs.cpio"
+    return append_of_rootfs(scratch, qemu, fixtures)
+
+
+def append_of_rootfs(scratch, qemu, files):
+    rootfs = scratch / "smoke-rootfs.cpio"
     index = qemu.index("-initrd") + 1
     shutil.copyfile(qemu[index], rootfs)
     subprocess.run(["cpio", "--quiet", "-A", "-o", "-H", "newc", "-F", rootfs], cwd=scratch,
-                   input="\n".join(fixtures) + "\n", text=True, check=True, timeout=15)
+                   input="\n".join(files) + "\n", text=True, check=True, timeout=15)
     return qemu[:index] + [str(rootfs)] + qemu[index + 1:]
 
 
@@ -4392,18 +4868,130 @@ def check_ia32_entry(shell):
                      "IA32 ring 3 syscall return and page faults")
 
 
+def check_guest_memory(arch, shell, configured):
+    boot = shell.read_prompt(90)
+    if b"[kstart] switching to user mode" not in boot:
+        raise RuntimeError("kernel did not start init")
+    discovered_match = re.search(rb"\[kernel\] discovered usable memory bytes=([0-9a-f]+)", boot)
+    if discovered_match is None:
+        raise RuntimeError("kernel did not report discovered usable memory")
+    discovered = int(discovered_match[1], 16)
+    # Account for firmware, boot modules and device reservations while
+    # catching address-width and mapping truncation.
+    overhead = 128 << 20
+    if not max(0, configured - overhead) <= discovered <= configured:
+        raise RuntimeError(f"kernel discovered {discovered} bytes for {configured} configured bytes")
+    match = re.search(rb"\[kernel\] frame pool count=[0-9a-f]+ free pages=([0-9a-f]+)", boot)
+    if match is None or not (pages := int(match[1], 16)):
+        raise RuntimeError("kernel has no free frame pool")
+    free = pages * (8192 if arch == "sparc64" else 4096)
+    if not max(0, discovered - overhead) <= free <= discovered:
+        raise RuntimeError(f"kernel registered {free} free bytes from {discovered} discovered bytes")
+    expect_line(shell, b"/bin/uname", b"Plan9 plan9rs 1.0 " + uname_arch(arch).encode())
+    if arch == "x86-compat":
+        expect_line(shell, b"echo $cputype", b"amd64")
+    expect_line(shell, b"/bin/aux/procsmoke segments", b"segments-smoke-ok")
+    print(f"{arch}: configured {configured >> 20} MiB, discovered {discovered >> 20} MiB, "
+          f"initial free frames {free >> 20} MiB")
+
+
+def check_frame_pressure(arch, shell, memory_mib):
+    allocated = []
+    command = f"/bin/aux/procsmoke frame-pressure {memory_mib}".encode()
+    for _ in range(2):
+        # Per-page TLB synchronization takes longer under multi-vCPU TCG.
+        output = shell.command(command, 480)
+        if not re.search(rb"(?m)^frame-pressure-mount-failure-ok$", output):
+            raise RuntimeError(f"frame pressure workload did not recover a failed attach: {output!r}")
+        match = re.search(rb"(?m)^frame-pressure-pages ([1-9][0-9]*)$", output)
+        if not match:
+            raise RuntimeError(f"frame pressure workload did not reach cleanup: {output!r}")
+        allocated.append(int(match[1]))
+    if allocated[0] != allocated[1]:
+        raise RuntimeError(f"pressure process exit did not reproduce the free frame capacity: {allocated}")
+    expect_line(shell, b"echo frame-pressure-recovered", b"frame-pressure-recovered")
+    print(f"{arch}: committed {allocated[0]} pages in each run, with fork and exec refusal, "
+          "failed 9P attach at exhaustion, successful attach and read with a 4 MiB frame reserve, and recovery on exit")
+
+
+def check_ppc32_entry(shell, qmp, memory_mib, scratch, kernel_test):
+    configured = qmp.call("query-memory-size-summary")["base-memory"]
+    expected = memory_mib << 20
+    if configured != expected:
+        raise RuntimeError(f"QEMU configured {configured} bytes instead of {memory_mib} MiB")
+    shell.read_until(re.compile(rb"Plan 9 Rust Open Firmware entry \(ppc32\)\r*\n"),
+                     45, "PPC32 Open Firmware entry")
+    output = shell.read_until(re.compile(rb"open-firmware ppc32: probe (?:passed|failed)\r*\n"),
+                              10, "PPC32 firmware probe result", include_match=True)
+    if b"open-firmware ppc32: probe passed" not in output:
+        raise RuntimeError("PPC32 firmware probe failed")
+    installed = re.search(rb"open-firmware ppc32: ([0-9]+) bytes installed", output)
+    available = re.search(rb"open-firmware ppc32: ([0-9]+) bytes firmware-available", output)
+    if installed is None or int(installed[1]) != expected:
+        raise RuntimeError(f"Open Firmware did not report {expected} bytes of installed memory")
+    if available is None or not 0 < int(available[1]) <= expected:
+        raise RuntimeError("Open Firmware did not report a valid amount of available memory")
+    if b"open-firmware ppc32: timer interrupt, user syscall, 4 KiB page permissions and non-executable data passed" not in output:
+        raise RuntimeError("PPC32 CPU and MMU checks did not pass")
+    module = re.search(rb"^open-firmware ppc32: rootfs\.cpio (0x[0-9a-f]+)\.\.(0x[0-9a-f]+), [1-9][0-9]* entries$", output, re.M)
+    handoff = re.search(rb"^open-firmware ppc32: boot info at physical (0x[0-9a-f]+), ([1-9][0-9]*) bytes$", output, re.M)
+    if module is None or handoff is None or b"validated boot/init at" not in output:
+        raise RuntimeError("PPC32 did not prepare the initial RAM root handoff")
+    rootfs = tuple(int(value, 16) for value in module.groups())
+    kernel = re.search(rb"^open-firmware ppc32: loaded kernel (0x[0-9a-f]+)\.\.(0x[0-9a-f]+)$", output, re.M)
+    if kernel is None:
+        raise RuntimeError("PPC32 did not report the claimed kernel range")
+    kernel_start, kernel_end = (int(value, 16) for value in kernel.groups())
+    address, length = int(handoff[1], 16), int(handoff[2])
+    ranges = [tuple(int(value, 16) for value in pair)
+              for pair in re.findall(rb"^  (0x[0-9a-f]+)\.\.(0x[0-9a-f]+)$", output, re.M)]
+    if address % 8 or length % 8 or not 16 <= length <= 64 * 1024 or not (
+            0x01000000 <= address < address + length <= rootfs[0] < rootfs[1] <= configured):
+        raise RuntimeError("invalid PPC32 handoff or RAM root range")
+    reserved_end = (rootfs[1] + 4095) & -4096
+    if not reserved_end <= kernel_start < kernel_end <= configured or (kernel_start | kernel_end) % 4096:
+        raise RuntimeError("invalid PPC32 loaded kernel range")
+    if not ranges or any(
+            start >= end or start % 4096 or end % 4096 or end > configured
+            or (start < address + length and 0x01000000 < end)
+            or (start < reserved_end and (rootfs[0] & -4096) < end)
+            or (start < kernel_end and kernel_start < end)
+            for start, end in ranges) or any(left[1] > right[0] for left, right in zip(ranges, ranges[1:])):
+        raise RuntimeError("PPC32 usable RAM overlaps the loader, archive, kernel or another range")
+    check_firmware_boot_info(qmp, scratch / "boot-info.bin", address, length, ranges, rootfs, 20, None,
+                             (kernel_start, kernel_end))
+    print(f"ppc32: {configured >> 20} MiB installed, {int(available[1])} bytes firmware-available")
+    if kernel_test:
+        check_kernel_tests(shell)
+        return
+    check_guest_memory("ppc32", shell, configured)
+    expect_line(shell, b"echo $cputype $objtype", b"ppc32 ppc32")
+    expect_line(shell, b"cat '#ec/cputype'", b"ppc32")
+    scheduler_before = scheduler_stats(shell)
+    expect_line(shell, b"/bin/aux/procsmoke clock", b"clock-smoke-ok")
+    expect_line(shell, b"/bin/aux/procsmoke ppc32", b"ppc32 process checks passed", timeout=45)
+    expect_line(shell, b"echo ppc32-ram-root > /tmp/ofboot; cat /tmp/ofboot", b"ppc32-ram-root")
+    expect_line(shell, b"seq 1 300 | wc -l", b"300")
+    check_ready_wait("ppc32", scheduler_before, scheduler_stats(shell))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--network", action="store_true")
+    parser.add_argument("--network-recovery", action="store_true")
     parser.add_argument("--open-firmware", action="store_true")
     parser.add_argument("--firmware-seed", action="store_true")
     parser.add_argument("--mount", action="store_true")
     parser.add_argument("--elf-abi-fixture", type=Path)
+    parser.add_argument("--elf-dynamic-fixture", type=Path)
+    parser.add_argument("--elf-interpreter-fixture", type=Path, nargs=2, metavar=("PROGRAM", "INTERPRETER"))
     parser.add_argument("--native-abi", action="store_true")
     parser.add_argument("--native-plan9-echo", type=Path)
     parser.add_argument("--native-plan9-utilities", type=Path)
     parser.add_argument("--kernel-test", action="store_true")
     parser.add_argument("--init-recovery", action="store_true")
+    parser.add_argument("--memory-mib", type=int)
+    parser.add_argument("--frame-pressure", action="store_true")
     parser.add_argument("--panic", action="store_true")
     parser.add_argument("--dump-kernel", type=Path, help="kernel ELF used by an Open Firmware dump test")
     parser.add_argument("--dump", action="store_true")
@@ -4421,7 +5009,9 @@ def main():
     parser.add_argument("--acid")
     parser.add_argument("--native-acid-iso", type=Path)
     parser.add_argument("--rootdisk", action="store_true")
+    parser.add_argument("--rootdisk-workload-rounds", type=int, default=0)
     parser.add_argument("--filesystem-images", action="store_true")
+    parser.add_argument("--fat32-stress-seconds", type=int)
     parser.add_argument("--ahci-storage", action="store_true")
     parser.add_argument("--smp-stress-seconds", type=int)
     parser.add_argument("--plan9port")
@@ -4437,22 +5027,47 @@ def main():
     args = parser.parse_args()
     if args.elf_abi_fixture and (not args.mount or not args.elf_abi_fixture.is_file()):
         parser.error("--elf-abi-fixture requires --mount and a local ELF test program")
+    if args.elf_dynamic_fixture and (not args.mount or not args.elf_dynamic_fixture.is_file()):
+        parser.error("--elf-dynamic-fixture requires --mount and a local ELF test program")
+    if args.elf_interpreter_fixture and (not args.mount or not all(path.is_file() for path in args.elf_interpreter_fixture)):
+        parser.error("--elf-interpreter-fixture requires --mount and two local ELF test programs")
     if args.arch in ("x86-native", "i386", "i486", "i586", "i686"):
         args.arch = "x86"
-    if args.open_firmware and args.arch not in ("sparc64", "power64"):
-        parser.error("--open-firmware requires sparc64 or power64")
+    if args.network_recovery and (args.network or args.memory_mib is not None
+                                  or args.arch not in ("x86", "x86_64", "x86-compat", "aarch64", "riscv64",
+                                                       "loongarch64", "mips64el", "power64", "sparc64")):
+        parser.error("--network-recovery requires a supported network guest and runs separately")
+    if args.memory_mib is not None:
+        if args.memory_mib <= 0:
+            parser.error("--memory-mib must be a positive integer")
+        if args.arch not in ("x86", "x86-probe", "ppc32") and args.memory_mib < 512:
+            parser.error("64-bit guests require at least 512 MiB of RAM")
+    if args.arch == "ppc32" and (not args.open_firmware or args.memory_mib is None
+                                or not 256 <= args.memory_mib <= 1024):
+        parser.error("ppc32 requires --open-firmware and --memory-mib between 256 and 1024")
+    if args.frame_pressure:
+        pressure_memory = 256 if args.arch == "ppc32" else 512
+        if args.arch in ("x86", "x86-probe") or args.memory_mib != pressure_memory:
+            parser.error("--frame-pressure requires a 64-bit guest at 512 MiB or ppc32 at 256 MiB")
+    if args.fat32_stress_seconds is not None and (not args.filesystem_images or args.fat32_stress_seconds < 1):
+        parser.error("--fat32-stress-seconds requires --filesystem-images and a positive duration")
+    if args.open_firmware and args.arch not in ("sparc64", "power64", "ppc32"):
+        parser.error("--open-firmware requires sparc64, power64 or ppc32")
     if args.firmware_seed and not (args.open_firmware and args.arch == "sparc64"):
         parser.error("--firmware-seed requires SPARC64 OpenBIOS")
     service_test = args.aan or args.tls_service
     open_firmware_platform = args.open_firmware and not (
         args.kernel_test or args.init_recovery or args.panic or args.dump or args.rootdisk
-        or args.mount or args.network or args.filesystem_images or service_test)
+        or args.mount or args.network or args.network_recovery or args.plan9port or args.filesystem_images
+        or args.memory_mib is not None or service_test)
     if args.open_firmware and args.dump and args.cpu_service:
         parser.error("Open Firmware panic reboot requires --panic")
+    if args.rootdisk_workload_rounds and (not args.rootdisk or args.rootdisk_workload_rounds < 0):
+        parser.error("--rootdisk-workload-rounds requires --rootdisk and a positive round count")
     open_firmware_baseline = open_firmware_platform and not (args.passwords or args.xhci)
     if args.smp_stress_seconds is not None and (
-            args.arch not in ("x86_64", "mips64el") or args.smp_stress_seconds < 1):
-        parser.error("--smp-stress-seconds requires x86_64 or mips64el and a positive duration")
+            args.arch not in ("x86_64", "aarch64", "mips64el") or args.smp_stress_seconds < 1):
+        parser.error("--smp-stress-seconds requires x86_64, aarch64 or mips64el and a positive duration")
     if args.acid and kernel_arch(args.arch) != "x86_64":
         parser.error("--acid requires the x86_64 guest")
     if args.virtio_rng and (not (args.passwords or args.tls_service) or args.firmware_seed or args.arch not in (
@@ -4525,15 +5140,36 @@ def main():
                 socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock, \
                 ThreadPoolExecutor(max_workers=1) as workers:
             if args.rootdisk:
-                check_rootdisk(args.arch, qemu, log, tmp)
+                check_rootdisk(args.arch, qemu, log, tmp, args.rootdisk_workload_rounds)
             elif args.filesystem_images:
-                check_filesystem_images(args.arch, qemu, log, tmp)
+                check_filesystem_images(args.arch, qemu, log, tmp, args.fat32_stress_seconds)
             elif args.ahci_storage:
                 check_ahci_storage(qemu, log, tmp)
             else:
                 qmp_path = Path(tmp) / "qmp"
                 if args.open_firmware and args.native_abi:
                     qemu = prepare_native_of_image(args.arch, Path(tmp), qemu, args.native_plan9_echo)
+                if args.arch == "ppc32" and (args.elf_abi_fixture or args.elf_interpreter_fixture or args.elf_dynamic_fixture):
+                    files = []
+                    if args.elf_abi_fixture:
+                        files.append("elf-abi-smoke")
+                        fixture = qmp_path.parent / files[-1]
+                        shutil.copyfile(args.elf_abi_fixture, fixture)
+                        fixture.chmod(0o755)
+                    if args.elf_dynamic_fixture:
+                        files.append("elf-dynamic-smoke")
+                        fixture = qmp_path.parent / files[-1]
+                        shutil.copyfile(args.elf_dynamic_fixture, fixture)
+                        fixture.chmod(0o755)
+                    if args.elf_interpreter_fixture:
+                        qmp_path.with_name("elf-interpreter").mkdir()
+                        files.append("elf-interpreter")
+                        for source, name in zip(args.elf_interpreter_fixture, ("interp-main", "ld-plan9-smoke")):
+                            files.append(f"elf-interpreter/{name}")
+                            fixture = qmp_path.parent / files[-1]
+                            shutil.copyfile(source, fixture)
+                            fixture.chmod(0o755)
+                    qemu = append_of_rootfs(qmp_path.parent, qemu, files)
                 if open_firmware_platform and args.arch == "sparc64":
                     qemu += [
                         "-netdev", "user,id=sabre0", "-device",
@@ -4559,8 +5195,8 @@ def main():
                 dump_image = Path(tmp) / "dump.img" if args.dump else None
                 if dump_image:
                     create_image(dump_image, "dump", 2 * int(qemu[qemu.index("-m") + 1]) << 20)
-                    if args.arch == "sparc64":
-                        qemu += ["-drive", f"if=ide,index=0,file={dump_image},format=raw,cache=writeback"]
+                    if args.arch in ("ppc32", "sparc64"):
+                        qemu += checkpoint_drive(args.arch, dump_image)
                     else:
                         qemu += ["-drive", f"if=none,id=p9dump,file={dump_image},format=raw,cache=writeback",
                                  "-device", "nvme,drive=p9dump,serial=plan9-dump"]
@@ -4613,22 +5249,30 @@ def main():
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(f"{args.arch}: {error}; see {args.log}", file=sys.stderr)
         return 1
-    checks = ("IA32 UEFI handoff, paging, PIT, ring 3 syscall return and page protection" if args.arch == "x86-probe" else
+    checks = (("local 9P over pipe and user crash snapshot"
+               + (", static ELF32 C ABI" if args.elf_abi_fixture else "")
+               + (", and ELF32 interpreter execution" if args.elf_interpreter_fixture else ""))
+              if args.arch == "ppc32" and args.mount else
+              "PID 1 recovery, survival of the existing login, and shell respawn" if args.init_recovery else
+              "freestanding kernel tests" if args.kernel_test else
+              "panic diagnostics, physical memory dump and dump preservation" if args.dump else
+              "formatted panic, kernel backtrace and reboot" if args.panic and args.cpu_service else
+              "formatted panic, kernel backtrace and halt" if args.panic else
+              "block I/O stress, local root sync, abrupt shutdown recovery and corrupt checkpoint fallback" if args.rootdisk else
+              "page-frame exhaustion, fork/exec refusal, 9P and exit recovery" if args.frame_pressure else
+              "Open Firmware handoff, page protection, shared kernel memory, init, rc, clock, segments, user process checks and shell I/O" if args.arch == "ppc32" else
+              "IA32 UEFI handoff, paging, PIT, ring 3 syscall return and page protection" if args.arch == "x86-probe" else
               "local password provisioning, verification and unprivileged change" if args.passwords else
               "two xHCI controllers, DMA, boot HID, multi-LUN USB disk I/O, FTDI duplex serial and nested hub hotplug" if args.xhci else
               "Open Firmware boot, project ELF and native Plan 9 a.out" if args.open_firmware and args.native_abi else
+              "QEMU link restoration, slow TCP flow and socket reclamation" if args.network_recovery else
               "9P mounts and cancellation, DHCP, IPv4/IPv6 ICMP, TCP/UDP echo and listeners, UDP headers, DNS/CS, GRE, RUDP, ESP, ARP, ipmux, capture, dual-stack forwarding and traceroute" if args.network else
               "Open Firmware handoff, shared kernel, init, rc, shell I/O and process regression" if open_firmware_baseline else
               "9P mount, authentication, fid lifetime, reply multiplexing, cancellation and disconnect" if args.mount else
               "native a.out loading, system calls, notes, fork and exec" if args.native_abi else
-              "freestanding kernel tests" if args.kernel_test else
-              "panic diagnostics, physical memory dump and dump preservation" if args.dump else
-              "PID 1 recovery, survival of the existing login, and shell respawn" if args.init_recovery else
-              "formatted panic, kernel backtrace and reboot" if args.panic and args.cpu_service else
-              "formatted panic, kernel backtrace and halt" if args.panic else
+              f"{args.memory_mib} MiB QEMU memory, frame-pool initialization and guest shell" if args.memory_mib is not None else
               "rc differential tests" if args.rc_reference else
               "plan9port acid reads crash registers, stack memory and function bounds" if args.acid else
-              "block I/O stress, local root sync, abrupt shutdown recovery and corrupt checkpoint fallback" if args.rootdisk else
               "EXT4, NTFS, FAT32 and UFS image interoperability" if args.filesystem_images else
               "AHCI block I/O stress across three disks and two controllers" if args.ahci_storage else
               "CPU boot and site startup" if args.cpu_service else
@@ -4685,20 +5329,56 @@ def run_qemu(args, qemu, qmp_path, peer, guest, workers, log, selector, sock, en
             connect_qmp(sock, qmp_path, process)
             qmp = Qmp(sock)
             with qmp.stream:
-                if args.kernel_test:
+                if args.arch == "ppc32" and (args.panic or args.dump):
+                    check_panic(shell, qmp, args.arch, args.cpu_service, dump_image, open_firmware=True)
+                elif args.arch == "ppc32":
+                    check_ppc32_entry(shell, qmp, args.memory_mib, qmp_path.parent, args.kernel_test)
+                    if args.frame_pressure:
+                        check_frame_pressure(args.arch, shell, args.memory_mib)
+                    if args.mount:
+                        check_network_waits_and_limits(shell)
+                        if args.elf_abi_fixture:
+                            expect_line(shell, b"mkdir /tmp/libsys-source /tmp/libsys-target && /elf-abi-smoke",
+                                        b"libsys-elf-smoke-ok")
+                        if args.elf_interpreter_fixture:
+                            expect_line(shell, b"mkdir /tmp/mnt9p && bind /elf-interpreter /tmp/mnt9p && echo elf-bound",
+                                        b"elf-bound")
+                            check_elf_interpreter(shell)
+                        if args.elf_dynamic_fixture:
+                            check_elf_dynamic(shell, b"/elf-dynamic-smoke")
+                        check_pipe_mount(shell)
+                        for check in (b"private-exportfs-mount", b"ramfs-mount", b"pipe-mux-budget"):
+                            expect_line(shell, b"/bin/aux/procsmoke " + check, check + b"-ok", timeout=45)
+                        expect_line(shell, b"/bin/aux/procsmoke crash-snapshot && rm /tmp/procsmoke.snap",
+                                    b"crash snapshot verified", timeout=45)
+                    if args.init_recovery:
+                        check_init_recovery(shell, args.arch, qmp)
+                elif args.memory_mib is not None:
+                    configured = qmp.call("query-memory-size-summary")["base-memory"]
+                    if configured != args.memory_mib << 20:
+                        raise RuntimeError(f"QEMU configured {configured} bytes instead of {args.memory_mib} MiB")
+                    select_boot(shell, qmp, args.arch, args.open_firmware)
+                    check_guest_memory(args.arch, shell, configured)
+                    if args.frame_pressure:
+                        check_frame_pressure(args.arch, shell, args.memory_mib)
+                elif args.kernel_test:
                     select_boot(shell, qmp, args.arch, args.open_firmware)
                     check_kernel_tests(shell)
                 elif args.init_recovery:
                     select_boot(shell, qmp, args.arch, args.open_firmware)
-                    shell.read_prompt(90)
-                    check_init_recovery(shell)
+                    boot = shell.read_prompt(90)
+                    check_init_recovery(shell, args.arch, qmp, boot)
                 elif args.network:
                     boot = shell.read_prompt(90)
                     if args.firmware_seed is not None and b"[kernel] firmware RNG initialized" not in boot:
                         raise RuntimeError("kernel did not initialize the Open Firmware RNG seed")
                     udp_port = check_network(shell, qmp)
                     check_wire_network(shell, peer, lock, esp_packets, raw_packets, udp_port)
-                elif args.open_firmware and not (args.panic or args.dump or args.mount or args.passwords or args.xhci or args.aan or args.tls_service):
+                elif args.network_recovery:
+                    shell.read_prompt(90)
+                    check_network_recovery(shell, qmp)
+                elif args.open_firmware and not (args.panic or args.dump or args.mount or args.passwords
+                                                 or args.xhci or args.aan or args.tls_service or args.plan9port):
                     check_open_firmware(args.arch, shell, qmp, qmp_path.parent, args.native_abi,
                                         args.native_plan9_echo is not None, args.firmware_seed)
                 elif args.arch == "x86-probe":
@@ -4708,7 +5388,17 @@ def run_qemu(args, qemu, qmp_path, peer, guest, workers, log, selector, sock, en
                 elif args.mount:
                     shell.read_prompt(90)
                     wait_for_dhcp(shell)
-                    check_9p_mount(shell, args.elf_abi_fixture.read_bytes() if args.elf_abi_fixture else None)
+                    static_fixture = args.elf_abi_fixture.read_bytes() if args.elf_abi_fixture else None
+                    interpreter_fixtures = None
+                    if args.elf_interpreter_fixture:
+                        program, interpreter = args.elf_interpreter_fixture
+                        interpreter_fixtures = {b"interp-main": program.read_bytes(),
+                                                b"ld-plan9-smoke": interpreter.read_bytes()}
+                    if args.elf_dynamic_fixture:
+                        if interpreter_fixtures is None:
+                            interpreter_fixtures = {}
+                        interpreter_fixtures[b"elf-dynamic"] = args.elf_dynamic_fixture.read_bytes()
+                    check_9p_mount(shell, static_fixture, interpreter_fixtures)
                 elif args.native_abi:
                     boot = shell.read_prompt(90)
                     cpus = check_amd64_smp(shell, qmp, boot) if kernel_arch(args.arch) == "x86_64" else 1

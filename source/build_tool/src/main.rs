@@ -24,7 +24,7 @@ const OPEN_FIRMWARE_COMMANDS: &[&str] = &[
     "cat", "echo", "grep", "head", "mkdir", "pwd", "seq", "sleep", "test", "touch", "uname", "wc", "whoami",
     "chmod", "chown", "ls", "printf", "rm", "true", "netcat", "snoopy",
     "group", "passwd", "su", "useradd", "usermod", "newns", "login", "rconnect", "rcpu", "aan",
-    "mount", "bind", "unmount", "cp", "env", "ln", "mv", "ps", "rmdir",
+    "mount", "bind", "unmount", "cmp", "cp", "env", "ln", "mv", "ps", "rmdir", "snap",
 ];
 
 /// Build command options (applied globally)
@@ -33,7 +33,7 @@ struct BuildOpts {
     /// Boot target (i386, i486, i586, and i686 are aliases for x86)
     #[arg(
         short, long, default_value = "x86_64",
-        value_parser = ["x86", "x86-native", "x86-compat", "x86-probe", "x86_64", "aarch64", "riscv64", "loongarch64", "mips64el", "sparc64", "power64", "i386", "i486", "i586", "i686"]
+        value_parser = ["x86", "x86-native", "x86-compat", "x86-probe", "x86_64", "aarch64", "riscv64", "loongarch64", "mips64el", "sparc64", "power64", "ppc32", "i386", "i486", "i586", "i686"]
     )]
     arch: String,
 
@@ -52,7 +52,7 @@ enum Commands {
     Init(#[allow(dead_code)] BuildOpts),
     /// Build the UEFI boot loader (replaces GRUB)
     Bootloader(#[allow(dead_code)] BuildOpts),
-    /// Build the SPARC64 or POWER64 Open Firmware entry ELF
+    /// Build the SPARC64, POWER64 or PPC32 Open Firmware entry ELF
     Ofboot,
     /// Build the EFI System Partition
     Esp(#[allow(dead_code)] BuildOpts),
@@ -91,6 +91,16 @@ struct Args {
 fn main() -> Result<()> {
     let args = Args::parse();
 
+    if args.opts.arch == "ppc32"
+        && !matches!(
+            args.command,
+            Commands::Ofboot | Commands::KernelTestOfboot | Commands::ElfAbiFixture
+                | Commands::CSdk | Commands::Clean | Commands::CheckAll
+        )
+    {
+        anyhow::bail!("Use ofboot for the PPC32 Mac mini G4 image or c-sdk for the PowerPC ELF32 C SDK");
+    }
+
     // Find project root (parent of source/)
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let source_dir = manifest_dir.parent().unwrap();
@@ -125,7 +135,6 @@ fn main() -> Result<()> {
         Commands::Rootfs(_) => build.build_rootfs(),
         Commands::Iso(_) => build.build_iso(false),
         Commands::KernelTestIso => {
-            anyhow::ensure!(build.arch != "x86-compat", "use ARCH=x86 or ARCH=x86_64 for kernel tests");
             anyhow::ensure!(opts.build_dir.is_some(), "kernel-test-iso requires a separate --build-dir");
             build.build_iso(true)
         }
@@ -433,8 +442,9 @@ impl Builder {
             "mips64el-plan9",
         ];
         let mut failures: Vec<String> = Vec::new();
-        for triple in triples.into_iter().chain(["powerpc64-plan9", "sparc64-plan9"]) {
-            let open_firmware = matches!(triple, "powerpc64-plan9" | "sparc64-plan9");
+        let firmware_triples = ["powerpc-plan9", "powerpc64-plan9", "sparc64-plan9"];
+        for triple in triples.into_iter().chain(firmware_triples) {
+            let open_firmware = firmware_triples.contains(&triple);
             let mut commands = vec!["-p", "plan9-cmd"];
             let mut init = vec!["-p", "plan9-init"];
             if open_firmware {
@@ -470,16 +480,19 @@ impl Builder {
                 }
             }
         }
-        let triple = "i686-unknown-uefi";
-        println!("[CHECK] {} (IA32 boot loader)", triple);
-        let status = self.cargo(triple, "check")
-            .args(["-p", "plan9-uefiboot", "--manifest-path"])
-            .arg(self.source_dir.join("Cargo.toml"))
-            .arg("--release")
-            .status()
-            .with_context(|| format!("cargo check for {}", triple))?;
-        if !status.success() {
-            failures.push(triple.to_string());
+        for (triple, name, package) in [
+            ("i686-unknown-uefi", "IA32 boot loader", "plan9-uefiboot"),
+            ("powerpc-plan9", "Open Firmware entry", "plan9-ofboot"),
+        ] {
+            println!("[CHECK] {triple} ({name})");
+            let status = self.cargo(triple, "check")
+                .current_dir(&self.source_dir)
+                .args(["-p", package, "--release"])
+                .status()
+                .with_context(|| format!("cargo check for {triple} ({name})"))?;
+            if !status.success() {
+                failures.push(format!("{triple} ({name})"));
+            }
         }
         if !failures.is_empty() {
             anyhow::bail!("cargo check failed for: {}", failures.join(", "));
@@ -685,6 +698,9 @@ impl Builder {
         if std::env::var_os("PLAN9_PANIC_SMOKE").is_some_and(|value| value == "1") {
             cmd.args(["--features", "panic-smoke"]);
         }
+        if std::env::var_os("PLAN9_INIT_RECOVERY_HEAP_FAULT").is_some_and(|value| value == "1") {
+            cmd.args(["--features", "init-recovery-heap-fault"]);
+        }
         if ia32_to_amd64 {
             cmd.args(["--bin", "plan9_kernel", "--target-dir"])
                 .arg(self.target_dir.join("ia32-uefi"))
@@ -724,6 +740,9 @@ impl Builder {
         if open_firmware {
             command.args(["-C", "strip=debuginfo"]);
         }
+        if self.arch == "x86-compat" {
+            command.args(["-C", "link-arg=--defsym=KERNEL_PHYS_BASE=0x04000000"]);
+        }
         let status = command.status()
             .context("Failed to compile the kernel test executable")?;
         anyhow::ensure!(status.success(), "kernel test build failed");
@@ -735,6 +754,7 @@ impl Builder {
         match self.arch.as_str() {
             "sparc64" => "sparc64-plan9",
             "power64" => "powerpc64-plan9",
+            "ppc32" => "powerpc-plan9",
             _ => self.kernel_triple(),
         }
     }
@@ -742,24 +762,25 @@ impl Builder {
     fn build_elf_abi_fixture(&self) -> Result<()> {
         let target = self.user_triple();
         let relocation = match self.arch.as_str() {
-            "x86" | "sparc64" | "power64" => "static",
+        "x86" | "sparc64" | "power64" | "ppc32" => "static",
             _ => "pic",
         };
         let fixture = self.source_dir.join("tests/elf-abi");
         let target_dir = self.target_dir.join("elf-abi");
         self.build_c_sdk()?;
-        let status = self.cargo(target, "rustc")
-            .current_dir(fixture)
-            .env("PLAN9_C_SDK", self.build_dir.join("c-sdk"))
-            .env("PLAN9_SDK_LINKER", self.rust_lld()?)
-            .arg("--target-dir").arg(&target_dir)
-            .args(["--release", "--", "-C", "strip=debuginfo", "-C", "linker=rust-lld"])
-            .arg("-C").arg(format!("relocation-model={relocation}"))
-            .status().context("Failed to build the independent ELF ABI fixture")?;
-        anyhow::ensure!(status.success(), "ELF ABI fixture build failed for {target}");
         std::fs::create_dir_all(&self.build_dir)?;
-        std::fs::copy(target_dir.join(target).join("release/plan9-elf-smoke"),
-                      self.build_dir.join("plan9-elf-smoke"))?;
+        for binary in ["plan9-elf-smoke", "plan9-interp-smoke"] {
+            let status = self.cargo(target, "rustc")
+                .current_dir(&fixture)
+                .env("PLAN9_C_SDK", self.build_dir.join("c-sdk"))
+                .env("PLAN9_SDK_LINKER", self.rust_lld()?)
+                .arg("--target-dir").arg(&target_dir)
+                .args(["--release", "--bin", binary, "--", "-C", "strip=debuginfo", "-C", "linker=rust-lld"])
+                .arg("-C").arg(format!("relocation-model={relocation}"))
+                .status().with_context(|| format!("Build independent ELF ABI fixture {binary}"))?;
+            anyhow::ensure!(status.success(), "ELF ABI fixture {binary} build failed for {target}");
+            std::fs::copy(target_dir.join(target).join("release").join(binary), self.build_dir.join(binary))?;
+        }
         Ok(())
     }
 
@@ -789,10 +810,14 @@ impl Builder {
             .status().context("Failed to build the C system library archive")?;
         anyhow::ensure!(status.success(), "C system library build failed for {target}");
 
-        let status = Command::new(self.rust_lld()?)
-            .args(["-flavor", "gnu", "-shared", "--no-undefined", "-z", "text", "--gc-sections",
+        let mut linker = Command::new(self.rust_lld()?);
+        linker.args(["-flavor", "gnu", "-shared", "--no-undefined", "-z", "text", "--gc-sections",
                    "-soname", "libplan9sys.so.1", "--version-script"])
-            .arg(library.join("exports.map"))
+            .arg(library.join("exports.map"));
+        if self.arch == "ppc32" {
+            linker.arg("-T").arg(library.join("shared-ppc32.ld"));
+        }
+        let status = linker
             .arg("-o").arg(&shared)
             .arg("--whole-archive").arg(&archive).arg("--no-whole-archive")
             .status().context("Failed to link the C system shared library")?;
@@ -807,10 +832,19 @@ impl Builder {
         Ok(())
     }
 
+    fn install_c_runtime(&self) -> Result<()> {
+        self.build_c_sdk()?;
+        let lib = self.rootfs_dir().join("lib");
+        std::fs::create_dir_all(&lib)?;
+        std::fs::copy(self.build_dir.join("c-sdk/libplan9sys.so.1"), lib.join("libplan9sys.so.1"))?;
+        Ok(())
+    }
+
     fn build_ofboot(&self, kernel_test: bool) -> Result<()> {
         let triple = match self.arch.as_str() {
             "sparc64" => "sparc64-plan9",
             "power64" => "powerpc64-plan9",
+            "ppc32" => "powerpc-plan9",
             arch => anyhow::bail!("Open Firmware entry is unavailable for {arch}"),
         };
         std::fs::create_dir_all(&self.build_dir)?;
@@ -823,16 +857,11 @@ impl Builder {
         let image = self.build_dir.join("plan9-ofboot.elf");
         self.build_freestanding(triple, "plan9-ofboot", "plan9_ofboot", &image)?;
         println!("[BUILD] Open Firmware entry ELF: {}", image.display());
-        self.sync_rootfs()?;
-        let init = self.init_boot_elf();
-        let rc = self.rootfs_dir().join("rc/bin/rc");
-        self.build_freestanding(triple, "plan9-init", "plan9_init", &init)?;
-        self.build_freestanding(triple, "plan9-cmd", "rc", &rc)?;
+        self.build_of_rootfs_base(triple)?;
         if kernel_test {
             return self.package_rootfs();
         }
-        std::fs::create_dir_all(self.rootfs_dir().join("bin"))?;
-        std::fs::copy(&rc, self.rootfs_dir().join("bin/rc"))?;
+        std::fs::copy(self.rootfs_dir().join("rc/bin/rc"), self.rootfs_dir().join("bin/rc"))?;
         let bin_dir = self.rootfs_dir().join("bin");
         for name in OPEN_FIRMWARE_COMMANDS.iter().chain(IP_COMMANDS) {
             self.build_freestanding(triple, "plan9-cmd", name, &bin_dir.join(name))?;
@@ -855,7 +884,14 @@ impl Builder {
         let output = self.rootfs_dir().join("bin/aux/procsmoke");
         std::fs::create_dir_all(output.parent().unwrap())?;
         self.build_freestanding(triple, "plan9-cmd", "procsmoke", &output)?;
+        self.install_c_runtime()?;
         self.package_rootfs()
+    }
+
+    fn build_of_rootfs_base(&self, triple: &str) -> Result<()> {
+        self.sync_rootfs()?;
+        self.build_freestanding(triple, "plan9-init", "plan9_init", &self.init_boot_elf())?;
+        self.build_freestanding(triple, "plan9-cmd", "rc", &self.rootfs_dir().join("rc/bin/rc"))
     }
 
     fn build_freestanding(&self, triple: &str, package: &str, binary: &str, image: &Path) -> Result<()> {
@@ -874,6 +910,9 @@ impl Builder {
         }
         if package == "plan9-kernel" && std::env::var_os("PLAN9_PANIC_SMOKE").is_some_and(|value| value == "1") {
             command.args(["--features", "panic-smoke"]);
+        }
+        if package == "plan9-kernel" && std::env::var_os("PLAN9_INIT_RECOVERY_HEAP_FAULT").is_some_and(|value| value == "1") {
+            command.args(["--features", "init-recovery-heap-fault"]);
         }
         command.args([
                 "--", "-C", "linker=rust-lld", "-C", "linker-flavor=ld.lld", "-C",
@@ -1008,6 +1047,9 @@ impl Builder {
             }
         }
 
+        if self.has_user_space() {
+            self.install_c_runtime()?;
+        }
         self.package_rootfs()?;
         let cpio = self.rootfs_cpio();
 

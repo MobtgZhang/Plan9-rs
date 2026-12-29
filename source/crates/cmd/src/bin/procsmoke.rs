@@ -3,8 +3,9 @@
 #![cfg_attr(any(target_arch = "mips64", target_arch = "sparc64"), feature(asm_experimental_arch))]
 
 use plan9_libsys::{self as syscall, EINTR, RFCFDG, RFFDG, RFMEM, RFNOWAIT, RFPROC};
-use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use core::sync::atomic::AtomicUsize;
+#[cfg(any(target_arch = "aarch64", target_arch = "mips64", target_arch = "powerpc64", target_arch = "x86_64"))]
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
 #[path = "../ipc.rs"]
 mod ipc;
@@ -19,11 +20,11 @@ static IPC_DIRECT: plan9_ipc::Channel<usize> = plan9_ipc::Channel::with_capacity
 const NOTE_PC: usize = 15;
 #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
 const NOTE_PC: usize = 31;
-#[cfg(any(target_arch = "riscv64", target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
 const NOTE_PC: usize = 32;
 #[cfg(target_arch = "mips64")]
 const REGISTER_SP: usize = 29;
-#[cfg(target_arch = "powerpc64")]
+#[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
 const REGISTER_SP: usize = 1;
 #[cfg(target_arch = "sparc64")]
 const REGISTER_SP: usize = 14;
@@ -37,23 +38,23 @@ const REGISTER_SIZE: usize = 20 * 8;
 const REGISTER_SIZE: usize = (REGISTER_SP + 1) * 8;
 #[cfg(target_arch = "mips64")]
 const REGISTER_SIZE: usize = 36 * 8;
-#[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+#[cfg(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
 const REGISTER_SIZE: usize = 38 * 8;
 const IO_ERROR: i64 = -3;
 const CRASH_MARKER: u64 = 0x37c1_1fc3_b5e2_a069;
 const CRASH_SNAPSHOT: &[u8] = b"/tmp/procsmoke.snap\0";
 
-static SAVED_PC: AtomicU64 = AtomicU64::new(0);
+static SAVED_PC: AtomicUsize = AtomicUsize::new(0);
 #[cfg(any(target_arch = "mips64", target_arch = "powerpc64"))]
 static SAVED_ENTRY_REGISTER: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_arch = "mips64")]
 const ENTRY_REGISTER: usize = 25;
 #[cfg(target_arch = "powerpc64")]
 const ENTRY_REGISTER: usize = 12;
-static ASYNC_NOTES: AtomicU64 = AtomicU64::new(0);
-static DEADLINE_NOTES: AtomicU64 = AtomicU64::new(0);
-static CLOSED_PIPE_NOTES: AtomicU64 = AtomicU64::new(0);
-static SHARED_DATA: AtomicU64 = AtomicU64::new(1);
+static ASYNC_NOTES: AtomicUsize = AtomicUsize::new(0);
+static DEADLINE_NOTES: AtomicUsize = AtomicUsize::new(0);
+static CLOSED_PIPE_NOTES: AtomicUsize = AtomicUsize::new(0);
+static SHARED_DATA: AtomicUsize = AtomicUsize::new(1);
 
 fn check(condition: bool, message: &str) {
     if !condition {
@@ -667,12 +668,7 @@ fn read_service_pid(fd: i64) -> i64 {
     -1
 }
 
-fn check_ramfs_supervised(backing: *const u8, recovered: bool) -> ! {
-    let target = c"/tmp/ramfs-supervised".as_ptr().cast();
-    let service = c"/srv/procsmoke-ramfs".as_ptr().cast();
-    let file = c"/tmp/ramfs-supervised/data".as_ptr().cast();
-    let dir = syscall::create3(target, syscall::OREAD, syscall::DMDIR | 0o700);
-    check(dir >= 0 && syscall::close(dir) == 0, "create a dedicated mountpoint");
+fn start_ramfs_supervisor(arguments: &[*const u8]) -> (i64, i64) {
     let mut status = [-1; 2];
     check(syscall::pipe(&mut status) == 0, "create supervisor readiness pipe");
     let supervisor = syscall::rfork(RFPROC | RFFDG);
@@ -681,14 +677,30 @@ fn check_ramfs_supervised(backing: *const u8, recovered: bool) -> ! {
         syscall::close(status[0]);
         check(syscall::dup2(status[1], 1) == 1, "redirect ramfs readiness");
         syscall::close(status[1]);
-        let program = c"/bin/ramfs".as_ptr().cast();
-        let argv = [program, service, target, backing, core::ptr::null()];
-        syscall::exec(program, argv.as_ptr());
+        syscall::exec(arguments[0], arguments.as_ptr());
         syscall::exits("cannot execute ramfs supervisor");
     }
     syscall::close(status[1]);
+    (supervisor, status[0])
+}
+
+fn stop_ramfs_supervisor(supervisor: i64) {
+    let note = open_proc(supervisor, b"/note", syscall::OWRITE);
+    check(note >= 0 && syscall::write(note, b"interrupt".as_ptr(), 9) == 9, "stop the supervisor");
+    syscall::close(note);
+    check(syscall::wait(supervisor as i32) == 0, "stop and reap the supervisor");
+}
+
+fn check_ramfs_supervised(backing: *const u8, recovered: bool) -> ! {
+    let target = c"/tmp/ramfs-supervised".as_ptr().cast();
+    let service = c"/srv/procsmoke-ramfs".as_ptr().cast();
+    let file = c"/tmp/ramfs-supervised/data".as_ptr().cast();
+    let dir = syscall::create3(target, syscall::OREAD, syscall::DMDIR | 0o700);
+    check(dir >= 0 && syscall::close(dir) == 0, "create a dedicated mountpoint");
+    let program = c"/bin/ramfs".as_ptr().cast();
+    let (supervisor, status) = start_ramfs_supervisor(&[program, service, target, backing, core::ptr::null()]);
     syscall::alarm(20_000);
-    let first = read_service_pid(status[0]);
+    let first = read_service_pid(status);
     check(first > 0, "announce the first mounted generation");
     let published = syscall::open(service, syscall::ORDWR);
     check(published >= 0 && syscall::close(published) == 0, "open published service as its owner");
@@ -706,7 +718,7 @@ fn check_ramfs_supervised(backing: *const u8, recovered: bool) -> ! {
         "write in the first generation");
     check(ctl(first, b"kill"), "terminate the first service worker");
     check(syscall::pread(old, &mut output, 0) < 0, "fail a read on the previous generation's fid");
-    let second = read_service_pid(status[0]);
+    let second = read_service_pid(status);
     check(second > 0 && second != first, "announce a fresh service worker");
     let new = syscall::open(file, syscall::ORDWR);
     check(new >= 0 && syscall::pread(new, &mut output, 0) == first_payload.len() as i64
@@ -716,13 +728,10 @@ fn check_ramfs_supervised(backing: *const u8, recovered: bool) -> ! {
         "read and write through the replacement mount");
     syscall::close(old);
     syscall::close(new);
-    let note = open_proc(supervisor, b"/note", syscall::OWRITE);
-    check(note >= 0 && syscall::write(note, b"interrupt".as_ptr(), 9) == 9, "stop the supervisor");
-    syscall::close(note);
-    check(syscall::wait(supervisor as i32) == 0, "stop and reap the supervisor");
+    stop_ramfs_supervisor(supervisor);
     check(syscall::open(service, syscall::OREAD) == syscall::ENOENT, "remove the published channel on stop");
     check(syscall::open(file, syscall::OREAD) == syscall::ENOENT, "detach the stopped service");
-    check(syscall::close(status[0]) == 0 && syscall::remove(target) == 0, "clean up the readiness pipe and mountpoint");
+    check(syscall::close(status) == 0 && syscall::remove(target) == 0, "clean up the readiness pipe and mountpoint");
     syscall::alarm(0);
     let image = syscall::open(backing, syscall::OREAD);
     let mut magic = [0; 2];
@@ -732,10 +741,95 @@ fn check_ramfs_supervised(backing: *const u8, recovered: bool) -> ! {
     syscall::exit(0)
 }
 
+fn check_ramfs_dependencies() -> ! {
+    let services = [c"/srv/procsmoke-base-a", c"/srv/procsmoke-base-b", c"/srv/procsmoke-dependent"]
+        .map(|name| name.as_ptr().cast());
+    let targets = [c"/tmp/ramfs-base-a", c"/tmp/ramfs-base-b", c"/tmp/ramfs-dependent"]
+        .map(|name| name.as_ptr().cast());
+    let images = [c"/tmp/ramfs-base-a.ext4", c"/tmp/ramfs-base-b.ext4", c"/tmp/ramfs-dependent.ext4"]
+        .map(|name| name.as_ptr().cast());
+    let account = cmd::passwd::lookup_name("glenda").expect("glenda service test account");
+    for (target, image) in targets.into_iter().zip(images) {
+        for (path, mode) in [(target, syscall::DMDIR | 0o700), (image, 0o600)] {
+            let fd = syscall::create3(path, syscall::OREAD | syscall::OEXCL, mode);
+            check(fd >= 0 && syscall::close(fd) == 0
+                && syscall::chown(path, account.uid, account.gid) == 0, "prepare a service-account-owned fixture");
+        }
+    }
+    let program = c"/bin/ramfs".as_ptr().cast();
+    let user = c"-u".as_ptr().cast();
+    let glenda = c"glenda".as_ptr().cast();
+    let depends = c"-d".as_ptr().cast();
+    let start_provider = |index: usize| start_ramfs_supervisor(&[
+        program, user, glenda, services[index], targets[index], images[index], core::ptr::null(),
+    ]);
+    let (dependent, readiness) = start_ramfs_supervisor(&[
+        program, user, glenda, depends, services[0], depends, services[1],
+        services[2], targets[2], images[2], core::ptr::null(),
+    ]);
+    syscall::alarm(35_000);
+    let (provider_a, ready_a) = start_provider(0);
+    let first_a = read_service_pid(ready_a);
+    check(first_a > 0, "publish the first provider as glenda");
+    syscall::sleep_ms(600);
+    check(syscall::open(services[2], syscall::ORDWR) == syscall::ENOENT,
+        "hold the dependent service while a provider is unavailable");
+    let (provider_b, ready_b) = start_provider(1);
+    check(read_service_pid(ready_b) > 0, "publish the second provider");
+    let first = read_service_pid(readiness);
+    check(first > 0, "publish the dependent after both providers are ready");
+    let mut stat = [0; 128];
+    let size = syscall::stat(services[2], stat.as_mut_ptr(), stat.len());
+    check(size >= 43 && size as usize <= stat.len() && stat[..size as usize].windows(6).any(|name| name == b"glenda"),
+        "publish the service under its configured account");
+
+    let data = c"/tmp/ramfs-dependent/data".as_ptr().cast();
+    let old = syscall::create3(data, syscall::ORDWR, 0o600);
+    check(old >= 0 && syscall::write(old, b"live".as_ptr(), 4) == 4, "persist data through the dependent service");
+    stop_ramfs_supervisor(provider_a);
+    syscall::close(ready_a);
+    let deadline = syscall::time(1) + 5_000;
+    loop {
+        let open = syscall::open(services[2], syscall::ORDWR);
+        if open == syscall::ENOENT {
+            break;
+        }
+        check(open >= 0 && syscall::close(open) == 0 && syscall::time(1) < deadline,
+            "wait for the dependent publication to be revoked");
+        syscall::sleep_ms(50);
+    }
+    let mut contents = [0; 4];
+    check(syscall::pread(old, &mut contents, 0) < 0, "retire the dependent's old session");
+    let other = syscall::open(services[1], syscall::ORDWR);
+    check(other >= 0 && syscall::close(other) == 0, "leave the other provider available");
+    let (provider_a, ready_a) = start_provider(0);
+    let second_a = read_service_pid(ready_a);
+    check(second_a > 0 && second_a != first_a, "replace the retired provider");
+    let second = read_service_pid(readiness);
+    check(second > 0 && second != first, "restart the dependent on the replacement generation");
+    let new = syscall::open(data, syscall::OREAD);
+    check(new >= 0 && syscall::pread(new, &mut contents, 0) == 4 && &contents == b"live",
+        "restore persisted data in the replacement generation");
+    check(syscall::pread(old, &mut contents, 0) < 0, "keep the old session retired after replacement");
+    for fd in [old, new, readiness, ready_a, ready_b] {
+        check(syscall::close(fd) == 0, "close service test descriptors");
+    }
+    for supervisor in [dependent, provider_a, provider_b] {
+        stop_ramfs_supervisor(supervisor);
+    }
+    for (service, (target, image)) in services.into_iter().zip(targets.into_iter().zip(images)) {
+        check(syscall::open(service, syscall::ORDWR) == syscall::ENOENT
+            && syscall::remove(target) == 0 && syscall::remove(image) == 0, "remove withdrawn service fixtures");
+    }
+    syscall::alarm(0);
+    cmd::outln("ramfs-dependencies-ok");
+    syscall::exit(0)
+}
+
 fn network_stat(field: &str) -> usize {
     let fd = syscall::open(c"/net/ipifc/stats".as_ptr().cast(), syscall::OREAD);
     check(fd >= 0, "open network statistics");
-    let mut output = [0; 512];
+    let mut output = [0; 1024];
     let count = syscall::read(fd, output.as_mut_ptr(), output.len());
     syscall::close(fd);
     check(count > 0, "read network statistics");
@@ -771,7 +865,158 @@ fn check_network_budget() -> ! {
         check(syscall::close(*fd) == 0, "release a conversation");
     }
     check(network_stat("Conversations: ") == before, "restore the conversation count");
+    if syscall::getuid() != 0 {
+        check_socket_buffer_budget();
+        check_packet_queue_budget();
+    }
     cmd::outln("network-budget-ok");
+    syscall::exit(0)
+}
+
+fn check_socket_buffer_budget() {
+    const SOCKET_BYTES: usize = 2 * 8192;
+    let bytes = network_stat("UserSocketBufferBytes: ");
+    let limit = network_stat("UserSocketBufferLimit: ");
+    let refused = network_stat("SocketBuffersRefused: ");
+    let capacity = limit.saturating_sub(bytes) / SOCKET_BYTES;
+    let mut sockets = [-1; 16];
+    check((1..sockets.len()).contains(&capacity), "usable TCP socket buffer capacity");
+
+    let announce = |fd| {
+        let message = b"announce 127.0.0.1!0";
+        syscall::write(fd, message.as_ptr(), message.len()) == message.len() as i64
+    };
+    for fd in &mut sockets[..=capacity] {
+        *fd = syscall::open(c"/net/tcp/clone".as_ptr().cast(), syscall::ORDWR);
+        check(*fd >= 0, "allocate an unbound conversation without reserving socket buffers");
+    }
+    for fd in &sockets[..capacity] {
+        check(announce(*fd), "reserve TCP buffers within the UID budget");
+    }
+    check(network_stat("UserSocketBufferBytes: ") == bytes + capacity * SOCKET_BYTES,
+        "count both directions of each TCP socket");
+    check(!announce(sockets[capacity]), "reject binding a socket above the UID budget");
+    check(network_stat("SocketBuffersRefused: ") == refused + 1, "count the rejected socket reservation");
+    check(syscall::close(sockets[0]) == 0 && announce(sockets[capacity]),
+        "release listener buffers and retry the same conversation");
+    for fd in &sockets[1..=capacity] {
+        check(syscall::close(*fd) == 0, "release TCP listener");
+    }
+    check(network_stat("UserSocketBufferBytes: ") == bytes, "restore the original UID socket usage");
+    cmd::outln("network-socket-budget-ok");
+}
+
+fn check_packet_queue_budget() {
+    let bytes = network_stat("UserPacketQueueBytes: ");
+    let limit = network_stat("UserPacketQueueLimit: ");
+    let refused = network_stat("PacketQueuesRefused: ");
+    let mut sockets = [-1; 16];
+    for fd in &mut sockets {
+        *fd = syscall::open(c"/net/udp/clone".as_ptr().cast(), syscall::ORDWR);
+        check(*fd >= 0, "allocate a UDP conversation before reserving its queue");
+    }
+    let control = |fd, message: &[u8]| syscall::write(fd, message.as_ptr(), message.len()) == message.len() as i64;
+    let announce = |fd| control(fd, b"announce 127.0.0.1!0");
+    check(announce(sockets[0]), "reserve the first UDP queue");
+    let per_queue = network_stat("UserPacketQueueBytes: ") - bytes;
+    check(per_queue > 0, "account for the announced UDP queue");
+    let capacity = (limit - bytes) / per_queue;
+    check((1..sockets.len()).contains(&capacity), "usable UDP queue capacity");
+
+    for fd in &sockets[1..capacity] {
+        check(announce(*fd), "reserve a UDP queue within the UID budget");
+    }
+    check(network_stat("UserPacketQueueBytes: ") == bytes + capacity * per_queue,
+        "account for each UDP queue reservation");
+    check(!announce(sockets[capacity]), "reject a UDP queue above the UID budget");
+    check(network_stat("PacketQueuesRefused: ") == refused + 1, "count the rejected UDP queue reservation");
+    check(control(sockets[0], b"headers") && announce(sockets[capacity]),
+        "return the datagram queue when enabling UDP headers mode");
+    check(!control(sockets[0], b"noheaders"), "reject restoring UDP datagram mode while the budget is full");
+    check(syscall::close(sockets[capacity]) == 0 && control(sockets[0], b"noheaders"),
+        "restore UDP datagram mode after releasing the competing queue");
+    for fd in sockets.into_iter().enumerate().filter_map(|(index, fd)| (index != capacity).then_some(fd)) {
+        check(syscall::close(fd) == 0, "release UDP conversation");
+    }
+    check(network_stat("UserPacketQueueBytes: ") == bytes, "restore the original UID packet queue usage");
+    cmd::outln("network-packet-budget-ok");
+}
+
+fn udp_endpoint(address: &[u8]) -> (i64, i64) {
+    let control = syscall::open(c"/net/udp/clone".as_ptr().cast(), syscall::ORDWR);
+    check(control >= 0, "clone a UDP conversation");
+
+    let prefix = b"/net/udp/";
+    let suffix = b"/data\0";
+    let mut path = [0; 32];
+    path[..prefix.len()].copy_from_slice(prefix);
+    let count = syscall::read(control, path[prefix.len()..].as_mut_ptr(), 10);
+    check((1..=10).contains(&count), "read the UDP conversation number");
+    let end = prefix.len() + count as usize;
+    path[end..end + suffix.len()].copy_from_slice(suffix);
+
+    check(syscall::write(control, address.as_ptr(), address.len()) == address.len() as i64,
+        "connect the loopback UDP conversation");
+    let data = syscall::open(path.as_ptr(), syscall::ORDWR);
+    check(data >= 0, "open a UDP conversation's data file");
+    (control, data)
+}
+
+fn check_network_pending() -> ! {
+    let (receiver_control, receiver) = udp_endpoint(b"connect 127.0.0.1!47719 127.0.0.1!47718");
+    let (sender_control, sender) = udp_endpoint(b"connect 127.0.0.1!47718 127.0.0.1!47719");
+    let mut ready = [-1; 2];
+    check(syscall::pipe(&mut ready) == 0, "create UDP test synchronization pipe");
+    let child = syscall::fork();
+    check(child >= 0, "fork a UDP reader");
+    let mut byte = 0;
+    if child == 0 {
+        syscall::close(ready[0]);
+        check(syscall::write(ready[1], b"r".as_ptr(), 1) == 1, "start waiting for UDP data");
+        check(syscall::read(receiver, &mut byte, 1) == 1 && byte == b'a',
+            "read a datagram sent by another guest process while waiting");
+
+        check(syscall::notify(Some(note_handler)) == 0, "register UDP alarm handler");
+        syscall::alarm(40);
+        check(syscall::read(receiver, &mut byte, 1) == EINTR, "interrupt an empty UDP read with a note");
+        check(syscall::notify(None) == 0, "remove UDP alarm handler");
+        check(syscall::write(ready[1], b"c".as_ptr(), 1) == 1, "confirm UDP read cancellation");
+        check(syscall::read(receiver, &mut byte, 1) == 1 && byte == b'b',
+            "reuse the same UDP conversation after cancellation");
+        syscall::exit(0);
+    }
+
+    syscall::close(ready[1]);
+    for (state, payload) in [(b'r', b'a'), (b'c', b'b')] {
+        check(syscall::read(ready[0], &mut byte, 1) == 1 && byte == state, "wait for UDP reader state");
+        syscall::sleep_ms(50);
+        check(syscall::write(sender, &payload, 1) == 1, "send a loopback UDP datagram");
+    }
+    check(syscall::wait(child as i32) == 0, "reap the UDP reader");
+    for fd in [receiver, sender, receiver_control, sender_control, ready[0]] {
+        check(syscall::close(fd) == 0, "release the UDP test descriptors");
+    }
+    cmd::outln("network-pending-ok");
+    syscall::exit(0)
+}
+
+fn check_tcp_connect_cancel() -> ! {
+    let before = network_stat("SocketBufferBytes: ");
+    let fd = syscall::open(c"/net/tcp/clone".as_ptr().cast(), syscall::ORDWR);
+    check(fd >= 0, "clone a TCP conversation before canceling connect");
+    check(syscall::notify(Some(note_handler)) == 0, "register TCP alarm handler");
+    syscall::alarm(40);
+    let connect = b"connect 10.0.2.199!47720";
+    check(syscall::write(fd, connect.as_ptr(), connect.len()) == EINTR, "interrupt an unanswered TCP connect");
+    syscall::alarm(0);
+    check(syscall::notify(None) == 0, "remove TCP alarm handler");
+    check(network_stat("SocketBufferBytes: ") == before, "canceling connect releases its TCP socket buffers");
+
+    let announce = b"announce 127.0.0.1!0";
+    check(syscall::write(fd, announce.as_ptr(), announce.len()) == announce.len() as i64,
+        "reuse the same TCP control file after cancellation");
+    check(syscall::close(fd) == 0, "close the listener after retrying the TCP control file");
+    cmd::outln("network-connect-cancel-ok");
     syscall::exit(0)
 }
 
@@ -1301,6 +1546,211 @@ fn check_pipe_mount() -> ! {
     syscall::exit(0)
 }
 
+fn serve_pipe_mux_budget(fd: i64, negotiation: usize) -> ! {
+    let mut body = [0; 128];
+    let mut receive = |kind| {
+        let mut header = [0; 7];
+        read_pipe_request(fd, &mut header);
+        let size = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        check((7..=7 + body.len()).contains(&size) && header[4] == kind,
+            "validate the 9P budget probe request");
+        read_pipe_request(fd, &mut body[..size - 7]);
+        [header[5], header[6]]
+    };
+    let version = receive(100);
+    if negotiation == 1 {
+        reply_pipe_request(fd, 100, version, b"\x00\x04\x00\x00\x07\x00unknown");
+    }
+    if negotiation < 2 {
+        let mut byte = 0;
+        check(syscall::read(fd, &mut byte, 1) == 0, "wait for the failed 9P transport to close");
+        syscall::exit(0);
+    }
+
+    reply_pipe_request(fd, 100, version, b"\x00\x04\x00\x00\x06\x009P2000");
+    let auth = receive(102);
+    let mut qid = [0; 13];
+    qid[0] = 0x08;
+    reply_pipe_request(fd, 102, auth, &qid);
+    let clunk = receive(120);
+    reply_pipe_request(fd, 120, clunk, &[]);
+    syscall::exit(0)
+}
+
+fn serve_pipe_flush_timeout(fd: i64, sync: i64) -> ! {
+    let mut read_tag = None;
+    let mut flushed = false;
+    loop {
+        let mut header = [0; 7];
+        let count = syscall::read(fd, header.as_mut_ptr(), header.len());
+        if count == 0 {
+            check(flushed, "observe Tflush before the slow peer closes");
+            syscall::exit(0);
+        }
+        check(count > 0 && count as usize <= header.len(), "read a slow peer request header");
+        read_pipe_request(fd, &mut header[count as usize..]);
+        let size = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        let mut body = [0; 128];
+        check((7..=7 + body.len()).contains(&size), "validate the slow peer request size");
+        let body = &mut body[..size - 7];
+        read_pipe_request(fd, body);
+        let kind = header[4];
+        let tag = [header[5], header[6]];
+        let mut qid = [0; 17];
+        match kind {
+            100 => reply_pipe_request(fd, kind, tag, b"\x00\x04\x00\x00\x06\x009P2000"),
+            104 => {
+                qid[0] = 0x80;
+                reply_pipe_request(fd, kind, tag, &qid[..13]);
+            }
+            110 => {
+                let count = body[8];
+                check(count <= 1, "walk the slow peer's single file");
+                qid[0] = count;
+                reply_pipe_request(fd, kind, tag, &qid[..2 + usize::from(count) * 13]);
+            }
+            112 => reply_pipe_request(fd, kind, tag, &qid),
+            116 => {
+                check(read_tag.replace(tag).is_none(), "observe one outstanding slow read");
+                check(syscall::write(sync, b"R".as_ptr(), 1) == 1, "signal the outstanding slow read");
+            }
+            108 => {
+                check(!flushed && read_tag.as_ref().is_some_and(|old| body == old), "flush the terminated reader's tag");
+                flushed = true;
+                check(syscall::write(sync, b"F".as_ptr(), 1) == 1, "signal Tflush without replying to it");
+            }
+            120 => reply_pipe_request(fd, kind, tag, &[]),
+            _ => check(false, "slow peer request type"),
+        }
+    }
+}
+
+fn abandon_pipe_read() -> (i64, i64, i64) {
+    let target = c"/tmp/pipe9p-timeout".as_ptr().cast();
+    let directory = syscall::create3(target, syscall::OREAD, syscall::DMDIR | 0o700);
+    check(directory >= 0 && syscall::close(directory) == 0, "prepare the slow 9P mount target");
+    let mut endpoints = [-1; 2];
+    let mut sync = [-1; 2];
+    check(syscall::pipe(&mut endpoints) == 0 && syscall::pipe(&mut sync) == 0, "allocate slow peer pipes");
+    let [client, server] = endpoints;
+    let [signals, events] = sync;
+    let peer = syscall::fork();
+    check(peer >= 0, "fork a slow 9P peer");
+    if peer == 0 {
+        syscall::close(client);
+        syscall::close(signals);
+        serve_pipe_flush_timeout(server, events);
+    }
+    syscall::close(server);
+    syscall::close(events);
+    check(syscall::mount(client, -1, target, 0, core::ptr::null()) == 0, "mount the slow 9P peer");
+    let file = cmd::open_read("/tmp/pipe9p-timeout/slow");
+    check(file >= 0, "open the slow 9P file");
+    let reader = syscall::fork();
+    check(reader >= 0, "fork a reader for the slow 9P file");
+    let mut byte = 0;
+    if reader == 0 {
+        syscall::close(signals);
+        syscall::read(file, &mut byte, 1);
+        check(false, "the slow read stays pending until its caller is terminated");
+    }
+    check(syscall::read(signals, &mut byte, 1) == 1 && byte == b'R', "wait for the slow peer to receive Tread");
+    check(syscall::unmount(core::ptr::null(), target) == 0 && cmd::open_read("/tmp/pipe9p-timeout/slow") < 0,
+        "remove the mount while its read is pending");
+    check(syscall::remove(target) == 0, "remove the slow 9P mount directory");
+    check(ctl(reader, b"kill") && syscall::wait(reader as i32) != 0, "terminate the blocked 9P reader");
+    check(syscall::read(signals, &mut byte, 1) == 1 && byte == b'F', "observe Tflush after terminating the reader");
+    syscall::close(signals);
+    (client, file, peer)
+}
+
+fn check_pipe_mux_budget() -> ! {
+    let mut abandoned = [[-1; 2]; 2];
+    for (endpoints, interrupt) in abandoned.iter_mut().zip([false, true]) {
+        check(syscall::pipe(endpoints) == 0, "allocate a pipe for an abandoned 9P negotiation");
+        let [client, server] = *endpoints;
+        let pid = syscall::fork();
+        check(pid >= 0, "fork a client for an abandoned 9P negotiation");
+        if pid == 0 {
+            syscall::close(server);
+            if interrupt {
+                check(syscall::notify(Some(note_handler)) == 0, "register the 9P negotiation note handler");
+            }
+            check(syscall::fauth(client, core::ptr::null()) == EINTR, "interrupt a pending 9P negotiation");
+            syscall::exit(0);
+        }
+        let mut request = [0; 19];
+        read_pipe_request(server, &mut request);
+        check(request[..7] == [19, 0, 0, 0, 100, 255, 255] && request[11..] == *b"\x06\x009P2000",
+            "observe Tversion before abandoning its caller");
+        if interrupt {
+            let note = open_proc(pid, b"/note", syscall::OWRITE);
+            check(note >= 0 && syscall::write(note, b"alarm".as_ptr(), 5) == 5,
+                "send a note during 9P negotiation");
+            syscall::close(note);
+            check(syscall::wait(pid as i32) == 0, "reap the interrupted 9P negotiator");
+        } else {
+            check(ctl(pid, b"kill") && syscall::wait(pid as i32) != 0, "terminate a pending 9P negotiator");
+        }
+    }
+
+    let (slow_client, slow_file, slow_peer) = abandon_pipe_read();
+    let mut failed = [-1; 2];
+    let mut live = [(-1, -1); 16];
+    for negotiation in 0..failed.len() + live.len() {
+        let mut endpoints = [-1; 2];
+        check(syscall::pipe(&mut endpoints) == 0, "allocate a 9P budget probe pipe");
+        let [client, server] = endpoints;
+        let pid = syscall::fork();
+        check(pid >= 0, "fork a 9P budget probe peer");
+        if pid == 0 {
+            syscall::close(client);
+            syscall::close(slow_client);
+            syscall::close(slow_file);
+            for fd in abandoned.into_iter().flatten().chain(failed).chain(live.into_iter().map(|(auth, _)| auth)) {
+                if fd >= 0 {
+                    syscall::close(fd);
+                }
+            }
+            serve_pipe_mux_budget(server, negotiation);
+        }
+        syscall::close(server);
+        let auth = syscall::fauth(client, core::ptr::null());
+        match negotiation {
+            0 => check(auth == IO_ERROR, "time out a silent 9P peer"),
+            1 => check(auth < 0 && auth != IO_ERROR && auth != syscall::EAGAIN,
+                "reject an unsupported 9P version"),
+            _ => check(auth >= 0, "use all 16 live 9P slots while failed descriptors remain open"),
+        }
+        if negotiation < failed.len() {
+            failed[negotiation] = client;
+            check(ctl(pid, b"kill") && syscall::wait(pid as i32) != 0, "reap the failed 9P peer");
+        } else {
+            syscall::close(client);
+            live[negotiation - failed.len()] = (auth, pid);
+        }
+    }
+
+    let mut extra = [-1; 2];
+    check(syscall::pipe(&mut extra) == 0, "allocate a pipe beyond the 9P transport limit");
+    check(syscall::fauth(extra[0], core::ptr::null()) == syscall::EAGAIN, "enforce the live 9P transport limit");
+    let mut byte = 0;
+    check(syscall::read(slow_file, &mut byte, 1) == IO_ERROR, "fail the slow session after the missing Rflush times out");
+    check(syscall::close(slow_file) == 0 && syscall::close(slow_client) == 0, "close the expired 9P session");
+    check(syscall::wait(slow_peer as i32) == 0, "reap the slow 9P peer");
+    cmd::outln("pipe-mux-flush-timeout-ok");
+    for fd in extra.into_iter().chain(failed).chain(abandoned.into_iter().flatten()) {
+        syscall::close(fd);
+    }
+    for (auth, pid) in live {
+        check(syscall::close(auth) == 0, "close a live 9P authentication fid");
+        check(syscall::wait(pid as i32) == 0, "reap a 9P budget probe peer");
+    }
+    cmd::outln("pipe-mux-abandoned-version-ok");
+    cmd::outln("pipe-mux-budget-ok");
+    syscall::exit(0)
+}
+
 extern "C" fn closed_pipe_note(_registers: *mut u8, message: *const u8) {
     let expected = b"sys: write on closed pipe\0";
     if unsafe { core::slice::from_raw_parts(message, expected.len()) } == expected {
@@ -1477,7 +1927,7 @@ extern "C" fn restore_note(registers: *mut u8, message: *const u8) {
     check(unsafe { core::slice::from_raw_parts(message, 6) } == b"alarm\0", "saved note message");
     let saved_pc = SAVED_PC.swap(0, Ordering::Relaxed);
     check(saved_pc != 0, "saved note context");
-    unsafe { registers.cast::<u64>().add(NOTE_PC).write(saved_pc) };
+    unsafe { registers.cast::<u64>().add(NOTE_PC).write(saved_pc as u64) };
     #[cfg(any(target_arch = "mips64", target_arch = "powerpc64"))]
     unsafe { registers.cast::<u64>().add(ENTRY_REGISTER).write(SAVED_ENTRY_REGISTER.load(Ordering::Relaxed)) };
     syscall::noted(3);
@@ -1486,7 +1936,7 @@ extern "C" fn restore_note(registers: *mut u8, message: *const u8) {
 
 extern "C" fn save_note(registers: *mut u8, _message: *const u8) {
     let pc = unsafe { registers.cast::<u64>().add(NOTE_PC) };
-    SAVED_PC.store(unsafe { pc.read() }, Ordering::Relaxed);
+    SAVED_PC.store(unsafe { pc.read() } as usize, Ordering::Relaxed);
     #[cfg(any(target_arch = "mips64", target_arch = "powerpc64"))]
     unsafe {
         let entry = registers.cast::<u64>().add(ENTRY_REGISTER);
@@ -1511,7 +1961,7 @@ fn illegal_instruction() {
     unsafe {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         core::arch::asm!("ud2", options(nomem, nostack));
-        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc64"))]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc", target_arch = "powerpc64"))]
         core::arch::asm!(".4byte 0", options(nomem, nostack));
         #[cfg(target_arch = "mips64")]
         core::arch::asm!(".4byte 0x00000037", options(nomem, nostack));
@@ -1522,7 +1972,9 @@ fn illegal_instruction() {
 
 #[cfg(target_arch = "loongarch64")]
 const UNMAPPED_ADDRESS: usize = 0xffff_8000_0000_0001;
-#[cfg(not(target_arch = "loongarch64"))]
+#[cfg(target_arch = "powerpc")]
+const UNMAPPED_ADDRESS: usize = 0x4000_0001;
+#[cfg(not(any(target_arch = "loongarch64", target_arch = "powerpc")))]
 const UNMAPPED_ADDRESS: usize = 1;
 
 #[inline(never)]
@@ -1541,7 +1993,7 @@ fn unmapped_load() {
         #[cfg(target_arch = "loongarch64")]
         core::arch::asm!("ld.b {value}, {address}, 0", address = in(reg) UNMAPPED_ADDRESS,
             value = out(reg) _, options(readonly, nostack));
-        #[cfg(target_arch = "powerpc64")]
+        #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
         core::arch::asm!("lbz {value}, 0({address})", address = in(reg_nonzero) UNMAPPED_ADDRESS,
             value = out(reg) _, options(readonly, nostack));
         #[cfg(target_arch = "sparc64")]
@@ -1737,7 +2189,7 @@ fn check_snapshot(pid: i64, marker: u64) {
                 }
                 if region == 1 {
                     if let Some(index) = marker.checked_sub(base + offset).filter(|index| *index + 8 <= size as u64) {
-                        check(page[index as usize..][..8] == CRASH_MARKER.to_le_bytes(), "snapshot crash stack bytes");
+                        check(page[index as usize..][..8] == CRASH_MARKER.to_ne_bytes(), "snapshot crash stack bytes");
                         found_stack = true;
                     }
                 }
@@ -2356,7 +2808,7 @@ const FP_OFFSET: i64 = 23 * 8;
 const FP_OFFSET: i64 = 23 * 8;
 #[cfg(target_arch = "powerpc64")]
 const FP_OFFSET: i64 = 31 * 16;
-#[cfg(target_arch = "sparc64")]
+#[cfg(any(target_arch = "powerpc", target_arch = "sparc64"))]
 const FP_OFFSET: i64 = 31 * 8;
 
 #[inline(always)]
@@ -2378,6 +2830,8 @@ fn set_fp_marker(value: u64) {
         asm!("dmtc1 {}, $f23", in(reg) value, options(nostack));
         #[cfg(target_arch = "powerpc64")]
         asm!("mtvsrd 31, {}", in(reg) value, out("f31") _, options(nostack));
+        #[cfg(target_arch = "powerpc")]
+        asm!("lfd 31, 0({})", in(reg_nonzero) &value, out("f31") _, options(nostack, readonly));
         #[cfg(target_arch = "sparc64")]
         asm!("ldd [{}], %f62", in(reg) &value, options(nostack, readonly));
     }
@@ -2407,6 +2861,12 @@ fn fp_marker() -> u64 {
         asm!("dmfc1 {}, $f23", out(reg) value, options(nostack));
         #[cfg(target_arch = "powerpc64")]
         asm!("mfvsrd {}, 31", out(reg) value, options(nostack));
+        #[cfg(target_arch = "powerpc")]
+        {
+            let mut saved = core::mem::MaybeUninit::<u64>::uninit();
+            asm!("stfd 31, 0({})", in(reg_nonzero) saved.as_mut_ptr(), options(nostack));
+            value = saved.assume_init();
+        }
         #[cfg(target_arch = "sparc64")]
         {
             let mut saved = core::mem::MaybeUninit::<u64>::uninit();
@@ -2488,14 +2948,20 @@ core::arch::global_asm!(
     "procsmoke_text_two: li 3, 2; blr",
     ".globl procsmoke_text_one, procsmoke_text_two",
 );
+#[cfg(target_arch = "powerpc")]
+core::arch::global_asm!(
+    ".p2align 2", "procsmoke_text_one: li 4, 1; li 3, 0; blr",
+    "procsmoke_text_two: li 4, 2; li 3, 0; blr",
+    ".globl procsmoke_text_one, procsmoke_text_two",
+);
 #[cfg(target_arch = "sparc64")]
 core::arch::global_asm!(
     ".p2align 2", "procsmoke_text_one: mov 1, %o0; retl; nop",
     "procsmoke_text_two: mov 2, %o0; retl; nop",
 );
 
-#[cfg(target_arch = "powerpc64")]
-fn check_power64_permissions() {
+#[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
+fn check_powerpc_permissions() {
     check_broken_child(|| unsafe {
         core::arch::asm!("stw 0, 0({text})", text = in(reg_nonzero) procsmoke_text_one as *const (), options(nostack));
     }, b"sys: trap: fault write", false);
@@ -2733,8 +3199,8 @@ fn check_trace() {
 }
 
 fn check_process_memory() {
-    static VALUE: AtomicU64 = AtomicU64::new(0x12345678);
-    let address = &VALUE as *const AtomicU64 as i64;
+    static VALUE: AtomicUsize = AtomicUsize::new(0x12345678);
+    let address = &VALUE as *const AtomicUsize as i64;
     let mut ends = [-1; 2];
     check(syscall::pipe(&mut ends) == 0, "pipe for process memory child");
     let [reader, writer] = ends;
@@ -2750,15 +3216,15 @@ fn check_process_memory() {
     }
     syscall::close(reader);
     let fd = open_proc(pid, b"/mem", syscall::ORDWR);
-    let mut value = [0; 8];
+    let mut value = 0usize.to_ne_bytes();
     check(fd >= 0, "open child memory");
     check(syscall::seek(fd, address, 0) == address, "seek to child virtual address");
-    check(syscall::read(fd, value.as_mut_ptr(), value.len()) == 8, "read child memory by virtual address");
-    check(u64::from_ne_bytes(value) == 0x12345678, "read expected value from child memory");
-    let updated = 0x87654321u64.to_ne_bytes();
+    check(syscall::read(fd, value.as_mut_ptr(), value.len()) == value.len() as i64, "read child memory by virtual address");
+    check(usize::from_ne_bytes(value) == 0x12345678, "read expected value from child memory");
+    let updated = 0x87654321usize.to_ne_bytes();
     check(syscall::seek(fd, address, 0) == address && syscall::write(fd, updated.as_ptr(), updated.len()) < 0,
         "reject memory write to runnable child");
-    check(ctl(pid, b"stop") && syscall::write(fd, updated.as_ptr(), updated.len()) == 8,
+    check(ctl(pid, b"stop") && syscall::write(fd, updated.as_ptr(), updated.len()) == updated.len() as i64,
         "write stopped child memory");
     syscall::close(fd);
     check(syscall::write(writer, b"x".as_ptr(), 1) == 1, "release process memory child");
@@ -3497,11 +3963,221 @@ fn check_orphan() {
 }
 
 const SEGMENT_PAGE: u64 = if cfg!(target_arch = "sparc64") { 8192 } else { 4096 };
+const ENOMEM: i64 = -2;
+
+fn check_external_mount_reads() -> ! {
+    let path = c"/tmp/fossil-io/concurrent";
+    let first = syscall::open(path.as_ptr().cast(), syscall::OREAD);
+    let second = syscall::open(path.as_ptr().cast(), syscall::OREAD);
+    check(first >= 0 && second >= 0 && syscall::seek(second, 1, 0) == 1,
+        "open independent fids for concurrent 9P reads");
+    let reader = syscall::fork();
+    check(reader >= 0, "fork the cancelable 9P reader");
+    let mut byte = 0;
+    if reader == 0 {
+        syscall::close(second);
+        check(syscall::notify(Some(note_handler)) == 0, "register the 9P reader note handler");
+        check(syscall::read(first, &mut byte, 1) == EINTR, "interrupt the outstanding external 9P read");
+        check(syscall::read(first, &mut byte, 1) == 1 && byte == b'A',
+            "retry the canceled read with the same fid and offset");
+        syscall::exit(0);
+    }
+    syscall::close(first);
+    check(syscall::read(second, &mut byte, 1) == 1 && byte == b'B',
+        "complete the independent read while the first is outstanding");
+    let note = open_proc(reader, b"/note", syscall::OWRITE);
+    check(note >= 0 && syscall::write(note, b"alarm".as_ptr(), 5) == 5 && syscall::close(note) == 0,
+        "interrupt the external 9P reader");
+    check(syscall::close(second) == 0 && syscall::wait(reader as i32) == 0,
+        "close the independent fid and reap the external 9P reader");
+    cmd::outln("external-9p-flush-ok");
+    syscall::exit(0)
+}
 
 fn attach_segment(kind: u64, address: u64, size: u64) -> u64 {
     let result = unsafe { syscall::syscall4(syscall::SYS_SEGATTACH, kind, address, size, u64::MAX) };
     check(result != 0 && !(-4095..0).contains(&result), "attach anonymous segment");
     result as usize as u64
+}
+
+fn start_pressure_peer() -> (i64, i64) {
+    let mut pipe = [-1; 2];
+    check(syscall::pipe(&mut pipe) == 0, "create pressure peer transport");
+    let [client, peer] = pipe;
+    let pid = syscall::fork();
+    check(pid >= 0, "fork pressure peer");
+    if pid == 0 {
+        syscall::close(client);
+        let page = attach_segment(3, 0, SEGMENT_PAGE);
+        let zero = cmd::open_read("/dev/zero");
+        check(zero >= 0, "open pressure peer page source");
+        let mut request = [0; 256];
+        check(syscall::write(peer, b"R".as_ptr(), 1) == 1, "signal pressure peer readiness");
+        for kind in [100, 104] {
+            read_pipe_request(peer, &mut request[..7]);
+            let size = u32::from_le_bytes(request[..4].try_into().unwrap()) as usize;
+            check((7..=request.len()).contains(&size) && request[4] == kind, "receive pressure peer request");
+            let tag = [request[5], request[6]];
+            read_pipe_request(peer, &mut request[7..size]);
+            if kind == 100 {
+                reply_pipe_request(peer, kind, tag, b"\x00\x04\x00\x00\x06\x009P2000");
+            } else {
+                check(syscall::read(zero, page as *mut u8, 1) == ENOMEM, "faulting the attach buffer returns ENOMEM");
+                export_request(peer, 107, u16::from_le_bytes(tag), b"\x0d\x00out of memory");
+            }
+        }
+        check(syscall::read(peer, request.as_mut_ptr(), 1) == 0, "failed attach relinquishes the pressure transport");
+        syscall::exit(0);
+    }
+    syscall::close(peer);
+    let mut ready = 0;
+    check(syscall::read(client, &mut ready, 1) == 1 && ready == b'R', "wait for pressure peer");
+    (pid, client)
+}
+
+fn commit_pressure_pages(zero: i64, base: u64, capacity: u64, mut committed: u64) -> u64 {
+    const BATCH: u64 = 64 * 1024;
+    while capacity - committed >= BATCH {
+        let count = syscall::read(zero, (base + committed) as *mut u8, BATCH as usize);
+        if count == ENOMEM {
+            // The syscall may have committed part of the buffer before it
+            // failed. Walk that range page by page to find the boundary.
+            break;
+        }
+        check(count == BATCH as i64, "fault a batch of pressure pages through a syscall");
+        committed += BATCH;
+    }
+    while committed < capacity {
+        let count = syscall::read(zero, (base + committed) as *mut u8, 1);
+        if count == ENOMEM {
+            return committed;
+        }
+        check(count == 1, "fault a pressure page through a syscall");
+        committed += SEGMENT_PAGE;
+    }
+    committed
+}
+
+fn check_init_recovery_pressure(memory_mib: u64) {
+    let zero = cmd::open_read("/dev/zero");
+    let note = open_proc(1, b"/note", syscall::OWRITE);
+    let old = open_proc(1, b"/status", syscall::OREAD);
+    let mut status = [0; 176];
+    check(zero >= 0 && note >= 0 && old >= 0
+        && syscall::pread(old, &mut status, 0) == status.len() as i64,
+        "open the original PID 1 status and note");
+
+    let capacity = memory_mib << 20;
+    let base = attach_segment(3, 0, capacity);
+    let mut committed = commit_pressure_pages(zero, base, capacity, 0);
+    check(committed >= capacity / 2 && committed < capacity, "exhaust frames before PID 1 exits");
+    check(syscall::write(note, b"restart-init".as_ptr(), 12) == 12 && syscall::close(note) == 0,
+        "terminate PID 1 under page-frame pressure");
+
+    let deadline = syscall::time(1) + 5_000;
+    while syscall::pread(old, &mut status, 0) > 0 {
+        check(syscall::time(1) < deadline, "wait for the old PID 1 to exit");
+        syscall::sleep_ms(10);
+    }
+    // PID 1's exit releases the pages needed by a fresh init. Consume those
+    // pages before the first retry and hold them through three deadlines.
+    // A fault-injection build fails one of those attempts at the heap stage.
+    let hold_until = syscall::time(1) + 1_700;
+    while syscall::time(1) < hold_until {
+        committed = commit_pressure_pages(zero, base, capacity, committed);
+        check(committed < capacity, "hold the page-frame pool exhausted");
+        check(open_proc(1, b"/status", syscall::OREAD) < 0, "keep PID 1 unpublished while frames are unavailable");
+        syscall::sleep_ms(10);
+    }
+
+    const RESERVE: u64 = 4 << 20;
+    check(unsafe { syscall::syscall2(syscall::SYS_SEGFREE, base + committed - RESERVE, RESERVE) } == 0,
+        "return a bounded frame reserve for PID 1");
+    let deadline = syscall::time(1) + 5_000;
+    loop {
+        let replacement = open_proc(1, b"/status", syscall::OREAD);
+        if replacement >= 0 {
+            check(syscall::pread(replacement, &mut status, 0) == status.len() as i64
+                && status.starts_with(b"init"), "read the replacement PID 1 status");
+            syscall::close(replacement);
+            break;
+        }
+        check(syscall::time(1) < deadline, "wait for PID 1 to recover with the frame reserve");
+        syscall::sleep_ms(10);
+    }
+    check(syscall::pread(old, &mut status, 0) <= 0, "keep the retired PID 1 descriptor invalid");
+    syscall::close(old);
+    syscall::close(zero);
+    cmd::outln("init-recovery-pressure-ok");
+}
+
+fn check_frame_pressure(memory_mib: u64) {
+    const MOUNT_RESERVE: u64 = 4 << 20;
+    let target = c"/tmp/frame-pressure";
+    let payload = c"/tmp/frame-pressure/echo";
+    let local = c"/tmp/frame-pressure/local";
+    let directory = syscall::create3(target.as_ptr().cast(), syscall::OREAD, syscall::DMDIR | 0o700);
+    check(directory >= 0 && syscall::close(directory) == 0, "create pressure mountpoint");
+    let sentinel = syscall::create3(local.as_ptr().cast(), syscall::OWRITE, 0o600);
+    check(sentinel >= 0 && syscall::close(sentinel) == 0, "create local file beneath pressure mountpoint");
+    let (server, transport) = start_exportfs(c"/bin");
+    export_request(transport, 100, u16::MAX, b"\x00\x04\x00\x00\x06\x009P2000");
+    export_response(transport, 101, u16::MAX, "start exportfs before exhausting frames");
+    let (peer, failing_transport) = start_pressure_peer();
+    let zero = cmd::open_read("/dev/zero");
+    check(zero >= 0, "open pressure page source");
+
+    let capacity = memory_mib << 20;
+    let base = attach_segment(3, 0, capacity);
+    let committed = commit_pressure_pages(zero, base, capacity, 0);
+    check(committed >= capacity / 2 && committed < capacity, "exhaust the page-frame pool");
+    check(syscall::close(zero) == 0, "close pressure page source");
+
+    let child = syscall::fork();
+    if child == 0 {
+        syscall::exit(1);
+    }
+    check(child == syscall::EAGAIN, "fork returns EAGAIN under frame pressure");
+    let argv = [c"echo".as_ptr().cast(), core::ptr::null()];
+    check(syscall::exec(c"/bin/echo".as_ptr().cast(), argv.as_ptr()) == ENOMEM,
+        "exec returns ENOMEM and preserves the running image");
+    check(syscall::mount(failing_transport, -1, target.as_ptr().cast(), 0, core::ptr::null()) < 0,
+        "reject a mount whose peer cannot allocate the attach buffer");
+    let mut error = [0; 128];
+    check(syscall::errstr(&mut error) == 0 && error.starts_with(b"out of memory\0"),
+        "preserve the peer error from a failed attach");
+    check(syscall::remove(local.as_ptr().cast()) == 0, "failed attach preserves the local namespace");
+    check(syscall::close(failing_transport) == 0 && syscall::wait(peer as i32) == 0,
+        "close the failed mount transport and reap its peer");
+    cmd::outln("frame-pressure-mount-failure-ok");
+    // Allow the 9P server to fault in its request buffers on demand.
+    check(unsafe { syscall::syscall2(syscall::SYS_SEGFREE, base + committed - MOUNT_RESERVE, MOUNT_RESERVE) } == 0,
+        "return 4 MiB of committed frames for the 9P phase");
+    let mounted = syscall::mount(transport, -1, target.as_ptr().cast(), 0, core::ptr::null());
+    if mounted < 0 {
+        let mut error = [0; 128];
+        if syscall::errstr(&mut error) == 0 {
+            let length = error.iter().position(|&byte| byte == 0).unwrap_or(error.len());
+            syscall::write_all(2, &error[..length]);
+            syscall::write_all(2, b"\n");
+        }
+    }
+    check(mounted == 0, "attach local 9P with a 4 MiB frame reserve");
+    check(syscall::close(transport) == 0, "retain the transport through the pressure mount");
+    let fd = syscall::open(payload.as_ptr().cast(), syscall::OREAD);
+    let mut buffer = [0; 4];
+    check(fd >= 0 && syscall::read(fd, buffer.as_mut_ptr(), buffer.len()) == 4
+        && buffer == *b"\x7fELF"
+        && syscall::close(fd) == 0, "read through the mount into an existing page");
+    check(syscall::unmount(core::ptr::null(), target.as_ptr().cast()) == 0
+        && syscall::wait(server as i32) == 0, "unmount and reap the 9P server under frame pressure");
+    check(syscall::remove(target.as_ptr().cast()) == 0, "remove pressure mountpoint");
+
+    let mut number = [0; 20];
+    cmd::out_str("frame-pressure-pages ");
+    cmd::outln(cmd::utoa(committed / SEGMENT_PAGE, &mut number));
+    // Exit with the pressure segment still attached. The next run verifies
+    // that the process teardown returns its pages to the allocator.
 }
 
 fn check_segments() {
@@ -3546,7 +4222,7 @@ fn check_segments() {
     check(attach_segment(3, base, SEGMENT_PAGE) == base && unsafe { page.read_volatile() } == 0,
         "reuse detached segment address without exposing old contents");
 
-    let stack_marker = AtomicU64::new(3);
+    let stack_marker = AtomicUsize::new(3);
     let child = syscall::rfork(RFPROC | RFMEM);
     check(child >= 0, "rfork with shared ELF data and anonymous segment");
     if child == 0 {
@@ -3826,7 +4502,7 @@ fn check_ata() {
     }
 }
 
-#[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64"))]
 fn check_shared_segment_shootdown(target: usize) {
     check((1..16).contains(&target), "invalid TLB test CPU");
     check(ctl(syscall::getpid(), b"wired 0"), "wire freeing process to CPU 0");
@@ -3887,7 +4563,51 @@ fn current_cpu() -> usize {
     id as usize
 }
 
-#[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn current_cpu() -> usize {
+    let id;
+    unsafe {
+        core::arch::asm!("mrs {id}, tpidrro_el0", id = out(reg) id, options(nomem, nostack));
+    }
+    id
+}
+
+#[cfg(target_arch = "aarch64")]
+fn check_smp_control() -> ! {
+    check(ctl(syscall::getpid(), b"wired 0"), "wire process controller to CPU 0");
+    let base = attach_segment(5, 0, SEGMENT_PAGE);
+    let progress = unsafe { AtomicU64::from_ptr(base as *mut u64) };
+    progress.store(0, Ordering::Relaxed);
+    let child = syscall::fork();
+    check(child >= 0, "fork remote process control target");
+    if child == 0 {
+        check(ctl(syscall::getpid(), b"wired 1") && current_cpu() == 1,
+            "run the process control target on CPU 1");
+        loop {
+            progress.fetch_add(1, Ordering::Relaxed);
+            core::hint::spin_loop();
+        }
+    }
+    let wait_for_progress = |previous| {
+        let deadline = syscall::time(1) + 2_000;
+        while progress.load(Ordering::Relaxed) == previous {
+            check(syscall::time(1) < deadline, "remote process makes progress");
+            syscall::sleep_ms(1);
+        }
+    };
+    wait_for_progress(0);
+    check(ctl(child, b"stop"), "stop a CPU-bound process on a remote CPU");
+    let stopped = progress.load(Ordering::Relaxed);
+    syscall::sleep_ms(30);
+    check(progress.load(Ordering::Relaxed) == stopped, "remote process remained stopped");
+    check(ctl(child, b"start"), "restart remote process");
+    wait_for_progress(stopped);
+    check(ctl(child, b"kill") && syscall::wait(child as i32) > 0, "kill and reap remote process");
+    cmd::outln("smp-control-ok");
+    syscall::exit(0)
+}
+
+#[cfg(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64"))]
 fn check_smp(cpus: usize) -> ! {
     check((1..=16).contains(&cpus), "invalid SMP test CPU count");
     let mut pipe = [-1; 2];
@@ -3969,6 +4689,18 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
             check_ac97(false);
             syscall::exit(0);
         }
+        Some(mode @ ("frame-pressure" | "init-recovery-pressure")) => {
+            let memory_mib = cmd::arg(argc as usize, argv as *const *const u8, 2)
+                .and_then(cmd::parse_u64).unwrap_or(0);
+            check(matches!(memory_mib, 256 | 512), "frame pressure requires 256 or 512 MiB");
+            if mode == "init-recovery-pressure" {
+                check_init_recovery_pressure(memory_mib);
+            } else {
+                check_frame_pressure(memory_mib);
+            }
+            syscall::exit(0);
+        }
+        Some("external-mount-reads") => check_external_mount_reads(),
         Some("segments") => {
             check_segments();
             cmd::outln("segments-smoke-ok");
@@ -3991,7 +4723,7 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
                 "exec allows the previous segment address to be reused without exposing old contents");
             syscall::exit(0);
         }
-        #[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
+        #[cfg(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64"))]
         Some("segments-smp") => {
             let target = cmd::arg(argc as usize, argv as *const *const u8, 2)
                 .map(|arg| arg.parse().unwrap_or(0)).unwrap_or(1);
@@ -3999,9 +4731,11 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
             cmd::outln("segments-smp-smoke-ok");
             syscall::exit(0);
         }
-        #[cfg(any(target_arch = "mips64", target_arch = "x86_64"))]
+        #[cfg(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64"))]
         Some("smp") => check_smp(cmd::arg(argc as usize, argv as *const *const u8, 2)
             .and_then(|arg| arg.parse().ok()).unwrap_or(0)),
+        #[cfg(target_arch = "aarch64")]
+        Some("smp-control") => check_smp_control(),
         #[cfg(target_arch = "x86_64")]
         Some("tlb") => {
             check(ctl(syscall::getpid(), b"wired 0"), "wire the TLB test to CPU 0");
@@ -4013,10 +4747,20 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
         Some("hang-again") => exec_self(b"hang-done\0"),
         Some("hang-done") => exec_self(b"exit\0"),
         Some("exit") => syscall::exit(0),
+        #[cfg(target_arch = "powerpc")]
+        Some("ppc32") => {
+            check_bad_syscall_buffers();
+            check_powerpc_permissions();
+            check_async_notes();
+            check_text_execution();
+            check_fpregs();
+            cmd::outln("ppc32 process checks passed");
+            syscall::exit(0);
+        }
         #[cfg(target_arch = "powerpc64")]
         Some("power64") => {
             check_bad_syscall_buffers();
-            check_power64_permissions();
+            check_powerpc_permissions();
             check_async_notes();
             check_text_execution();
             check_fpregs();
@@ -4077,15 +4821,19 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
         Some("bad-exec") if argc == 3 => check_bad_exec(unsafe { *(argv as *const *const u8).add(2) }),
         Some("pipe") => check_pipes(),
         Some("pipe-mount") => check_pipe_mount(),
+        Some("pipe-mux-budget") => check_pipe_mux_budget(),
         Some("exportfs") => check_exportfs(),
         Some("exportfs-mount") => check_exportfs_mount(),
         Some("private-exportfs-mount") => check_private_exportfs_mount(),
         Some("ramfs-mount") => check_ramfs_mount(),
+        Some("ramfs-dependencies") => check_ramfs_dependencies(),
         Some("ramfs-persistent") if argc == 3 || argc == 4 => {
             let argv = argv as *const *const u8;
             check_ramfs_supervised(unsafe { *argv.add(2) }, argc == 4)
         }
         Some("network-budget") => check_network_budget(),
+        Some("network-pending") => check_network_pending(),
+        Some("network-connect-cancel") => check_tcp_connect_cancel(),
         Some("note-groups") => {
             check_note_groups();
             cmd::outln("note-groups-ok");

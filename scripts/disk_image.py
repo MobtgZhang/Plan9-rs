@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 PAGE = 4096
 MAGIC = {"root": b"P9ROOT1\0", "dump": b"P9DUMP1\0"}
 MACHINES = {"x86": 3, "x86_64": 62, "aarch64": 183, "riscv64": 243, "loongarch64": 258, "mips64el": 8,
-            "power64": 21, "sparc64": 43}
+            "ppc32": 20, "power64": 21, "sparc64": 43}
 
 
 def create_image(path, kind, size):
@@ -56,14 +56,14 @@ def dump_info(image):
         raise ValueError("no completed core on dump disk")
     endian = "<" if header[5] == 1 else ">"
     kind, machine, version = struct.unpack_from(endian + "HHI", header, 16)
-    if (endian == ">") != (machine in (MACHINES["power64"], MACHINES["sparc64"])):
+    if (endian == ">") != (machine in (MACHINES["ppc32"], MACHINES["power64"], MACHINES["sparc64"])):
         raise ValueError("core byte order does not match the machine")
     elf32 = header[4] == 1
     expected_header = 52 if elf32 else 64
     program = struct.Struct(endian + ("8I" if elf32 else "II6Q"))
     phoff = struct.unpack_from(endian + ("I" if elf32 else "Q"), header, 28 if elf32 else 32)[0]
     header_size, entry_size, count = struct.unpack_from(endian + "HHH", header, expected_header - 12)
-    if kind != 4 or machine not in MACHINES.values() or elf32 != (machine == MACHINES["x86"]) or version != 1 \
+    if kind != 4 or machine not in MACHINES.values() or elf32 != (machine in (MACHINES["x86"], MACHINES["ppc32"])) or version != 1 \
             or phoff != expected_header or header_size != expected_header or entry_size != program.size \
             or not 0 < count <= (PAGE - phoff) // entry_size:
         raise ValueError("invalid ELF core header")

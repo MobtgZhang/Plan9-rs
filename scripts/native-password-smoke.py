@@ -30,6 +30,7 @@ NATIVE_UPDATED = b"NativeChanged2026!"
 LEGACY_UPDATED = b"LegacyChanged2026!"
 RESTART_UPDATED = b"RestartChanged2026!"
 FOSSIL_PASSWORD = "FossilTest2026!"
+FOSSIL_ACCOUNTS = {b"backup": b"BackupTest2026!", b"reader": b"ReaderTest2026!"}
 POP_SECRET = b"host-pop-secret"
 
 
@@ -543,7 +544,7 @@ def fossil_write(binary, factotum, directory, address, key_file, protocol, passw
         if ready is None:
             if not select.select([process.stdout], [], [], 10)[0]:
                 raise RuntimeError("Fossil did not publish its address")
-            return int(process.stdout.readline().strip().rsplit(b":", 1)[1])
+            return process, int(process.stdout.readline().strip().rsplit(b":", 1)[1])
         deadline = time.monotonic() + 5
         while not ready.is_socket():
             if process.poll() is not None or time.monotonic() >= deadline:
@@ -577,6 +578,68 @@ def fossil_write(binary, factotum, directory, address, key_file, protocol, passw
         assert int.from_bytes(payload[:4], "little") == len(payload) - 4
         return payload[4:]
 
+    def complete_auth(call, client):
+        assert client(b"start proto=p9any role=client") == b"ok"
+
+        def from_server(expected=None):
+            data = get(call, 7, 2) + get(call, 7, 4096)
+            if expected is not None:
+                assert data == expected, data
+            assert client(b"write " + data) == b"ok"
+
+        def from_client(expected=None):
+            response = client(b"read")
+            assert response.startswith(b"ok "), response
+            data = response[3:]
+            if expected is not None:
+                assert data == expected, data
+            put(call, 7, data[:1])
+            put(call, 7, data[1:])
+
+        offer = f"{protocol}@{DOMAIN}"
+        if protocol == "dp9ik":
+            offer += f" p9sk1@{DOMAIN}"
+        from_server(f"v.2 {offer}\0".encode())
+        from_client(f"{protocol} {DOMAIN}\0".encode())
+        from_server(b"OK\0")
+        from_client()
+        from_server()
+        if protocol == "dp9ik":
+            from_client()
+        from_client()
+        from_server()
+        assert client(b"read") == b"done haveai"
+
+    @contextlib.contextmanager
+    def logged_in(port, identity):
+        with fossil_client(port) as call, factotum_file(clients[identity], b"rpc") as client:
+            assert call(102, struct.pack("<I", 7) + counted(identity) + counted(b""))[0] == 8
+            complete_auth(call, client)
+            call(104, attach(identity, b""))
+            call(120, struct.pack("<I", 7))
+            yield call
+
+    def walk(call, fid, name):
+        return call(110, struct.pack("<IIH", 1, fid, 1) + counted(name))
+
+    def check_roles(port, after_restart):
+        with fossil_client(port) as old_connection:
+            old_connection(104, attach(b"backup", b""), 107)
+        with logged_in(port, b"reader") as reader:
+            walk(reader, 2, b"written")
+            reader(112, struct.pack("<IB", 2, 0))
+            assert get(reader, 2, 64) == b"authenticated Fossil write"
+            walk(reader, 3, b"shared")
+            reader(112, struct.pack("<IB", 3, 0), 107)
+            reader(114, struct.pack("<I", 1) + counted(b"denied") + struct.pack("<IB", 0o644, 2), 107)
+        with logged_in(port, b"backup") as backup:
+            walk(backup, 2, b"shared")
+            backup(112, struct.pack("<IB", 2, 2))
+            data = b"service access" if after_restart else b"shared content"
+            assert get(backup, 2, 64) == data
+            if not after_restart:
+                put(backup, 2, b"service access")
+
     image_directory = directory / f"fossil-images-{protocol}"
     image_directory.mkdir(mode=0o700)
     image = image_directory / "rust-auth.image"
@@ -585,27 +648,33 @@ def fossil_write(binary, factotum, directory, address, key_file, protocol, passw
     namespace.mkdir(mode=0o700)
     user = USER.encode()
     with contextlib.ExitStack() as resources:
-        for role, identity in (("server", b"fossilhost"), ("client", user)):
+        clients = {}
+        accounts = [user, *FOSSIL_ACCOUNTS] if protocol == "dp9ik" else [user]
+        for identity in (b"fossilhost", *accounts):
+            role = identity.decode()
             keys = namespace / f"{role}.keys"
             row = next(line for line in key_file.read_bytes().splitlines() if line.startswith(identity + b" "))
             with os.fdopen(os.open(keys, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as output:
                 fields = row.split()
                 output.write(b" ".join(fields[:3] if protocol == "dp9ik" else fields[:2]) + b"\n")
             endpoint = namespace / f"{role}.sock"
-            flags = ["--server"] if role == "server" else []
+            flags = ["--server"] if identity == b"fossilhost" else []
             start(resources, [factotum, *flags, endpoint, DOMAIN, identity, keys, address], endpoint)
+            clients[identity] = endpoint
 
         policy = [USER]
         if protocol == "dp9ik":
             users = namespace / "users"
-            users.write_text(f"adm:{USER}::\nother:unchanged::\nwrite:write::{USER}\n", encoding="ascii")
+            users.write_text(f"adm:{USER}::backup\nbackup:backup::\nreader:reader::\n"
+                             f"other:unchanged::\nwrite:write::{USER},backup\n", encoding="ascii")
             policy = ["--users", users]
-        port = start(resources, [binary, image, "serve-write-auth", "127.0.0.1:0", namespace / "server.sock", *policy])
+        command = [binary, image, "serve-write-auth", "127.0.0.1:0", clients[b"fossilhost"], *policy]
+        server, port = start(resources, command)
         auth_body = struct.pack("<I", 7) + counted(user) + counted(b"")
         with fossil_client(port) as unauthenticated:
             unauthenticated(104, attach(user, b"", afid=0xffffffff), 107)
             unauthenticated(102, struct.pack("<I", 7) + counted(b"intruder") + counted(b""), 107)
-        with fossil_client(port) as mounted, factotum_file(namespace / "client.sock", b"rpc") as client:
+        with fossil_client(port) as mounted, factotum_file(clients[user], b"rpc") as client:
             assert mounted(102, auth_body)[0] == 8
             mounted(100, struct.pack("<I", 8192) + counted(b"9P2000"))
             mounted(104, attach(user, b""), 107)
@@ -613,36 +682,7 @@ def fossil_write(binary, factotum, directory, address, key_file, protocol, passw
             assert mounted(102, auth_body)[0] == 8
             mounted(104, attach(user, b""), 107)
             mounted(104, attach(user, b"main"), 107)
-            assert client(b"start proto=p9any role=client") == b"ok"
-
-            def from_server(expected=None):
-                data = get(mounted, 7, 2) + get(mounted, 7, 4096)
-                if expected is not None:
-                    assert data == expected, data
-                assert client(b"write " + data) == b"ok"
-
-            def from_client(expected=None):
-                response = client(b"read")
-                assert response.startswith(b"ok "), response
-                data = response[3:]
-                if expected is not None:
-                    assert data == expected, data
-                put(mounted, 7, data[:1])
-                put(mounted, 7, data[1:])
-
-            offer = f"{protocol}@{DOMAIN}"
-            if protocol == "dp9ik":
-                offer += f" p9sk1@{DOMAIN}"
-            from_server(f"v.2 {offer}\0".encode())
-            from_client(f"{protocol} {DOMAIN}\0".encode())
-            from_server(b"OK\0")
-            from_client()
-            from_server()
-            if protocol == "dp9ik":
-                from_client()
-            from_client()
-            from_server()
-            assert client(b"read") == b"done haveai"
+            complete_auth(mounted, client)
             with fossil_client(port) as unbound:
                 unbound(104, attach(user, b""), 107)
             mounted(104, attach(user, b"main"), 107)
@@ -655,6 +695,20 @@ def fossil_write(binary, factotum, directory, address, key_file, protocol, passw
             mounted(114, struct.pack("<I", 1) + counted(b"written") + struct.pack("<IB", 0o644, 2))
             put(mounted, 1, b"authenticated Fossil write")
             assert get(mounted, 1, 64) == b"authenticated Fossil write"
+        if protocol == "dp9ik":
+            with logged_in(port, user) as owner:
+                owner(114, struct.pack("<I", 1) + counted(b"shared") + struct.pack("<IB", 0o660, 2))
+                put(owner, 1, b"shared content")
+                # Tcreate masks inherited permissions. Set the group mode on the open fid.
+                stat = (b"\xff" * 19 + struct.pack("<I", 0o660) + b"\xff" * 16
+                        + counted(b"") + counted(b"") + counted(user) + counted(b""))
+                owner(126, struct.pack("<IHH", 1, len(stat) + 2, len(stat)) + stat)
+            check_roles(port, after_restart=False)
+            server.terminate()
+            server.wait(timeout=10)
+            _, port = start(resources, command)
+            check_roles(port, after_restart=True)
+            log.write(b"Fossil ordinary-user and shared-group service-account accesses passed before and after restart\n")
         if native_iso:
             profile = network_profile(address.rsplit(":", 1)[1]) + f"""
 auth/factotum -np
@@ -690,7 +744,7 @@ def main():
     if (args.plan9port or args.rust_factotum) and not (args.native_iso and args.plan9port and args.rust_factotum):
         parser.error("the native mount requires --native-iso, --plan9port and --rust-factotum")
     args.log.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=args.log.parent, prefix="auth-smoke-") as scratch, \
+    with tempfile.TemporaryDirectory(prefix="auth-smoke-") as scratch, \
             args.log.open("wb", buffering=0) as log:
         directory = Path(scratch)
         key_file = directory / "keys"
@@ -706,6 +760,12 @@ def main():
                                               timeout=10, check=True).stdout.strip()
                                for arguments in ((), ("dp9ik",))]
                 output.write(b"fossilhost " + b" ".join(fossil_keys) + b"\n")
+            if args.fossil_write:
+                for identity, password in FOSSIL_ACCOUNTS.items():
+                    keys = [subprocess.run([args.authsrv, "key", *options], input=password + b"\n",
+                                           capture_output=True, timeout=10, check=True).stdout.strip()
+                            for options in ((), ("dp9ik",))]
+                    output.write(identity + b" " + b" ".join(keys) + b"\n")
         with auth_server(args.authsrv, key_file, log) as address:
             assert b"authentication failed" in host_change(args.passwd, address, b"wrong", HOST_UPDATED, False)
             assert b"at least 8 bytes" in host_change(args.passwd, address, INITIAL, b"short", False)
