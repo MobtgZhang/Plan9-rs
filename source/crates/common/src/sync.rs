@@ -641,15 +641,19 @@ impl Semaphore {
 /// Atomic operations helper
 #[allow(dead_code)]
 pub mod atomic {
-    use core::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(target_has_atomic = "64")]
+    use core::sync::atomic::AtomicU64;
+    use core::sync::atomic::Ordering;
 
     /// Atomic add (fetch_add)
+    #[cfg(target_has_atomic = "64")]
     #[inline]
     pub fn xadd(v: &AtomicU64, n: u64) -> u64 {
         v.fetch_add(n, Ordering::Relaxed)
     }
 
     /// Atomic compare and swap (single word)
+    #[cfg(target_has_atomic = "64")]
     #[inline]
     pub fn cmpswap(v: &AtomicU64, old: u64, new: u64) -> bool {
         v.compare_exchange(old, new, Ordering::AcqRel, Ordering::Relaxed).is_ok()
@@ -662,12 +666,14 @@ pub mod atomic {
     }
 
     /// Store with release semantics
+    #[cfg(target_has_atomic = "64")]
     #[inline]
     pub fn store_release(v: &AtomicU64, val: u64) {
         v.store(val, Ordering::Release);
     }
 
     /// Load with acquire semantics
+    #[cfg(target_has_atomic = "64")]
     #[inline]
     pub fn load_acquire(v: &AtomicU64) -> u64 {
         v.load(Ordering::Acquire)

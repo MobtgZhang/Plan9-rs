@@ -253,7 +253,8 @@ pub mod crypto {
     /// generation for tests; for genuine cryptographic randomness the
     /// `security` crate's RNG should be wired in instead.
     pub fn random_bytes(len: usize) -> alloc::vec::Vec<u8> {
-        use core::sync::atomic::{AtomicU64, Ordering};
+        use crate::AtomicU64;
+        use core::sync::atomic::Ordering;
         static STATE: AtomicU64 = AtomicU64::new(0);
 
         // Seed once with a non-zero value derived from the function

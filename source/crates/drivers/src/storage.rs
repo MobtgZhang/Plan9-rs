@@ -193,6 +193,8 @@ impl Default for AtaDevice {
 pub struct AtaChannel {
     pub base: u16,
     pub ctrl: u16,
+    #[cfg(target_arch = "powerpc")]
+    macio: Option<u32>,
     pub bmide: u16,
     pub n_ien: bool,
     pub devices: [AtaDevice; 2],
@@ -212,12 +214,26 @@ impl AtaChannel {
         Self {
             base,
             ctrl,
+            #[cfg(target_arch = "powerpc")]
+            macio: None,
             bmide: 0,
             n_ien: false,
             devices: [AtaDevice::default(), AtaDevice::default()],
             bus_locked: false,
             selected_slave: false,
         }
+    }
+
+    /// Create a polling Mac I/O ATA channel.
+    ///
+    /// # Safety
+    /// `base` must be the physical address of an ATA task file with
+    /// registers spaced 16 bytes apart and device control at offset 0x160.
+    #[cfg(target_arch = "powerpc")]
+    pub unsafe fn macio(base: u32) -> Self {
+        let mut channel = Self::new(0, 0);
+        channel.macio = Some(base);
+        channel
     }
 
     /// Get shared instance of primary channel
@@ -252,43 +268,105 @@ impl AtaChannel {
         }
     }
 
+    fn read_byte(&self, register: u16) -> u8 {
+        #[cfg(target_arch = "powerpc")]
+        if let Some(base) = self.macio {
+            // SAFETY: macio() established the register window.
+            return unsafe {
+                let value = ((base + u32::from(register) * 16) as *const u8).read_volatile();
+                core::arch::asm!("eieio", options(nostack));
+                value
+            };
+        }
+        let port = if register == 0x16 { self.ctrl } else { self.base + register };
+        plan9_arch::hal::inb(port)
+    }
+
+    fn write_byte(&self, register: u16, value: u8) {
+        #[cfg(target_arch = "powerpc")]
+        if let Some(base) = self.macio {
+            // SAFETY: macio() established the register window.
+            unsafe {
+                ((base + u32::from(register) * 16) as *mut u8).write_volatile(value);
+                core::arch::asm!("eieio", options(nostack));
+            }
+            return;
+        }
+        let port = if register == 0x16 { self.ctrl } else { self.base + register };
+        plan9_arch::hal::outb(port, value);
+    }
+
+    fn read_data(&self) -> u16 {
+        #[cfg(target_arch = "powerpc")]
+        if let Some(base) = self.macio {
+            // The ATA data register transfers little-endian words.
+            return unsafe {
+                let value = (base as *const u16).read_volatile();
+                core::arch::asm!("eieio", options(nostack));
+                u16::from_le(value)
+            };
+        }
+        plan9_arch::hal::inw(self.base)
+    }
+
+    fn write_data(&self, value: u16) {
+        #[cfg(target_arch = "powerpc")]
+        if let Some(base) = self.macio {
+            unsafe {
+                (base as *mut u16).write_volatile(value.to_le());
+                core::arch::asm!("eieio", options(nostack));
+            }
+            return;
+        }
+        plan9_arch::hal::outw(self.base, value);
+    }
+
     fn write_register(&self, register: u16, value: u8) {
-        plan9_arch::hal::outb(self.base + (register - ata_reg::ATA_DATA), value);
+        self.write_byte(register - ata_reg::ATA_DATA, value);
+        #[cfg(target_arch = "powerpc")]
+        if self.macio.is_some() && matches!(register, ata_reg::ATA_HDDEVSEL | ata_reg::ATA_COMMAND) {
+            // ATA allows status from the previous command to linger after
+            // device selection or command issue. Four alternate reads give
+            // the selected device time to present its current status.
+            for _ in 0..4 {
+                self.alt_status();
+            }
+        }
     }
 
     pub fn disable_interrupts(&mut self) {
-        plan9_arch::hal::outb(self.ctrl, 2);
+        self.write_byte(0x16, 2);
         self.n_ien = true;
     }
 
     #[cfg(target_arch = "sparc64")]
     pub fn enable_interrupts(&mut self) {
-        plan9_arch::hal::outb(self.ctrl, 0);
+        self.write_byte(0x16, 0);
         self.n_ien = false;
     }
 
     /// Read ATA status register
     pub fn status(&self) -> u8 {
-        plan9_arch::hal::inb(self.base + 7)
+        self.read_byte(7)
     }
 
     /// Read ATA status with alternate register
     pub fn alt_status(&self) -> u8 {
-        plan9_arch::hal::inb(self.ctrl)
+        self.read_byte(0x16)
     }
 
     fn poll_status<T>(&self, timeout_ms: usize, mut check: impl FnMut(u8) -> Option<Result<T>>) -> Result<T> {
-        #[cfg(target_arch = "sparc64")]
+        #[cfg(any(target_arch = "sparc64", target_arch = "powerpc"))]
         let start = plan9_arch::hal::timer::ms_since_boot();
-        #[cfg(not(target_arch = "sparc64"))]
+        #[cfg(not(any(target_arch = "sparc64", target_arch = "powerpc")))]
         let mut polls = timeout_ms;
         loop {
             if let Some(result) = check(self.alt_status()) {
                 return result;
             }
-            #[cfg(target_arch = "sparc64")]
+            #[cfg(any(target_arch = "sparc64", target_arch = "powerpc"))]
             let expired = plan9_arch::hal::timer::ms_since_boot().wrapping_sub(start) >= timeout_ms as u64;
-            #[cfg(not(target_arch = "sparc64"))]
+            #[cfg(not(any(target_arch = "sparc64", target_arch = "powerpc")))]
             let expired = {
                 polls = polls.saturating_sub(1);
                 polls == 0
@@ -403,7 +481,7 @@ impl AtaChannel {
         let ptr = buf.as_mut_ptr();
         for i in 0..count {
             unsafe {
-                core::ptr::write(ptr.add(i), plan9_arch::hal::inw(self.base));
+                core::ptr::write(ptr.add(i), self.read_data());
             }
         }
         buf
@@ -463,7 +541,7 @@ impl AtaChannel {
 
             // Read 256 words (512 bytes)
             for _i in 0..256 {
-                let word = plan9_arch::hal::inw(self.base);
+                let word = self.read_data();
                 if total + 2 <= buffer.len() {
                     buffer[total] = (word & 0xFF) as u8;
                     buffer[total + 1] = ((word >> 8) & 0xFF) as u8;
@@ -504,7 +582,7 @@ impl AtaChannel {
             // Write 256 words (512 bytes)
             for _i in 0..256 {
                 let word = (buffer[total + 1] as u16) << 8 | buffer[total] as u16;
-                plan9_arch::hal::outw(self.base, word);
+                self.write_data(word);
                 total += 2;
             }
         }

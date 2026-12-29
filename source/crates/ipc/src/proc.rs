@@ -7,9 +7,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
-
-use crate::thread::{Thread, ThreadId};
+use crate::thread::{Thread, ThreadId, ThreadIds};
 
 /// Thread group identifier
 pub type ThreadGroupId = u64;
@@ -19,7 +17,7 @@ pub type ThreadGroupId = u64;
 pub struct ThreadProc {
     id: ThreadGroupId,
     threads: spin::Mutex<Vec<Arc<Thread>>>,
-    next_thread_id: AtomicU64,
+    next_thread_id: ThreadIds,
 }
 
 impl ThreadProc {
@@ -28,7 +26,7 @@ impl ThreadProc {
         Self {
             id: 0,
             threads: spin::Mutex::new(Vec::new()),
-            next_thread_id: AtomicU64::new(1),
+            next_thread_id: ThreadIds::new(),
         }
     }
 
@@ -54,7 +52,7 @@ impl ThreadProc {
 
     /// Allocate a new thread id within this group
     pub fn alloc_thread_id(&self) -> ThreadId {
-        self.next_thread_id.fetch_add(1, Ordering::SeqCst)
+        self.next_thread_id.allocate()
     }
 }
 

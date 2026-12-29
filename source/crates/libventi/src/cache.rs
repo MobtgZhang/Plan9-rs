@@ -8,7 +8,6 @@
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
 use crate::score::Score;
 
 /// Maximum number of blocks the cache will hold by default.
@@ -80,9 +79,9 @@ pub struct VtCache {
     /// Maximum number of blocks to keep.
     capacity: usize,
     /// Total number of cache hits since creation.
-    hits: AtomicU64,
+    hits: u64,
     /// Total number of cache misses since creation.
-    misses: AtomicU64,
+    misses: u64,
     /// Number of evictions performed.
     evictions: u64,
     /// Timestamp counter incremented on each access — used to order the
@@ -105,8 +104,8 @@ impl VtCache {
             lru_order: VecDeque::new(),
             dirty: BTreeSet::new(),
             capacity,
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
+            hits: 0,
+            misses: 0,
             evictions: 0,
             access_counter: 0,
             hit_window: VecDeque::new(),
@@ -137,12 +136,12 @@ impl VtCache {
 
     /// Number of cache hits since creation.
     pub fn hits(&self) -> u64 {
-        self.hits.load(Ordering::Relaxed)
+        self.hits
     }
 
     /// Number of cache misses since creation.
     pub fn misses(&self) -> u64 {
-        self.misses.load(Ordering::Relaxed)
+        self.misses
     }
 
     /// Total lookups (hits + misses).
@@ -180,13 +179,13 @@ impl VtCache {
         };
         
         if entry_clone.is_some() {
-            self.hits.fetch_add(1, Ordering::Relaxed);
+            self.hits = self.hits.wrapping_add(1);
             self.hit_window_push(true);
             // Move the entry to the back of the LRU deque.
             self.lru_order.retain(|s| s != score);
             self.lru_order.push_back(*score);
         } else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
+            self.misses = self.misses.wrapping_add(1);
             self.hit_window_push(false);
         }
         

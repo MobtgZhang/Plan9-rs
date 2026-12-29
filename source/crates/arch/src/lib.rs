@@ -26,6 +26,8 @@ pub mod riscv64;
 pub mod loongarch64;
 #[cfg(target_arch = "mips64")]
 pub mod mips64;
+#[cfg(target_arch = "powerpc")]
+pub mod power32;
 #[cfg(target_arch = "powerpc64")]
 pub mod power64;
 #[cfg(target_arch = "sparc64")]

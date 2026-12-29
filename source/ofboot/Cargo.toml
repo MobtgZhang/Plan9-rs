@@ -6,6 +6,9 @@ edition = "2021"
 [dependencies]
 plan9-bootfs = { path = "../crates/bootfs" }
 
+[target.'cfg(target_arch = "powerpc")'.dependencies]
+plan9-arch = { path = "../crates/arch" }
+
 [[bin]]
 name = "plan9_ofboot"
 path = "src/main.rs"

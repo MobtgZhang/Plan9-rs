@@ -1,0 +1,16 @@
+{
+  "arch": "powerpc",
+  "cpu": "7450",
+  "data-layout": "E-m:e-p:32:32-Fn32-i64:64-n32",
+  "executables": true,
+  "features": "-altivec",
+  "linker": "rust-lld",
+  "linker-flavor": "gnu-lld",
+  "llvm-target": "powerpc-unknown-none",
+  "max-atomic-width": 32,
+  "os": "none",
+  "panic-strategy": "abort",
+  "relocation-model": "static",
+  "target-endian": "big",
+  "target-pointer-width": 32
+}

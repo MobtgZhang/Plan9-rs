@@ -14,6 +14,8 @@ pub mod boot {
     pub use crate::sparc64::{early_init, paging_init};
     #[cfg(target_arch = "powerpc64")]
     pub use crate::power64::{early_init, paging_init};
+    #[cfg(target_arch = "powerpc")]
+    pub use crate::power32::{early_init, paging_init};
     #[cfg(target_arch = "mips64")]
     pub use crate::mips64::{early_init, paging_init};
     /// Early architecture bring-up (console, timer, trait registry).
@@ -50,6 +52,8 @@ pub mod paging {
     pub use crate::sparc64::paging::*;
     #[cfg(target_arch = "powerpc64")]
     pub use crate::power64::paging::*;
+    #[cfg(target_arch = "powerpc")]
+    pub use crate::power32::paging::*;
     #[cfg(target_arch = "mips64")]
     pub use crate::mips64::paging::*;
     #[cfg(target_arch = "x86_64")]
@@ -73,6 +77,8 @@ pub mod mmu {
     pub use crate::sparc64::mmu::*;
     #[cfg(target_arch = "powerpc64")]
     pub use crate::power64::mmu::*;
+    #[cfg(target_arch = "powerpc")]
+    pub use crate::power32::mmu::*;
     #[cfg(target_arch = "mips64")]
     pub use crate::mips64::mmu::*;
     #[cfg(target_arch = "x86_64")]
@@ -96,6 +102,8 @@ pub mod cpu {
     pub use crate::sparc64::cpu::{cli, disable_interrupts, enable_interrupts, hlt, interrupts_enabled, sti};
     #[cfg(target_arch = "powerpc64")]
     pub use crate::power64::cpu::{cli, disable_interrupts, enable_interrupts, hlt, interrupts_enabled, sti};
+    #[cfg(target_arch = "powerpc")]
+    pub use crate::power32::cpu::{cli, disable_interrupts, enable_interrupts, hlt, interrupts_enabled, sti};
     #[cfg(target_arch = "mips64")]
     pub use crate::mips64::cpu::{cli, disable_interrupts, enable_interrupts, hlt, interrupts_enabled, sti};
     #[cfg(target_arch = "x86_64")]
@@ -197,6 +205,8 @@ pub mod console {
     pub use crate::sparc64::uart::*;
     #[cfg(target_arch = "powerpc64")]
     pub use crate::power64::uart::*;
+    #[cfg(target_arch = "powerpc")]
+    pub use crate::power32::uart::*;
     #[cfg(target_arch = "mips64")]
     pub use crate::mips64::uart::*;
     #[cfg(target_arch = "x86_64")]
@@ -265,6 +275,8 @@ pub mod context {
     pub use crate::sparc64::context::*;
     #[cfg(target_arch = "powerpc64")]
     pub use crate::power64::context::*;
+    #[cfg(target_arch = "powerpc")]
+    pub use crate::power32::context::*;
     #[cfg(target_arch = "mips64")]
     pub use crate::mips64::context::*;
     #[cfg(target_arch = "x86_64")]
@@ -288,6 +300,8 @@ pub mod switch_to_user {
     pub use crate::sparc64::switch_to_user::*;
     #[cfg(target_arch = "powerpc64")]
     pub use crate::power64::switch_to_user::*;
+    #[cfg(target_arch = "powerpc")]
+    pub use crate::power32::switch_to_user::*;
     #[cfg(target_arch = "mips64")]
     pub use crate::mips64::switch_to_user::*;
     #[cfg(target_arch = "x86_64")]
@@ -311,6 +325,8 @@ pub mod timer {
     pub use crate::sparc64::timer::*;
     #[cfg(target_arch = "powerpc64")]
     pub use crate::power64::timer::*;
+    #[cfg(target_arch = "powerpc")]
+    pub use crate::power32::timer::*;
     #[cfg(target_arch = "mips64")]
     pub use crate::mips64::timer::*;
     #[cfg(target_arch = "x86_64")]
@@ -384,7 +400,7 @@ pub fn copy_kernel_half(dst_root: u64, src_root: u64) {
     crate::loongarch64::copy_kernel_half(dst_root, src_root);
     #[cfg(target_arch = "x86")]
     unsafe { crate::i386::paging::copy_kernel_mappings(dst_root, src_root) };
-    #[cfg(any(target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64"))]
+    #[cfg(any(target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
     let _ = (dst_root, src_root);
 }
 
@@ -403,7 +419,7 @@ pub fn register_frame_allocator(hook: fn() -> Option<u64>) {
     unsafe { crate::loongarch64::register_frame_allocator(hook) };
     #[cfg(target_arch = "x86")]
     crate::i386::paging::register_frame_allocator(hook);
-    #[cfg(any(target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64"))]
+    #[cfg(any(target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
     let _ = hook;
 }
 
@@ -418,6 +434,6 @@ pub fn set_switch_frame(frame_phys: u64) {
     crate::loongarch64::set_switch_frame(frame_phys);
     #[cfg(target_arch = "x86")]
     crate::i386::switch_to_user::set_switch_frame(frame_phys);
-    #[cfg(any(target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64"))]
+    #[cfg(any(target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
     let _ = frame_phys;
 }

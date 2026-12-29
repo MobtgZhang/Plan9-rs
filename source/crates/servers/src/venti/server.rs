@@ -10,7 +10,8 @@ use alloc::vec::Vec;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Mutex};
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicU64, AtomicBool, Ordering};
+use crate::AtomicU64;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::venti::{
     Score, BlockType, VentiServerConfig, VentiError, Arena, ArenaStats,

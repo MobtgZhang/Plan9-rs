@@ -9,30 +9,38 @@ use core::panic::PanicInfo;
 use plan9_bootfs::handoff;
 
 mod clock;
+#[cfg(any(not(target_arch = "powerpc"), plan9_of_kernel))]
 mod kernel;
+#[cfg(target_arch = "powerpc")]
+mod macg4;
 mod payload;
+#[cfg(not(target_arch = "powerpc"))]
 mod serial;
 #[cfg(target_arch = "powerpc64")]
 mod pseries;
 #[cfg(target_arch = "sparc64")]
 mod pci;
 
+#[cfg(target_arch = "powerpc")]
+core::arch::global_asm!(include_str!("ppc32.S"));
 #[cfg(target_arch = "powerpc64")]
 core::arch::global_asm!(include_str!("power64.S"));
 #[cfg(target_arch = "sparc64")]
 core::arch::global_asm!(include_str!("sparc64.S"));
 
+#[cfg(target_arch = "powerpc")]
+const PLATFORM: &str = "ppc32";
 #[cfg(target_arch = "powerpc64")]
 const PLATFORM: &str = "power64";
 #[cfg(target_arch = "sparc64")]
 const PLATFORM: &str = "sparc64";
 
-#[cfg(target_arch = "powerpc64")]
+#[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
 const PAGE_SIZE: Cell = 4096;
 #[cfg(target_arch = "sparc64")]
 const PAGE_SIZE: Cell = 8192;
 
-#[cfg(target_arch = "powerpc64")]
+#[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
 type Cell = u32;
 #[cfg(target_arch = "sparc64")]
 type Cell = u64;
@@ -159,7 +167,8 @@ fn be_cells(bytes: &[u8]) -> u64 {
 fn memory_ranges(firmware: &Firmware, property: &CStr, mut visit: impl FnMut(core::ops::Range<u64>) -> Option<()>) -> Option<()> {
     let root = firmware.find(c"/")?;
     let memory = firmware.find(c"/memory")?;
-    let addr_cells = firmware.property_u32(root, c"#address-cells").unwrap_or(2);
+    let default_addr_cells = if cfg!(target_arch = "powerpc") { 1 } else { 2 };
+    let addr_cells = firmware.property_u32(root, c"#address-cells").unwrap_or(default_addr_cells);
     let size_cells = firmware.property_u32(root, c"#size-cells").unwrap_or(1);
     if !(1..=2).contains(&addr_cells) || !(1..=2).contains(&size_cells) {
         return None;
@@ -208,8 +217,34 @@ fn available_memory(firmware: &Firmware, archive: &payload::Payload, mut visit: 
     })
 }
 
-fn prepare_handoff(firmware: &Firmware, console: &mut Console<'_>, chosen: Cell, block: &mut handoff::Block) -> Option<(u64, payload::Payload)> {
-    let archive = payload::Payload::locate(firmware, chosen)?;
+#[cfg(not(target_arch = "powerpc"))]
+fn check_memory_capacity(firmware: &Firmware, console: &mut Console<'_>) -> Option<()> {
+    const MINIMUM: u64 = 512 * 1024 * 1024;
+    let mut installed = 0u64;
+    let mut end = 0;
+    memory_ranges(firmware, c"reg", |range| {
+        if range.start < end {
+            return None;
+        }
+        installed = installed.checked_add(range.end - range.start)?;
+        end = range.end;
+        Some(())
+    })?;
+    if installed < MINIMUM {
+        let _ = writeln!(console, "open-firmware {PLATFORM}: requires at least 512 MiB of RAM");
+        return None;
+    }
+    Some(())
+}
+
+fn prepare_handoff(
+    firmware: &Firmware,
+    console: &mut Console<'_>,
+    chosen: Cell,
+    block: &mut handoff::Block,
+    archive: &payload::Payload,
+    mut loaded_kernel: Option<Range<u64>>,
+) -> Option<u64> {
     let rootfs = archive.rootfs()?;
     let root_range = archive.physical_range();
     let modules = [(rootfs.init_module.clone(), c"boot/init"), (root_range.clone(), c"rootfs.cpio")];
@@ -237,12 +272,22 @@ fn prepare_handoff(firmware: &Firmware, console: &mut Console<'_>, chosen: Cell,
     let cmdline = firmware.property(chosen, c"bootargs", &mut bootargs[..handoff::MAX_BOOT_ARGS - 1])
         .and_then(|_| CStr::from_bytes_until_nul(&bootargs).ok())
         .filter(|args| !args.is_empty() && args.to_str().is_ok());
+    if let Some(kernel) = &loaded_kernel {
+        writeln!(console, "open-firmware {PLATFORM}: loaded kernel {:#x}..{:#x}", kernel.start, kernel.end).ok()?;
+    }
     let generated = block.generate(c"Plan 9 Rust Open Firmware", |map| {
-        available_memory(firmware, &archive, |range| {
+        available_memory(firmware, archive, |range| {
+            if loaded_kernel.as_ref().is_some_and(|kernel| kernel.start < range.start) {
+                map.push_loaded_kernel(loaded_kernel.take()?)?;
+            }
             total = total.checked_add(range.end - range.start)?;
             writeln!(console, "  {:#018x}..{:#018x}", range.start, range.end).ok()?;
             map.push(range)
-        })
+        })?;
+        if let Some(kernel) = loaded_kernel {
+            map.push_loaded_kernel(kernel)?;
+        }
+        Some(())
     }, modules, routes, have_seed.then_some(&seed), pseries_pci, pseries_reboot, cmdline);
     for byte in &mut seed {
         unsafe { core::ptr::write_volatile(byte, 0) };
@@ -260,7 +305,7 @@ fn prepare_handoff(firmware: &Firmware, console: &mut Console<'_>, chosen: Cell,
     }
     writeln!(console, "open-firmware {PLATFORM}: boot info at physical {address:#x}, {} bytes",
         bytes.len()).ok()?;
-    Some((address, archive))
+    Some(address)
 }
 
 fn image_memory() -> core::ops::Range<u64> {
@@ -278,6 +323,7 @@ fn probe_mapped_memory(firmware: &Firmware) -> Option<Cell> {
         }
         let first_word = address as *mut u32;
         let last_word = (end - size_of::<u32>() as Cell) as *mut u32;
+        // SAFETY: firmware granted a writable, mapped page with this alignment.
         unsafe {
             first_word.write_volatile(0x504c_414e);
             last_word.write_volatile(0x3952_5553);
@@ -289,6 +335,7 @@ fn probe_mapped_memory(firmware: &Firmware) -> Option<Cell> {
     result
 }
 
+#[cfg(not(target_arch = "powerpc"))]
 fn probe_serial(firmware: &Firmware, frequency: u32) -> Option<()> {
     #[cfg(target_arch = "powerpc64")]
     let mut serial = serial::Serial::open(firmware)?;
@@ -336,7 +383,7 @@ fn boot_kernel(firmware: &Firmware, console: &mut Console<'_>, info: u64, archiv
     let (entry, segments) = kernel::segments()?;
     let mut ram_end = 0;
     memory_ranges(firmware, c"reg", |range| {
-        if range.start == 0 { ram_end = range.end.min(0x4000_0000); }
+        ram_end = ram_end.max(range.end);
         Some(())
     })?;
     if ram_end < 0x0600_0000 { return None; }
@@ -355,12 +402,17 @@ fn boot_kernel(firmware: &Firmware, console: &mut Console<'_>, info: u64, archiv
 }
 
 #[no_mangle]
+#[cfg(not(target_arch = "powerpc"))]
 extern "C" fn ofboot_main(client: Client) -> ! {
     let firmware = Firmware(client);
     let mut boot_info = handoff::Block::new();
     if let Some((chosen, mut console)) = firmware.find(c"/chosen").and_then(|chosen| Some((chosen, firmware.console(chosen)?))) {
         let _ = writeln!(console, "Plan 9 Rust Open Firmware entry ({PLATFORM})");
-        let handoff = prepare_handoff(&firmware, &mut console, chosen, &mut boot_info);
+        let handoff = check_memory_capacity(&firmware, &mut console)
+            .and_then(|()| payload::Payload::locate(&firmware, chosen)).and_then(|archive| {
+            let info = prepare_handoff(&firmware, &mut console, chosen, &mut boot_info, &archive, None)?;
+            Some((info, archive))
+        });
         if handoff.is_none() {
             let _ = writeln!(console, "open-firmware {PLATFORM}: boot info preparation failed");
         }

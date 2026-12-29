@@ -12,6 +12,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use alloc::string::String;
+#[cfg(target_has_atomic = "64")]
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
@@ -19,6 +20,37 @@ use crate::rendez::{Rendez, RendezvousError};
 
 /// Thread ID type
 pub type ThreadId = u64;
+
+#[derive(Debug)]
+pub(crate) struct ThreadIds {
+    #[cfg(target_has_atomic = "64")]
+    next: AtomicU64,
+    #[cfg(not(target_has_atomic = "64"))]
+    next: Mutex<u64>,
+}
+
+impl ThreadIds {
+    pub(crate) const fn new() -> Self {
+        Self {
+            #[cfg(target_has_atomic = "64")]
+            next: AtomicU64::new(1),
+            #[cfg(not(target_has_atomic = "64"))]
+            next: Mutex::new(1),
+        }
+    }
+
+    pub(crate) fn allocate(&self) -> ThreadId {
+        #[cfg(target_has_atomic = "64")]
+        return self.next.fetch_add(1, Ordering::SeqCst);
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let mut next = self.next.lock();
+            let result = *next;
+            *next = next.wrapping_add(1);
+            result
+        }
+    }
+}
 
 /// Thread state
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,11 +66,11 @@ pub enum ThreadState {
 pub const DEFAULT_STACK_SIZE: usize = 1024 * 1024;
 
 /// Global thread ID counter
-static THREAD_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+static THREAD_ID_COUNTER: ThreadIds = ThreadIds::new();
 
 /// Get next thread ID
 fn next_thread_id() -> ThreadId {
-    THREAD_ID_COUNTER.fetch_add(1, Ordering::SeqCst)
+    THREAD_ID_COUNTER.allocate()
 }
 
 // ============================================================================

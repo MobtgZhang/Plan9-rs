@@ -1,6 +1,8 @@
 use core::ops::Range;
 
-use crate::{image_memory, memory_ranges, Cell, Firmware, PAGE_SIZE};
+#[cfg(not(target_arch = "powerpc"))]
+use crate::Cell;
+use crate::{image_memory, memory_ranges, Firmware, PAGE_SIZE};
 
 pub(crate) struct RootFs {
     pub(crate) entries: usize,
@@ -16,8 +18,18 @@ pub(crate) struct Payload {
 }
 
 impl Payload {
+    #[cfg(not(target_arch = "powerpc"))]
     pub(crate) fn locate(firmware: &Firmware, chosen: Cell) -> Option<Self> {
         let (physical, size, virtual_address) = platform_payload(firmware, chosen)?;
+        Self::from_address(firmware, physical, size, virtual_address)
+    }
+
+    pub(crate) fn from_address(
+        firmware: &Firmware,
+        physical: u64,
+        size: u64,
+        virtual_address: u64,
+    ) -> Option<Self> {
         if size == 0 || size > isize::MAX as u64 || physical == 0 || virtual_address == 0 {
             return None;
         }
@@ -86,18 +98,22 @@ impl Payload {
 }
 
 fn user_entry(bytes: &[u8]) -> Option<u64> {
-    const HEADER_SIZE: usize = 64;
-    const PROGRAM_SIZE: usize = 56;
+    const ELF32: bool = cfg!(target_arch = "powerpc");
+    const CLASS: u8 = if ELF32 { 1 } else { 2 };
+    const HEADER_SIZE: usize = if ELF32 { 52 } else { 64 };
+    const PROGRAM_SIZE: usize = if ELF32 { 32 } else { 56 };
+    #[cfg(target_arch = "powerpc")]
+    const MACHINE: [u8; 2] = 20u16.to_be_bytes();
     #[cfg(target_arch = "sparc64")]
     const MACHINE: [u8; 2] = 43u16.to_be_bytes();
     #[cfg(target_arch = "powerpc64")]
     const MACHINE: [u8; 2] = 21u16.to_be_bytes();
 
     let header = bytes.get(..HEADER_SIZE)?;
-    if &header[..7] != b"\x7fELF\x02\x02\x01" || header[16..18] != [0, 2]
+    if header[..7] != [0x7f, b'E', b'L', b'F', CLASS, 2, 1] || header[16..18] != [0, 2]
         || header[18..20] != MACHINE || header[20..24] != [0, 0, 0, 1]
-        || header[52..54] != (HEADER_SIZE as u16).to_be_bytes()
-        || header[54..56] != (PROGRAM_SIZE as u16).to_be_bytes()
+        || header[HEADER_SIZE - 12..HEADER_SIZE - 10] != (HEADER_SIZE as u16).to_be_bytes()
+        || header[HEADER_SIZE - 10..HEADER_SIZE - 8] != (PROGRAM_SIZE as u16).to_be_bytes()
     {
         return None;
     }
@@ -107,8 +123,8 @@ fn user_entry(bytes: &[u8]) -> Option<u64> {
     }
 
     let entry = word(header, 24);
-    let offset = usize::try_from(word(header, 32)).ok()?;
-    let count = u16::from_be_bytes(header[56..58].try_into().ok()?) as usize;
+    let offset = usize::try_from(word(header, if ELF32 { 28 } else { 32 })).ok()?;
+    let count = u16::from_be_bytes(header[HEADER_SIZE - 8..HEADER_SIZE - 6].try_into().ok()?) as usize;
     let programs = bytes.get(offset..offset.checked_add(count * PROGRAM_SIZE)?)?;
     let mut executable = false;
     let mut previous_end: u64 = 0;
@@ -120,11 +136,11 @@ fn user_entry(bytes: &[u8]) -> Option<u64> {
         if kind != 1 {
             continue;
         }
-        let flags = program[7];
-        let offset = word(program, 8);
-        let address = word(program, 16);
-        let file_size = word(program, 32);
-        let memory_size = word(program, 40);
+        let flags = if ELF32 { integer(program, 24) } else { integer(program, 4) };
+        let offset = word(program, if ELF32 { 4 } else { 8 });
+        let address = word(program, if ELF32 { 8 } else { 16 });
+        let file_size = word(program, if ELF32 { 16 } else { 32 });
+        let memory_size = word(program, if ELF32 { 20 } else { 40 });
         let end = address.checked_add(memory_size)?;
         let page = u64::from(PAGE_SIZE);
         if !matches!(flags, 4 | 5 | 6) || address < previous_end || address < 0x4000_0000
@@ -133,6 +149,13 @@ fn user_entry(bytes: &[u8]) -> Option<u64> {
         {
             return None;
         }
+        #[cfg(target_arch = "powerpc")]
+        {
+            let segment = if flags == 5 { 0x4000_0000..0x5000_0000 } else { 0x5000_0000..0x6000_0000 };
+            if memory_size == 0 || address < segment.start || end > segment.end {
+                return None;
+            }
+        }
         previous_end = end.checked_next_multiple_of(page)?;
         executable |= flags == 5 && (address..address + file_size).contains(&entry);
     }
@@ -140,7 +163,15 @@ fn user_entry(bytes: &[u8]) -> Option<u64> {
 }
 
 fn word(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_be_bytes(bytes[offset..][..8].try_into().unwrap())
+    if cfg!(target_arch = "powerpc") {
+        u64::from(integer(bytes, offset))
+    } else {
+        u64::from_be_bytes(bytes[offset..offset + 8].try_into().unwrap())
+    }
+}
+
+fn integer(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
 
 #[cfg(target_arch = "powerpc64")]

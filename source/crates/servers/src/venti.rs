@@ -16,7 +16,8 @@ use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicU64, Ordering};
+use crate::AtomicU64;
+use core::sync::atomic::Ordering;
 
 #[cfg(feature = "std")]
 pub mod wire;

@@ -262,14 +262,7 @@ pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
 }
 
 /// Read PCI configuration dword
-#[cfg(not(any(
-    target_arch = "aarch64",
-    target_arch = "riscv64",
-    target_arch = "loongarch64",
-    target_arch = "mips64",
-    target_arch = "powerpc64",
-    target_arch = "sparc64"
-)))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
     // Write address to config address port
     crate::plan9_arch::hal::outl(PCI_CONFIG_ADDR, addr.0);
@@ -290,14 +283,7 @@ pub fn pci_config_write(addr: PciConfigAddr, val: u32) {
 }
 
 /// Write PCI configuration dword
-#[cfg(not(any(
-    target_arch = "aarch64",
-    target_arch = "riscv64",
-    target_arch = "loongarch64",
-    target_arch = "mips64",
-    target_arch = "powerpc64",
-    target_arch = "sparc64"
-)))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub fn pci_config_write(addr: PciConfigAddr, val: u32) {
     crate::plan9_arch::hal::outl(PCI_CONFIG_ADDR, addr.0);
     crate::plan9_arch::hal::outl(PCI_CONFIG_DATA, val);
@@ -376,6 +362,13 @@ pub fn pci_config_write(addr: PciConfigAddr, val: u32) {
     pseries_config(addr, 0, 4, Some(val));
 }
 
+// Until the Mac mini's PCI host is configured, report an empty bus.
+#[cfg(target_arch = "powerpc")]
+pub fn pci_config_read(_addr: PciConfigAddr) -> u32 { u32::MAX }
+
+#[cfg(target_arch = "powerpc")]
+pub fn pci_config_write(_addr: PciConfigAddr, _val: u32) {}
+
 /// Read PCI vendor/device ID
 pub fn pci_vendor_id(bus: u8, dev: u8, func: u8) -> u32 {
     let addr = PciConfigAddr::new(bus, dev, func, 0);
@@ -385,7 +378,9 @@ pub fn pci_vendor_id(bus: u8, dev: u8, func: u8) -> u32 {
 macro_rules! config_access {
     ($read:ident, $write:ident, $width:ty, $mask:literal, $in:ident, $out:ident, $load:literal, $store:literal) => {
         pub fn $read(bus: u8, dev: u8, func: u8, reg: u8) -> $width {
+            #[cfg(not(target_arch = "powerpc"))]
             let address = PciConfigAddr::new(bus, dev, func, reg);
+            #[cfg(not(target_arch = "powerpc"))]
             let offset = reg & $mask;
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
@@ -404,12 +399,19 @@ macro_rules! config_access {
                 }
                 value as $width
             }
+            #[cfg(target_arch = "powerpc")]
+            {
+                let _ = (bus, dev, func, reg);
+                <$width>::MAX
+            }
             #[cfg(target_arch = "powerpc64")]
             { pseries_config(address, offset, size_of::<$width>() as u32, None).unwrap_or(u32::MAX) as $width }
         }
 
         pub fn $write(bus: u8, dev: u8, func: u8, reg: u8, value: $width) {
+            #[cfg(not(target_arch = "powerpc"))]
             let address = PciConfigAddr::new(bus, dev, func, reg);
+            #[cfg(not(target_arch = "powerpc"))]
             let offset = reg & $mask;
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
@@ -424,6 +426,8 @@ macro_rules! config_access {
                 core::arch::asm!($store, addr = in(reg) sabre_config_addr(address) + u64::from(offset),
                     value = in(reg) u64::from(value), options(nostack, preserves_flags));
             }
+            #[cfg(target_arch = "powerpc")]
+            let _ = (bus, dev, func, reg, value);
             #[cfg(target_arch = "powerpc64")]
             { pseries_config(address, offset, size_of::<$width>() as u32, Some(u32::from(value))); }
         }

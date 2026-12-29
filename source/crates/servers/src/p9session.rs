@@ -9,7 +9,8 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use crate::AtomicU64;
+use core::sync::atomic::Ordering;
 use crate::net::protocol::{P9Error, Stat, Qid};
 
 // ============================================================================

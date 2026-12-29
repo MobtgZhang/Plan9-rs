@@ -13,6 +13,7 @@ pub const PSERIES_PCI: u32 = 0x504c_0004;
 pub const PSERIES_REBOOT: u32 = 0x504c_0005;
 pub const MAX_BOOT_ARGS: usize = 256;
 pub const RNG_SEED_SIZE: usize = 32;
+pub const LOADER_MEMORY: u32 = 1;
 pub const USABLE_MEMORY: u32 = 7;
 pub const MAX_REGIONS: usize = 192;
 pub const MAX_SABRE_ROUTES: usize = 64;
@@ -260,6 +261,15 @@ pub struct MemoryMap<'a> {
 
 impl MemoryMap<'_> {
     pub fn push(&mut self, range: Range<u64>) -> Option<()> {
+        self.push_region(range, USABLE_MEMORY)
+    }
+
+    /// Record RAM occupied by the loaded kernel without adding it to free RAM.
+    pub fn push_loaded_kernel(&mut self, range: Range<u64>) -> Option<()> {
+        self.push_region(range, LOADER_MEMORY)
+    }
+
+    fn push_region(&mut self, range: Range<u64>, kind: u32) -> Option<()> {
         if range.start < self.end || range.start >= range.end || self.count == MAX_REGIONS {
             return None;
         }
@@ -269,9 +279,11 @@ impl MemoryMap<'_> {
         set_u32(entry, 0, 24)?;
         entry[8..16].copy_from_slice(&range.start.to_ne_bytes());
         entry[16..24].copy_from_slice(&length.to_ne_bytes());
-        set_u32(entry, 24, USABLE_MEMORY)?;
+        set_u32(entry, 24, kind)?;
         self.count += 1;
-        self.total = self.total.checked_add(length)?;
+        if kind == USABLE_MEMORY {
+            self.total = self.total.checked_add(length)?;
+        }
         self.end = range.end;
         Some(())
     }

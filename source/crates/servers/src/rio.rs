@@ -193,8 +193,12 @@ pub fn reset() {
 mod tests {
     use super::*;
 
+    // Each scenario resets the same process-wide window table.
+    static SCENARIO: Spinlock<()> = Spinlock::new(());
+
     #[test]
     fn create_and_focus() {
+        let _scenario = SCENARIO.lock();
         reset();
         let a = new_window();
         let b = new_window();
@@ -207,6 +211,7 @@ mod tests {
 
     #[test]
     fn resize_and_label() {
+        let _scenario = SCENARIO.lock();
         reset();
         let id = new_window();
         assert!(resize(id, 800, 600));

@@ -46,34 +46,46 @@ pub const PD_INDEX_SHIFT: u32 = LARGE_PAGE_SHIFT;
 pub const PT_INDEX_SHIFT: u32 = PAGE_SHIFT;
 
 /// Memory region boundaries
-#[cfg(not(target_arch = "mips64"))]
+#[cfg(not(any(target_arch = "mips64", target_arch = "powerpc")))]
 pub const KERNEL_VIRT_BASE: u64 = 0xFFFF_8000_0000_0000;
 #[cfg(target_arch = "mips64")]
 pub const KERNEL_VIRT_BASE: u64 = PHYS_MEMORY_VIRT;
+#[cfg(target_arch = "powerpc")]
+pub const KERNEL_VIRT_BASE: u64 = PHYS_MEMORY_VIRT;
+#[cfg(not(target_arch = "powerpc"))]
 pub const KERNEL_VIRT_END: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+#[cfg(target_arch = "powerpc")]
+pub const KERNEL_VIRT_END: u64 = 0x3FFF_FFFF;
+#[cfg(not(target_arch = "powerpc"))]
 pub const USER_VIRT_BASE: u64 = 0x0000_0000_0000_0000;
-#[cfg(not(target_arch = "mips64"))]
+#[cfg(target_arch = "powerpc")]
+pub const USER_VIRT_BASE: u64 = 0x4000_0000;
+#[cfg(not(any(target_arch = "mips64", target_arch = "powerpc")))]
 pub const USER_VIRT_END: u64 = 0x0000_7FFF_FFFF_FFFF;
 #[cfg(target_arch = "mips64")]
 pub const USER_VIRT_END: u64 = 0x0000_00FF_FFFF_FFFF;
+#[cfg(target_arch = "powerpc")]
+pub const USER_VIRT_END: u64 = 0x7FFF_FFFF;
 
 /// Kernel image virtual base
-#[cfg(not(target_arch = "mips64"))]
+#[cfg(not(any(target_arch = "mips64", target_arch = "powerpc")))]
 pub const KERNEL_IMAGE_VIRT: u64 = 0xFFFF_8000_0010_0000;
 #[cfg(target_arch = "mips64")]
 pub const KERNEL_IMAGE_VIRT: u64 = KERNEL_VIRT_BASE | 0x0400_0000;
+#[cfg(target_arch = "powerpc")]
+pub const KERNEL_IMAGE_VIRT: u64 = 0x0200_0000;
 
 /// Physical memory virtual base (direct mapping)
-#[cfg(not(any(target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64")))]
+#[cfg(not(any(target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
 pub const PHYS_MEMORY_VIRT: u64 = 0xFFFF_8800_0000_0000;
 #[cfg(target_arch = "mips64")]
 pub const PHYS_MEMORY_VIRT: u64 = 0x9800_0000_0000_0000;
-#[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+#[cfg(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
 pub const PHYS_MEMORY_VIRT: u64 = 0;
 
-#[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+#[cfg(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
 const TABLE_VIRT_BASE: u64 = PHYS_MEMORY_VIRT;
-#[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
+#[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
 const TABLE_VIRT_BASE: u64 = KERNEL_VIRT_BASE;
 
 // ============================================================================
@@ -610,7 +622,7 @@ unsafe fn write_page_table_entry(table_virt: VirtAddr, index: usize, value: u64)
 /// Flush a single TLB entry for the given virtual address.
 #[inline(always)]
 pub fn invlpg(virt: VirtAddr) {
-    #[cfg(any(target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64"))]
+    #[cfg(any(target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
     super::mmu::invlpg(virt);
     #[cfg(target_arch = "x86_64")]
     unsafe {
@@ -622,7 +634,7 @@ pub fn invlpg(virt: VirtAddr) {
 /// subsequent TLB invalidation or page-table walk.
 #[inline(always)]
 pub fn paging_sfence() {
-    #[cfg(any(target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64"))]
+    #[cfg(any(target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
     super::cpu::sync();
     #[cfg(target_arch = "x86_64")]
     unsafe {
@@ -714,9 +726,9 @@ pub fn phys_to_virt(phys: PhysAddr) -> VirtAddr {
 
 /// Calculate physical address from kernel virtual address
 pub fn virt_to_phys(virt: VirtAddr) -> Option<PhysAddr> {
-    #[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+    #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
     return Some(PhysAddr::new(virt.as_u64()));
-    #[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
+    #[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
     return virt_addr::is_kernel(virt)
         .then(|| virt.as_u64().checked_sub(PHYS_MEMORY_VIRT).map(PhysAddr::new)).flatten();
 }
@@ -736,7 +748,13 @@ pub mod kernel_layout {
     /// Kernel data/bss section (read-write)
     pub fn data_virt() -> u64 { KERNEL_IMAGE_VIRT + 0x200000 }
     /// Kernel initial stack (down-growing)
+    #[cfg(not(target_arch = "powerpc"))]
     pub fn stack_virt() -> u64 { KERNEL_VIRT_END - 0x3FFF_FFFF - 1 }
+    #[cfg(target_arch = "powerpc")]
+    pub fn stack_virt() -> u64 {
+        unsafe extern "C" { static _bootstack_top: u8; }
+        &raw const _bootstack_top as u64
+    }
     /// Kernel heap start
     pub fn heap_start() -> u64 { KERNEL_IMAGE_VIRT + 0x400000 }
     /// Kernel heap end (grows upward)

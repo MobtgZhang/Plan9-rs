@@ -2,7 +2,7 @@ use core::ffi::CStr;
 
 use crate::{Cell, Firmware};
 
-#[cfg(target_arch = "powerpc64")]
+#[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
 const FREQUENCY: &CStr = c"timebase-frequency";
 #[cfg(target_arch = "sparc64")]
 const FREQUENCY: &CStr = c"clock-frequency";
@@ -35,6 +35,9 @@ pub(crate) fn counter() -> u64 {
     unsafe { core::arch::asm!("mftb {value}", value = out(reg) value, options(nomem, nostack)) };
     value
 }
+
+#[cfg(target_arch = "powerpc")]
+pub(crate) use plan9_arch::power32::timer::counter;
 
 #[cfg(target_arch = "sparc64")]
 pub(crate) fn counter() -> u64 {

@@ -19,7 +19,8 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use alloc::boxed::Box;
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use crate::AtomicU64;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 /// QID type flags
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
