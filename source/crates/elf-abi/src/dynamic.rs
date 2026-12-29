@@ -1,0 +1,415 @@
+//! Bounded eager relocations for the Plan9-rs ELF SDK.
+
+use super::{file_range, Image};
+
+pub const INTERPRETER: &[u8] = b"/lib/ld-plan9.so.1";
+pub const MAX_LIBRARIES: usize = 4;
+pub const MAX_FILE_SIZE: usize = 8 * 1024 * 1024;
+
+const NULL: u64 = 0;
+const NEEDED: u64 = 1;
+const PLTRELSZ: u64 = 2;
+const PLTGOT: u64 = 3;
+const HASH: u64 = 4;
+const STRTAB: u64 = 5;
+const SYMTAB: u64 = 6;
+const RELA: u64 = 7;
+const RELASZ: u64 = 8;
+const RELAENT: u64 = 9;
+const STRSZ: u64 = 10;
+const SYMENT: u64 = 11;
+const SONAME: u64 = 14;
+const REL: u64 = 17;
+const RELSZ: u64 = 18;
+const RELENT: u64 = 19;
+const PLTREL: u64 = 20;
+const JMPREL: u64 = 23;
+const VERSYM: u64 = 0x6fff_fff0;
+const VERDEF: u64 = 0x6fff_fffc;
+const VERDEFNUM: u64 = 0x6fff_fffd;
+const VERNEED: u64 = 0x6fff_fffe;
+const VERNEEDNUM: u64 = 0x6fff_ffff;
+const MIPS_LOCAL_GOTNO: u64 = 0x7000_000a;
+const MIPS_SYMTABNO: u64 = 0x7000_0011;
+const MIPS_GOTSYM: u64 = 0x7000_0013;
+const MAX_SYMBOLS: usize = 4096;
+const MAX_PATCHES: usize = 16384;
+const MAX_NAME: usize = 1024;
+
+pub struct Dynamic<'a> {
+    image: &'a Image,
+    file: &'a [u8],
+    entries: &'a [u8],
+    strings: &'a [u8],
+    symbols: &'a [u8],
+    hash: &'a [u8],
+    versions: Option<&'a [u8]>,
+}
+
+struct Symbol<'a> {
+    name: &'a [u8],
+    address: Option<u64>,
+    version: u16,
+    binding: u8,
+    kind: u8,
+    visibility: u8,
+}
+
+impl<'a> Dynamic<'a> {
+    pub fn parse(image: &'a Image, file: &'a [u8]) -> Option<Self> {
+        let word = image.format.word_size();
+        let dynamic = image.dynamic.clone()?;
+        if !image.segments.iter().any(|segment|
+            segment.file.start <= dynamic.start && dynamic.end <= segment.file.end)
+        {
+            return None;
+        }
+        let entries = file.get(dynamic)?;
+        if entries.len() % (2 * word) != 0 || entries.len() > 4096 {
+            return None;
+        }
+        let end = entries.chunks_exact(2 * word).position(|entry| image.format.word(entry, 0) == NULL)?;
+        let mut object = Self { image, file, entries: &entries[..end * 2 * word],
+            strings: &[], symbols: &[], hash: &[], versions: None };
+        for (tag, value) in object.tags() {
+            match tag {
+                // Constructors, search path overrides, text relocations, RELR,
+                // and ELF audit/filter objects need distinct runtime semantics.
+                12 | 13 | 15 | 16 | 22 | 25..=29 | 32..=37
+                | 0x6fff_fefa..=0x6fff_feff | 0x7fff_fffd | 0x7fff_ffff => return None,
+                30 if value & !8 != 0 => return None, // DF_BIND_NOW
+                0x6fff_fffb if value & !0x0800_0001 != 0 => return None, // NOW | PIE
+                _ => {}
+            }
+        }
+        object.strings = object.bytes(object.tag(STRTAB)?, object.tag(STRSZ)?)?;
+        let hash = object.tag(HASH)?;
+        let header = object.bytes(hash, 8)?;
+        let buckets = image.format.integer(header, 0) as usize;
+        let count = image.format.integer(header, 4) as usize;
+        if count == 0 || count > MAX_SYMBOLS || buckets == 0 || buckets > MAX_SYMBOLS {
+            return None;
+        }
+        object.hash = object.bytes(hash, (8 + (buckets + count) * 4) as u64)?;
+        let stride = if word == 4 { 16 } else { 24 };
+        if object.tag(SYMENT)? != stride as u64 {
+            return None;
+        }
+        object.symbols = object.bytes(object.tag(SYMTAB)?, (count * stride) as u64)?;
+        if let Some(versions) = object.tag(VERSYM) {
+            object.versions = Some(object.bytes(versions, (count * 2) as u64)?);
+        }
+        Some(object)
+    }
+
+    /// A dependency is resolved as a single component under the process's /lib.
+    pub fn needed(&self) -> impl Iterator<Item = Option<&'a [u8]>> + '_ {
+        self.tags().filter(|&(tag, _)| tag == NEEDED).map(|(_, offset)| {
+            let name = self.string(offset)?;
+            (!name.is_empty() && name.len() <= 127 && name != b"." && name != b".."
+                && name.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_')))
+                .then_some(name)
+        })
+    }
+
+    pub fn soname(&self) -> Option<&'a [u8]> {
+        self.string(self.tag(SONAME)?)
+    }
+
+    fn tags(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let format = self.image.format;
+        let word = format.word_size();
+        self.entries.chunks_exact(2 * word).map(move |entry|
+            (format.word(entry, 0), format.word(entry, word)))
+    }
+
+    fn tag(&self, name: u64) -> Option<u64> {
+        self.tags().find_map(|(tag, value)| (tag == name).then_some(value))
+    }
+
+    fn string(&self, offset: u64) -> Option<&'a [u8]> {
+        let tail = self.strings.get(usize::try_from(offset).ok()?..)?;
+        let end = tail.iter().take(MAX_NAME + 1).position(|&byte| byte == 0)?;
+        tail.get(..end)
+    }
+
+    fn bytes(&self, address: u64, size: u64) -> Option<&'a [u8]> {
+        let address = address.checked_add(self.image.bias)?;
+        let end = address.checked_add(size)?;
+        self.image.segments.iter().find_map(|segment| {
+            let offset = address.checked_sub(segment.memory.start)?;
+            if end > segment.memory.start + segment.file.len() as u64 {
+                return None;
+            }
+            self.file.get(file_range(segment.file.start as u64 + offset, size)?)
+        })
+    }
+
+    fn symbol(&self, index: usize) -> Option<Symbol<'a>> {
+        let format = self.image.format;
+        let stride = if format.elf32 { 16 } else { 24 };
+        let start = index.checked_mul(stride)?;
+        let entry = self.symbols.get(start..start.checked_add(stride)?)?;
+        let (value, info, other, section) = if format.elf32 {
+            (format.word(entry, 4), entry[12], entry[13], format.half(entry, 14))
+        } else {
+            (format.word(entry, 8), entry[4], entry[5], format.half(entry, 6))
+        };
+        let address = if section == 0 { None } else {
+            let address = value.checked_add(self.image.bias)?;
+            if section >= 0xff00 || !self.image.segments.iter().any(|segment| segment.memory.contains(&address)) {
+                return None;
+            }
+            Some(address)
+        };
+        Some(Symbol {
+            name: self.string(u64::from(format.integer(entry, 0)))?,
+            address,
+            version: self.versions.map_or(0, |data| format.half(data, index * 2)),
+            binding: info >> 4,
+            kind: info & 15,
+            visibility: other & 3,
+        })
+    }
+
+    fn required_version(&self, index: u16) -> Option<(&'a [u8], &'a [u8])> {
+        let format = self.image.format;
+        let mut address = self.tag(VERNEED)?;
+        for _ in 0..self.tag(VERNEEDNUM)?.min(64) {
+            let need = self.bytes(address, 16)?;
+            if format.half(need, 0) != 1 {
+                return None;
+            }
+            let library = self.string(u64::from(format.integer(need, 4)))?;
+            let mut aux = address.checked_add(u64::from(format.integer(need, 8)))?;
+            for _ in 0..format.half(need, 2).min(64) {
+                let entry = self.bytes(aux, 16)?;
+                if format.half(entry, 6) & 0x7fff == index {
+                    return Some((library, self.string(u64::from(format.integer(entry, 8)))?));
+                }
+                let Some(next) = add_next(aux, format.integer(entry, 12)) else { break };
+                aux = next;
+            }
+            address = add_next(address, format.integer(need, 12))?;
+        }
+        None
+    }
+
+    fn defined_version(&self, index: u16) -> Option<&'a [u8]> {
+        let format = self.image.format;
+        let mut address = self.tag(VERDEF)?;
+        for _ in 0..self.tag(VERDEFNUM)?.min(64) {
+            let definition = self.bytes(address, 20)?;
+            if format.half(definition, 0) != 1 {
+                return None;
+            }
+            if format.half(definition, 4) & 0x7fff == index {
+                let aux = address.checked_add(u64::from(format.integer(definition, 12)))?;
+                return self.string(u64::from(format.integer(self.bytes(aux, 8)?, 0)));
+            }
+            address = add_next(address, format.integer(definition, 16))?;
+        }
+        None
+    }
+
+    fn lookup(&self, name: &[u8], version: Option<(&[u8], &[u8])>) -> Option<u64> {
+        if version.is_some_and(|(library, _)| self.soname() != Some(library)) {
+            return None;
+        }
+        let format = self.image.format;
+        let buckets = format.integer(self.hash, 0) as usize;
+        let count = format.integer(self.hash, 4) as usize;
+        let offset = 8 + buckets * 4;
+        let mut index = format.integer(self.hash, 8 + (hash_name(name) as usize % buckets) * 4) as usize;
+        for _ in 0..count {
+            if index == 0 || index >= count {
+                return None;
+            }
+            if let Some(symbol) = self.symbol(index).filter(|symbol| symbol.name == name) {
+                let version_matches = match version {
+                    Some((_, required)) => self.defined_version(symbol.version & 0x7fff) == Some(required),
+                    None => symbol.version & 0x8000 == 0,
+                };
+                if matches!(symbol.binding, 1 | 2) && matches!(symbol.kind, 0..=2)
+                    && matches!(symbol.visibility, 0 | 3) && version_matches
+                {
+                    if let Some(address) = symbol.address {
+                        return Some(address);
+                    }
+                }
+            }
+            index = format.integer(self.hash, offset + index * 4) as usize;
+        }
+        None
+    }
+
+    fn resolve(&self, index: usize, scope: &[Dynamic<'_>]) -> Option<u64> {
+        let symbol = self.symbol(index)?;
+        if !matches!(symbol.kind, 0..=2) {
+            return None;
+        }
+        if symbol.binding == 0 || symbol.visibility != 0 {
+            return symbol.address;
+        }
+        let version = match (symbol.version & 0x7fff, symbol.address) {
+            (0 | 1, _) => None,
+            (index, None) => Some(self.required_version(index)?),
+            (_, Some(address)) => return Some(address),
+        };
+        scope.iter().find_map(|object| object.lookup(symbol.name, version))
+            .or(symbol.address)
+            .or((symbol.binding == 2).then_some(0))
+    }
+
+    fn writable_word(&self, relative: u64) -> Option<(u64, u64)> {
+        let address = relative.checked_add(self.image.bias)?;
+        let word = self.image.format.word_size() as u64;
+        let end = address.checked_add(word)?;
+        if address % word != 0 || !self.image.segments.iter().any(|segment|
+            segment.writable && segment.memory.start <= address && end <= segment.memory.end)
+        {
+            return None;
+        }
+        let addend = self.bytes(relative, word)
+            .map_or(0, |bytes| self.image.format.word(bytes, 0));
+        Some((address, addend))
+    }
+
+    fn patch(&self, relative: u64, value: u64, mut write: impl FnMut(u64, &[u8]) -> Option<()>) -> Option<()> {
+        let (address, _) = self.writable_word(relative)?;
+        let format = self.image.format;
+        match (format.elf32, format.little_endian) {
+            (true, true) => write(address, &(value as u32).to_le_bytes()),
+            (true, false) => write(address, &(value as u32).to_be_bytes()),
+            (false, true) => write(address, &value.to_le_bytes()),
+            (false, false) => write(address, &value.to_be_bytes()),
+        }
+    }
+
+    fn relocate_table(&self, scope: &[Dynamic<'_>], table: Table,
+        mut write: impl FnMut(u64, &[u8]) -> Option<()>) -> Option<()>
+    {
+        let format = self.image.format;
+        let word = format.word_size();
+        let stride = (if table.rela { 3 } else { 2 }) * word;
+        let size = usize::try_from(table.size).ok()?;
+        if size % stride != 0 || size / stride > MAX_PATCHES {
+            return None;
+        }
+        for entry in self.bytes(table.address, table.size)?.chunks_exact(stride) {
+            let relative = format.word(entry, 0);
+            let info = format.word(entry, word);
+            let (index, kind) = if format.elf32 {
+                ((info >> 8) as usize, info as u8 as u32)
+            } else if format.machine == 8 {
+                // N64 uses a native-endian symbol followed by four byte fields.
+                (format.integer(entry, word) as usize, u32::from_be_bytes(entry[12..16].try_into().ok()?))
+            } else {
+                ((info >> 32) as usize, info as u32)
+            };
+            if kind == 0 {
+                continue;
+            }
+            let (_, implicit) = self.writable_word(relative)?;
+            let addend = if table.rela { format.word(entry, 2 * word) } else { implicit };
+            let base = match relocation(format.machine, kind)? {
+                Relocation::Relative if index == 0 => self.image.bias,
+                Relocation::Address if index != 0 => self.resolve(index, scope)?,
+                Relocation::Slot if index != 0 => {
+                    self.patch(relative, self.resolve(index, scope)?, &mut write)?;
+                    continue;
+                }
+                Relocation::Mips if index == 0 => self.image.bias,
+                Relocation::Mips => self.resolve(index, scope)?,
+                _ => return None,
+            };
+            self.patch(relative, base.wrapping_add(addend), &mut write)?;
+        }
+        Some(())
+    }
+
+    fn relocate(&self, scope: &[Dynamic<'_>], mut write: impl FnMut(u64, &[u8]) -> Option<()>) -> Option<()> {
+        let word = self.image.format.word_size() as u64;
+        for (address, size, entry, rela) in [(RELA, RELASZ, RELAENT, true), (REL, RELSZ, RELENT, false)] {
+            if let Some(address) = self.tag(address) {
+                if self.tag(entry)? != word * if rela { 3 } else { 2 } {
+                    return None;
+                }
+                self.relocate_table(scope, Table { address, size: self.tag(size)?, rela }, &mut write)?;
+            } else if self.tag(size).is_some_and(|size| size != 0) {
+                return None;
+            }
+        }
+        if let Some(address) = self.tag(JMPREL) {
+            let rela = match self.tag(PLTREL)? {
+                RELA => true,
+                REL => false,
+                _ => return None,
+            };
+            self.relocate_table(scope, Table { address, size: self.tag(PLTRELSZ)?, rela }, &mut write)?;
+        }
+        if self.image.format.machine == 8 {
+            if let Some(got) = self.tag(PLTGOT) {
+                let local = self.tag(MIPS_LOCAL_GOTNO)?;
+                let first = self.tag(MIPS_GOTSYM)?;
+                let symbols = self.tag(MIPS_SYMTABNO)?;
+                if !(2..=MAX_PATCHES as u64).contains(&local) || first > symbols || symbols > MAX_SYMBOLS as u64 {
+                    return None;
+                }
+                for index in 2..local {
+                    let address = got.checked_add(index * word)?;
+                    let (_, value) = self.writable_word(address)?;
+                    self.patch(address, value.wrapping_add(self.image.bias), &mut write)?;
+                }
+                for index in first..symbols {
+                    let address = got.checked_add((local + index - first) * word)?;
+                    self.patch(address, self.resolve(index as usize, scope)?, &mut write)?;
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+pub fn relocate(objects: &[Dynamic<'_>], mut write: impl FnMut(u64, &[u8]) -> Option<()>) -> Option<()> {
+    for object in objects {
+        object.relocate(objects, &mut write)?;
+    }
+    Some(())
+}
+
+struct Table {
+    address: u64,
+    size: u64,
+    rela: bool,
+}
+
+enum Relocation { Relative, Address, Slot, Mips }
+
+fn relocation(machine: u16, kind: u32) -> Option<Relocation> {
+    use Relocation::*;
+    Some(match (machine, kind) {
+        (3 | 62, 8) | (183, 1027) | (243 | 258, 3) | (20 | 21 | 43, 22) => Relative,
+        (3 | 62 | 20, 1) | (183, 257) | (243 | 258, 2) | (21, 38) | (43, 32) => Address,
+        (3 | 62, 6 | 7) | (20 | 21, 20 | 21) | (183, 1025 | 1026)
+        | (243 | 258, 5) | (43, 20) => Slot,
+        (8, 0x0000_1203) => Mips,
+        _ => return None,
+    })
+}
+
+fn add_next(address: u64, next: u32) -> Option<u64> {
+    (next != 0).then_some(())?;
+    address.checked_add(u64::from(next))
+}
+
+fn hash_name(name: &[u8]) -> u32 {
+    let mut hash = 0u32;
+    for &byte in name {
+        hash = (hash << 4).wrapping_add(u32::from(byte));
+        let high = hash & 0xf000_0000;
+        hash ^= high >> 24;
+        hash &= !high;
+    }
+    hash
+}

@@ -26,6 +26,8 @@ int64_t plan9_create(const char *path, uint32_t mode, uint32_t permissions);
 int64_t plan9_read(int64_t fd, void *data, size_t size);
 int64_t plan9_write(int64_t fd, const void *data, size_t size);
 int64_t plan9_close(int64_t fd);
+/* Terminates the calling process. */
+void plan9_exit(int32_t status);
 
 #ifdef __cplusplus
 }

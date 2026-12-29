@@ -158,6 +158,31 @@ global_asm!(
     ".size _start, .-_start",
 );
 
+#[cfg(target_arch = "powerpc")]
+global_asm!(
+    ".section .text.start,\"ax\",@progbits",
+    ".globl _start",
+    ".type _start,@function",
+    "_start:",
+    // cmd_main takes two u64 arguments. Pass the ELF32 stack values in
+    // the low words of the big-endian r3:r4 and r5:r6 argument pairs.
+    "li 3,0",
+    "lwz 4,0(1)",
+    "li 5,0",
+    "addi 6,1,4",
+    "li 0,0",
+    "stwu 0,-16(1)",
+    "bl cmd_main",
+    "b {exit}",
+    ".size _start, .-_start",
+    exit = sym power32_elf_exit,
+);
+
+#[cfg(target_arch = "powerpc")]
+extern "C" fn power32_elf_exit(status: i32) -> ! {
+    plan9_libsys::exit(status)
+}
+
 #[cfg(target_arch = "sparc64")]
 global_asm!(
     ".section .text.start,\"ax\",@progbits",

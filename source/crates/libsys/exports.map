@@ -7,5 +7,6 @@ PLAN9_SYS_1 {
         plan9_read;
         plan9_write;
         plan9_close;
+        plan9_exit;
     local: *;
 };

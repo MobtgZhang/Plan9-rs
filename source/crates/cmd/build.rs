@@ -9,6 +9,7 @@ fn main() {
         Ok("mips64") => "user-mips64el.ld",
         Ok("x86") => "user-x86.ld",
         Ok("sparc64" | "powerpc64") => "user-of.ld",
+        Ok("powerpc") => "user-ppc32.ld",
         _ => return,
     };
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();

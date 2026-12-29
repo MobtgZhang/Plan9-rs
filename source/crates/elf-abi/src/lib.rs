@@ -12,6 +12,7 @@ pub mod image;
 pub mod error {
     pub const EBADFD: i64 = -4;
     pub const ENOENT: i64 = -12;
+    pub const ENOTSUP: i64 = -38;
     pub const EROFS: i64 = -39;
 }
 
@@ -166,7 +167,9 @@ pub mod nr {
     pub const THREADEXIT: usize = 85;
     /// threadwait - wait for thread
     pub const THREADWAIT: usize = 86;
-    pub const NUM: usize = THREADWAIT + 1;
+    /// rename - move an entry on the same filesystem without replacing an existing name
+    pub const RENAME: usize = 87;
+    pub const NUM: usize = RENAME + 1;
 }
 
 /// Plan 9 rfork ABI flags supported by this kernel.

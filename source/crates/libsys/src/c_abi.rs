@@ -48,3 +48,8 @@ pub extern "C" fn plan9_close(fd: i64) -> i64 {
     }
     crate::close(fd)
 }
+
+#[no_mangle]
+pub extern "C" fn plan9_exit(status: i32) -> ! {
+    crate::exit(status)
+}

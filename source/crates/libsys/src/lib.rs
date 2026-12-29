@@ -10,6 +10,8 @@
 use core::arch::asm;
 #[cfg(target_arch = "x86")]
 include!("../../i386-syscall.rs");
+#[cfg(target_arch = "powerpc")]
+include!("../../power32-syscall.rs");
 #[cfg(any(target_arch = "sparc64", target_arch = "powerpc64"))]
 include!("../../of-syscall.rs");
 
@@ -85,10 +87,12 @@ pub use nr::{
     THREADCREATE as SYS_THREADCREATE,
     THREADEXIT as SYS_THREADEXIT,
     THREADWAIT as SYS_THREADWAIT,
+    RENAME as SYS_RENAME,
 };
 pub use plan9_elf_abi::rfork::*;
 
-pub use plan9_elf_abi::error::ENOENT;
+pub use plan9_elf_abi::error::{ENOENT, ENOTSUP};
+pub const ENOMEM: i64 = -2;
 pub const EINTR: i64 = -13;
 pub const EAGAIN: i64 = -14;
 pub const EBUSY: i64 = -25;
@@ -114,6 +118,8 @@ pub unsafe fn syscall0(n: usize) -> i64 {
     return __plan9_of_syscall(n, 0, 0, 0, 0, 0);
     #[cfg(target_arch = "x86")]
     return i386_syscall(n, [0; 6]);
+    #[cfg(target_arch = "powerpc")]
+    return power32_syscall(n, [0; 6]);
     #[cfg(target_arch = "mips64")]
     return mips_syscall(n, [0; 5]);
     #[cfg(target_arch = "x86_64")]
@@ -173,6 +179,8 @@ pub unsafe fn syscall1(n: usize, a0: u64) -> i64 {
     return __plan9_of_syscall(n, a0, 0, 0, 0, 0);
     #[cfg(target_arch = "x86")]
     return i386_syscall(n, [a0, 0, 0, 0, 0, 0]);
+    #[cfg(target_arch = "powerpc")]
+    return power32_syscall(n, [a0, 0, 0, 0, 0, 0]);
     #[cfg(target_arch = "mips64")]
     return mips_syscall(n, [a0, 0, 0, 0, 0]);
     #[cfg(target_arch = "x86_64")]
@@ -233,6 +241,8 @@ pub unsafe fn syscall2(n: usize, a0: u64, a1: u64) -> i64 {
     return __plan9_of_syscall(n, a0, a1, 0, 0, 0);
     #[cfg(target_arch = "x86")]
     return i386_syscall(n, [a0, a1, 0, 0, 0, 0]);
+    #[cfg(target_arch = "powerpc")]
+    return power32_syscall(n, [a0, a1, 0, 0, 0, 0]);
     #[cfg(target_arch = "mips64")]
     return mips_syscall(n, [a0, a1, 0, 0, 0]);
     #[cfg(target_arch = "x86_64")]
@@ -297,6 +307,8 @@ pub unsafe fn syscall3(n: usize, a0: u64, a1: u64, a2: u64) -> i64 {
     return __plan9_of_syscall(n, a0, a1, a2, 0, 0);
     #[cfg(target_arch = "x86")]
     return i386_syscall(n, [a0, a1, a2, 0, 0, 0]);
+    #[cfg(target_arch = "powerpc")]
+    return power32_syscall(n, [a0, a1, a2, 0, 0, 0]);
     #[cfg(target_arch = "mips64")]
     return mips_syscall(n, [a0, a1, a2, 0, 0]);
     #[cfg(target_arch = "x86_64")]
@@ -370,6 +382,8 @@ unsafe fn syscall5(n: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64
     return __plan9_of_syscall(n, a0, a1, a2, a3, a4);
     #[cfg(target_arch = "x86")]
     return i386_syscall(n, [a0, a1, a2, a3, a4, 0]);
+    #[cfg(target_arch = "powerpc")]
+    return power32_syscall(n, [a0, a1, a2, a3, a4, 0]);
     #[cfg(target_arch = "mips64")]
     return mips_syscall(n, [a0, a1, a2, a3, a4]);
     #[cfg(target_arch = "x86_64")]
@@ -522,6 +536,11 @@ pub fn create_into(path: *const u8, mode: u32, perm: u32, destination: i64) -> i
 /// Remove a file (Plan 9 `remove`).
 pub fn remove(path: *const u8) -> i64 {
     unsafe { syscall1(SYS_REMOVE, path as u64) }
+}
+
+/// Move an entry without replacing an existing destination.
+pub fn rename(source: *const u8, destination: *const u8) -> i64 {
+    unsafe { syscall2(SYS_RENAME, source as u64, destination as u64) }
 }
 
 pub fn symlink(target: *const u8, path: *const u8) -> i64 {

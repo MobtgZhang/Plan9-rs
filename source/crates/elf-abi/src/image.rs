@@ -1,11 +1,15 @@
-//! Static executable image format used by the kernel's ELF loader.
+//! Executable image format used by the kernel's ELF loader.
 
 use alloc::vec::Vec;
 use core::ops::{Range, RangeInclusive};
 
+#[path = "dynamic.rs"]
+pub mod dynamic;
+
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
+const PT_TLS: u32 = 7;
 
 pub struct LoadSegment {
     pub file: Range<usize>,
@@ -17,10 +21,29 @@ pub struct LoadSegment {
 pub struct Image {
     pub entry: u64,
     pub segments: Vec<LoadSegment>,
+    /// Absolute interpreter pathname in the source file, without its NUL.
+    pub interpreter: Option<Range<usize>>,
+    pub program_headers: Option<ProgramHeaders>,
+    pub(crate) dynamic: Option<Range<usize>>,
     linked_range: Range<u64>,
     pointer_sections: Vec<Range<usize>>,
     bias: u64,
     format: Format,
+}
+
+#[derive(Clone, Copy)]
+pub struct ProgramHeaders {
+    pub address: u64,
+    pub size: usize,
+    pub count: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Load {
+    Static,
+    Executable { pie_bias: u64 },
+    Interpreter,
+    Library,
 }
 
 impl Image {
@@ -29,6 +52,9 @@ impl Image {
         Self {
             entry,
             segments,
+            interpreter: None,
+            program_headers: None,
+            dynamic: None,
             linked_range: 0..0,
             pointer_sections: Vec::new(),
             bias: 0,
@@ -78,6 +104,26 @@ impl Format {
     }
 
     pub fn parse(self, data: &[u8], bias: u64, memory: Range<u64>) -> Option<Image> {
+        self.parse_image(data, bias, memory, Load::Static)
+    }
+
+    pub fn parse_executable(self, data: &[u8], bias: u64, pie_bias: u64, memory: Range<u64>) -> Option<Image> {
+        self.parse_image(data, bias, memory, Load::Executable { pie_bias })
+    }
+
+    /// The interpreter owns its own dynamic relocations and cannot request
+    /// a second interpreter. ET_DYN is based at the start of the supplied window.
+    pub fn parse_interpreter(self, data: &[u8], memory: Range<u64>) -> Option<(Image, u64)> {
+        let image = self.parse_image(data, 0, memory, Load::Interpreter)?;
+        let base = image.bias;
+        Some((image, base))
+    }
+
+    pub fn parse_library(self, data: &[u8], memory: Range<u64>) -> Option<Image> {
+        self.parse_image(data, memory.start, memory, Load::Library)
+    }
+
+    fn parse_image(self, data: &[u8], bias: u64, memory: Range<u64>, load: Load) -> Option<Image> {
         let word = self.word_size();
         let header_size = if self.elf32 { 52 } else { 64 };
         let program_size = if self.elf32 { 32 } else { 56 };
@@ -91,21 +137,71 @@ impl Format {
             return None;
         }
 
-        let entry = self.word(header, 24).checked_add(bias)?;
         let program_offset = self.word(header, 24 + word);
         let program_stride = usize::from(self.half(header, header_size - 10));
         let program_count = usize::from(self.half(header, header_size - 8));
         if program_offset < header_size as u64 || program_stride < program_size || program_count == 0 {
             return None;
         }
-        let programs = data.get(file_range(program_offset, (program_stride * program_count) as u64)?)?;
+        let program_file = file_range(program_offset, program_stride.checked_mul(program_count)? as u64)?;
+        let programs = data.get(program_file.clone())?;
+        let mut interpreter = None;
+        let mut dynamic = None;
+        let mut tls = false;
+        for program in programs.chunks_exact(program_stride) {
+            match self.integer(program, 0) {
+                PT_DYNAMIC => {
+                    if dynamic.is_some() || load == Load::Static {
+                        return None;
+                    }
+                    let offset = self.word(program, if self.elf32 { 4 } else { 8 });
+                    let size = self.word(program, if self.elf32 { 16 } else { 32 });
+                    let range = file_range(offset, size)?;
+                    data.get(range.clone())?;
+                    dynamic = Some(range);
+                }
+                PT_INTERP if matches!(load, Load::Executable { .. }) && interpreter.is_none() => {
+                    let offset = self.word(program, if self.elf32 { 4 } else { 8 });
+                    let length = self.word(program, if self.elf32 { 16 } else { 32 });
+                    if !(2..=4096).contains(&length) {
+                        return None;
+                    }
+                    let mut range = file_range(offset, length)?;
+                    let path = data.get(range.clone())?.strip_suffix(&[0])?;
+                    if path.first() != Some(&b'/') || path.contains(&0) {
+                        return None;
+                    }
+                    range.end -= 1;
+                    interpreter = Some(range);
+                }
+                PT_INTERP => return None,
+                PT_TLS => tls = true,
+                _ => {}
+            }
+        }
+        let eager = load == Load::Library
+            || interpreter.as_ref().is_some_and(|path| &data[path.clone()] == dynamic::INTERPRETER);
+        if eager && (tls || dynamic.is_none()) {
+            return None;
+        }
+        if dynamic.is_some() && interpreter.is_none() && !matches!(load, Load::Interpreter | Load::Library) {
+            return None;
+        }
+        let pie = self.half(header, 16) == 3;
+        if load == Load::Library && (!pie || dynamic.is_none()) {
+            return None;
+        }
+        let bias = match load {
+            Load::Executable { pie_bias } if interpreter.is_some() && pie => pie_bias,
+            Load::Executable { .. } if interpreter.is_some() => 0,
+            Load::Interpreter if pie => memory.start,
+            _ => bias,
+        };
+        let entry = self.word(header, 24).checked_add(bias)?;
         let mut segments = Vec::new();
         for program in programs.chunks_exact(program_stride) {
             match self.integer(program, 0) {
                 PT_LOAD => {}
-                // Running without the interpreter or relocations would enter
-                // user mode with an incomplete executable image.
-                PT_DYNAMIC | PT_INTERP => return None,
                 _ => continue,
             }
             let (flags, offset, address, file_size, memory_size) = if self.elf32 {
@@ -142,15 +238,31 @@ impl Format {
             segments.try_reserve(1).ok()?;
             segments.push(LoadSegment { file, memory: start..end, writable: flags & 2 != 0, executable: flags & 1 != 0 });
         }
-        if !segments.iter().any(|segment| segment.executable && segment.memory.contains(&entry)) {
+        if load != Load::Library && !segments.iter().any(|segment| segment.executable && segment.memory.contains(&entry)) {
             return None;
         }
         let lo = segments.iter().map(|segment| segment.memory.start - bias).min()?;
         let hi = segments.iter().map(|segment| segment.memory.end - bias).max()?;
-        let pointer_sections = if bias != 0 { self.pointer_sections(data, header)? } else { Vec::new() };
-        Some(Image { entry, segments, linked_range: lo..hi, pointer_sections, bias, format: self })
+        let program_headers = if interpreter.is_some() {
+            let segment = segments.iter().find(|segment| {
+                segment.file.start <= program_file.start && program_file.end <= segment.file.end
+            })?;
+            Some(ProgramHeaders {
+                address: segment.memory.start + (program_file.start - segment.file.start) as u64,
+                size: program_stride,
+                count: program_count,
+            })
+        } else {
+            None
+        };
+        let pointer_sections = if bias != 0 && interpreter.is_none() && !matches!(load, Load::Interpreter | Load::Library) {
+            self.pointer_sections(data, header)?
+        } else {
+            Vec::new()
+        };
+        Some(Image { entry, segments, interpreter, program_headers, dynamic, linked_range: lo..hi,
+            pointer_sections, bias, format: self })
     }
-
 
     fn pointer_sections(self, data: &[u8], header: &[u8]) -> Option<Vec<Range<usize>>> {
         let word = self.word_size();
@@ -167,7 +279,7 @@ impl Format {
         if stride < section_size || names_index >= count {
             return None;
         }
-        let sections = data.get(file_range(offset, (stride * count) as u64)?)?;
+        let sections = data.get(file_range(offset, stride.checked_mul(count)? as u64)?)?;
         let bounds = |section: &[u8]| file_range(self.word(section, 8 + 2 * word), self.word(section, 8 + 3 * word));
         let names = data.get(bounds(&sections[names_index * stride..][..stride])?)?;
         for section in sections.chunks_exact(stride) {
@@ -185,7 +297,6 @@ impl Format {
         }
         Some(ranges)
     }
-
 
     fn load_pages(self, memory: &Range<u64>) -> RangeInclusive<u64> {
         let page_size = self.page_size as u64;
