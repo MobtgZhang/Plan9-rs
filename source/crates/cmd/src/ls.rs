@@ -206,20 +206,17 @@ fn octal(v: u32, buf: &mut [u8; 8]) -> &str {
     core::str::from_utf8(&buf[..n]).unwrap_or("0")
 }
 
-/// Split "a b c d\n" into the four fields.
+/// The name may contain spaces. The three numeric fields follow it.
 fn split4(text: &[u8]) -> [&[u8]; 4] {
-    let mut out: [&[u8]; 4] = [b"", b"", b"", b""];
-    let mut idx = 0;
-    let mut it = text.split(|&b| b == b' ' || b == b'\n');
-    while idx < 4 {
-        if let Some(f) = it.next() {
-            out[idx] = f;
-            idx += 1;
-        } else {
-            break;
-        }
-    }
-    out
+    let mut fields = text
+        .strip_suffix(b"\n")
+        .unwrap_or(text)
+        .rsplitn(4, |&b| b == b' ');
+    let qid = fields.next().unwrap_or_default();
+    let length = fields.next().unwrap_or_default();
+    let mode = fields.next().unwrap_or_default();
+    let name = fields.next().unwrap_or_default();
+    [name, mode, length, qid]
 }
 
 fn u64_bytes(b: &[u8]) -> Option<u64> {

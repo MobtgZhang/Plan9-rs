@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Create Plan9-rs NVMe images or extract a completed panic core."""
+"""Create Plan9-rs storage images or extract a completed panic core."""
 
 import argparse
+import os
 from pathlib import Path
 import struct
+import subprocess
+from tempfile import TemporaryDirectory
 
 
 PAGE = 4096
 MAGIC = {"root": b"P9ROOT1\0", "dump": b"P9DUMP1\0"}
-MACHINES = {"x86": 3, "x86_64": 62, "aarch64": 183, "riscv64": 243, "loongarch64": 258, "mips64el": 8}
+MACHINES = {"x86": 3, "x86_64": 62, "aarch64": 183, "riscv64": 243, "loongarch64": 258, "mips64el": 8,
+            "power64": 21, "sparc64": 43}
 
 
 def create_image(path, kind, size):
@@ -19,20 +23,46 @@ def create_image(path, kind, size):
         image.write(MAGIC[kind])
 
 
+def create_data_image(path, kind, size):
+    if size < (64 << 20) or size % PAGE:
+        raise ValueError("image must be at least 64 MiB and page aligned")
+    formatters = {
+        "ext4": ["mkfs.ext4", "-q", "-F"],
+        "ntfs": ["mkfs.ntfs", "-F", "-Q"],
+        "fat32": ["mkfs.fat", "-F", "32"],
+    }
+    with path.open("xb") as image:
+        try:
+            image.truncate(size)
+            if kind in ("ufs1", "ufs2"):
+                with TemporaryDirectory() as source:
+                    makefs = os.environ.get("PLAN9_MAKEFS", "makefs")
+                    subprocess.run([makefs, "-t", "ffs", "-o", "version=" + kind[-1],
+                                    "-B", "le", "-s", str(size), path, source], check=True)
+            else:
+                subprocess.run([*formatters[kind], path], check=True)
+        except (OSError, subprocess.CalledProcessError):
+            path.unlink()
+            raise
+
+
 def dump_info(image):
     image.seek(0)
     if image.read(8) != MAGIC["dump"]:
         raise ValueError("not a Plan9-rs dump disk")
     image.seek(PAGE)
     header = image.read(PAGE)
-    if len(header) != PAGE or header[:4] != b"\x7fELF" or header[4] not in (1, 2) or header[5:7] != b"\x01\x01":
+    if len(header) != PAGE or header[:4] != b"\x7fELF" or header[4] not in (1, 2) or header[5] not in (1, 2) or header[6] != 1:
         raise ValueError("no completed core on dump disk")
-    kind, machine, version = struct.unpack_from("<HHI", header, 16)
+    endian = "<" if header[5] == 1 else ">"
+    kind, machine, version = struct.unpack_from(endian + "HHI", header, 16)
+    if (endian == ">") != (machine in (MACHINES["power64"], MACHINES["sparc64"])):
+        raise ValueError("core byte order does not match the machine")
     elf32 = header[4] == 1
     expected_header = 52 if elf32 else 64
-    program = struct.Struct("<8I" if elf32 else "<II6Q")
-    phoff = struct.unpack_from("<I" if elf32 else "<Q", header, 28 if elf32 else 32)[0]
-    header_size, entry_size, count = struct.unpack_from("<HHH", header, expected_header - 12)
+    program = struct.Struct(endian + ("8I" if elf32 else "II6Q"))
+    phoff = struct.unpack_from(endian + ("I" if elf32 else "Q"), header, 28 if elf32 else 32)[0]
+    header_size, entry_size, count = struct.unpack_from(endian + "HHH", header, expected_header - 12)
     if kind != 4 or machine not in MACHINES.values() or elf32 != (machine == MACHINES["x86"]) or version != 1 \
             or phoff != expected_header or header_size != expected_header or entry_size != program.size \
             or not 0 < count <= (PAGE - phoff) // entry_size:
@@ -51,7 +81,7 @@ def dump_info(image):
             if diagnostic is not None or offset < phoff + count * entry_size or offset % 4 \
                     or not 20 <= filesz <= PAGE - offset or align != 4:
                 raise ValueError("invalid panic diagnostic segment")
-            namesz, descsz, note_type = struct.unpack_from("<III", header, offset)
+            namesz, descsz, note_type = struct.unpack_from(endian + "III", header, offset)
             if namesz != 8 or note_type != 1 or header[offset + 12:offset + 20] != b"Plan9rs\0" \
                     or (20 + descsz + 3) & ~3 != filesz:
                 raise ValueError("invalid Plan9-rs panic note")
@@ -92,6 +122,10 @@ def main():
     init.add_argument("kind", choices=MAGIC)
     init.add_argument("image", type=Path)
     init.add_argument("size_mib", type=int)
+    data = sub.add_parser("data", help="format a new data disk (default: EXT4)")
+    data.add_argument("image", type=Path)
+    data.add_argument("size_mib", type=int)
+    data.add_argument("--format", choices=("ext4", "ntfs", "fat32", "ufs1", "ufs2"), default="ext4")
     extract = sub.add_parser("extract")
     extract.add_argument("image", type=Path)
     extract.add_argument("core", type=Path)
@@ -99,9 +133,11 @@ def main():
     try:
         if args.operation == "create":
             create_image(args.image, args.kind, args.size_mib << 20)
+        elif args.operation == "data":
+            create_data_image(args.image, args.format, args.size_mib << 20)
         else:
             extract_dump(args.image, args.core)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
 
 

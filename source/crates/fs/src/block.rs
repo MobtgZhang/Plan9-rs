@@ -3,7 +3,6 @@
 //! The kernel adapts an SD unit to this trait so EXT/NTFS/XFS parsers can
 //! read arbitrary byte ranges without knowing about AHCI or DMA.
 
-use alloc::vec;
 use alloc::vec::Vec;
 use super::common::error::Error;
 
@@ -32,7 +31,9 @@ pub fn read_exact(source: &dyn FsBlockReader, offset: u64, buf: &mut [u8]) -> Re
 
 /// Read a block of `size` bytes from the image.
 pub fn read_block(source: &dyn FsBlockReader, offset: u64, size: usize) -> Result<Vec<u8>> {
-    let mut buf = vec![0u8; size];
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size).map_err(|_| Error::Enomem)?;
+    buf.resize(size, 0);
     read_exact(source, offset, &mut buf)?;
     Ok(buf)
 }

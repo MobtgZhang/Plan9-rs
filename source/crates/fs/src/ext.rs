@@ -4,7 +4,6 @@
 //! direct/indirect block layout used by ext2/ext3.
 
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use super::block::{le16, le32, read_block, read_exact, FsBlockReader};
@@ -13,10 +12,16 @@ use super::common::error::Error;
 
 const EXT_MAGIC: u16 = 0xEF53;
 const EXTENT_MAGIC: u16 = 0xF30A;
+const INODE_EXTENTS: u32 = 0x0008_0000;
+// File types, extents, 64-bit descriptors, flexible groups, checksum seed,
+// and large directories. In particular, dirty journals and meta_bg require
+// readers other than this one.
+const SUPPORTED_INCOMPAT: u32 = 0x0000_62c2;
 
 pub struct ExtFilesystem {
     source: Arc<dyn FsBlockReader>,
     block_size: u64,
+    block_count: u64,
     inode_size: u64,
     inodes_per_group: u64,
     group_desc_size: u64,
@@ -34,26 +39,37 @@ impl ExtFilesystem {
         }
 
         let log_block = le32(&sb, 24);
+        let incompat = le32(&sb, 96);
+        let bigalloc = le32(&sb, 100) & 0x200 != 0;
+        if log_block > 6 || incompat & !SUPPORTED_INCOMPAT != 0 || bigalloc {
+            return Err(Error::Einval);
+        }
         let block_size = 1024u64 << log_block;
-        let first_data_block = le32(&sb, 20) as u64;
-        let inodes_per_group = le32(&sb, 40) as u64;
-        let inode_size = le16(&sb, 88) as u64;
-        let inode_size = if inode_size == 0 { 128 } else { inode_size };
-        let group_desc_size = if sb.len() >= 256 {
-            le16(&sb, 254) as u64
-        } else {
-            0
-        };
-        let group_desc_size = if group_desc_size == 0 { 32 } else { group_desc_size };
-        let inodes_count = le32(&sb, 0) as u64;
-
-        if inodes_per_group == 0 || inode_size == 0 {
+        let has_64bits = incompat & 0x80 != 0;
+        let mut block_count = u64::from(le32(&sb, 4));
+        if has_64bits {
+            block_count |= u64::from(le32(&sb, 336)) << 32;
+        }
+        let first_data_block = u64::from(le32(&sb, 20));
+        let inodes_per_group = u64::from(le32(&sb, 40));
+        let inode_size = if le32(&sb, 76) == 0 { 128 } else { u64::from(le16(&sb, 88)) };
+        let group_desc_size = if has_64bits { u64::from(le16(&sb, 254)) } else { 32 };
+        let inodes_count = u64::from(le32(&sb, 0));
+        if block_count > source.total_bytes() / block_size
+            || first_data_block != u64::from(block_size == 1024)
+            || block_count <= first_data_block + 1
+            || inodes_per_group == 0 || inodes_count < 2
+            || !inode_size.is_power_of_two() || !(128..=block_size).contains(&inode_size)
+            || !group_desc_size.is_power_of_two()
+            || !(if has_64bits { 64 } else { 32 }..=block_size).contains(&group_desc_size)
+        {
             return Err(Error::Einval);
         }
 
         Ok(Self {
             source,
             block_size,
+            block_count,
             inode_size,
             inodes_per_group,
             group_desc_size,
@@ -70,15 +86,27 @@ impl ExtFilesystem {
         let index = (id - 1) % self.inodes_per_group;
 
         let desc_off = self.gdt_block * self.block_size + group * self.group_desc_size;
-        let mut desc = vec![0u8; self.group_desc_size as usize];
-        read_exact(self.source.as_ref(), desc_off, &mut desc)?;
-
-        // ext4 group descriptor: block_bitmap, inode_bitmap, inode_table.
-        let inode_table = le32(&desc, 8) as u64;
-        let inode_off = inode_table * self.block_size + index * self.inode_size;
-        let mut inode = vec![0u8; self.inode_size as usize];
-        read_exact(self.source.as_ref(), inode_off, &mut inode)?;
-        Ok(inode)
+        let mut desc = [0; 64];
+        let desc_size = (self.group_desc_size as usize).min(desc.len());
+        let volume_size = self.block_count * self.block_size;
+        if desc_off > volume_size || desc_size as u64 > volume_size - desc_off {
+            return Err(Error::Eio);
+        }
+        read_exact(self.source.as_ref(), desc_off, &mut desc[..desc_size])?;
+        let mut inode_table = u64::from(le32(&desc, 8));
+        if desc_size == 64 {
+            inode_table |= u64::from(le32(&desc, 40)) << 32;
+        }
+        if inode_table == 0 || inode_table >= self.block_count {
+            return Err(Error::Eio);
+        }
+        let inode_off = inode_table.checked_mul(self.block_size)
+            .and_then(|offset| offset.checked_add(index * self.inode_size))
+            .ok_or(Error::Eio)?;
+        if inode_off > volume_size || self.inode_size > volume_size - inode_off {
+            return Err(Error::Eio);
+        }
+        read_block(self.source.as_ref(), inode_off, self.inode_size as usize)
     }
 
     fn is_dir_mode(mode: u16) -> bool {
@@ -102,130 +130,95 @@ impl ExtFilesystem {
         }
     }
 
-    fn extents(&self, inode: &[u8]) -> Option<Vec<(u64, u64, u64)>> {
-        let i_block = &inode[40..100];
-        if i_block.len() < 60 {
-            return None;
-        }
-        if le16(i_block, 0) != EXTENT_MAGIC {
-            return None;
-        }
-        let mut runs = Vec::new();
-        if self.collect_extent_node(i_block, 0, &mut runs).is_err() {
-            return None;
-        }
-        Some(runs)
-    }
-
-    fn collect_extent_node(
-        &self,
-        data: &[u8],
-        base_off: usize,
-        runs: &mut Vec<(u64, u64, u64)>,
-    ) -> Result<()> {
-        if data.len() < base_off + 12 {
+    fn block(&self, physical: u64) -> Result<Vec<u8>> {
+        if physical == 0 || physical >= self.block_count {
             return Err(Error::Eio);
         }
-        let entries = le16(data, base_off + 2);
-        let depth = le16(data, base_off + 6);
-        let entry_base = base_off + 12;
+        read_block(self.source.as_ref(), physical * self.block_size, self.block_size as usize)
+    }
 
-        for i in 0..entries as usize {
-            let off = entry_base + i * 12;
-            if off + 12 > data.len() {
+    fn extent_pointer(&self, root: &[u8], logical: u64) -> Result<Option<u64>> {
+        let mut scratch: Option<Vec<u8>> = None;
+        let mut depth = le16(root, 6);
+        if depth > 5 {
+            return Err(Error::Eio);
+        }
+        loop {
+            let data = scratch.as_deref().unwrap_or(root);
+            let entries = usize::from(le16(data, 2));
+            if le16(data, 0) != EXTENT_MAGIC || le16(data, 6) != depth
+                || entries > (data.len() - 12) / 12
+            {
                 return Err(Error::Eio);
             }
-            let logical = le32(data, off) as u64;
-            let len = le16(data, off + 4) as u64;
-            let start_hi = le16(data, off + 6) as u64;
-            let start_lo = le32(data, off + 8) as u64;
-            let physical = (start_hi << 32) | start_lo;
-            if len == 0 {
-                continue;
-            }
-            if depth == 0 {
-                runs.push((logical, physical, len));
-            } else {
-                let child = read_block(self.source.as_ref(), physical * self.block_size, self.block_size as usize)?;
-                self.collect_extent_node(&child, 0, runs)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn direct_pointer(&self, inode: &[u8], logical_block: u64) -> Option<u64> {
-        let i_block = &inode[40..100];
-        if i_block.len() < 60 {
-            return None;
-        }
-        let ptr = |idx: usize| le32(i_block, idx * 4) as u64;
-        let n = self.block_size / 4;
-
-        if logical_block < 12 {
-            let p = ptr(logical_block as usize);
-            return if p == 0 { None } else { Some(p) };
-        }
-
-        let mut idx = logical_block - 12;
-        if idx < n {
-            let single = ptr(12);
-            if single == 0 { return None; }
-            let block = read_block(self.source.as_ref(), single * self.block_size, self.block_size as usize).ok()?;
-            let p = le32(&block, idx as usize * 4) as u64;
-            return if p == 0 { None } else { Some(p) };
-        }
-
-        idx -= n;
-        if idx < n * n {
-            let double = ptr(13);
-            if double == 0 { return None; }
-            let first = read_block(self.source.as_ref(), double * self.block_size, self.block_size as usize).ok()?;
-            let a = (idx / n) as usize;
-            let b = (idx % n) as usize;
-            let second = le32(&first, a * 4) as u64;
-            if second == 0 { return None; }
-            let block = read_block(self.source.as_ref(), second * self.block_size, self.block_size as usize).ok()?;
-            let p = le32(&block, b * 4) as u64;
-            return if p == 0 { None } else { Some(p) };
-        }
-
-        idx -= n * n;
-        if idx < n * n * n {
-            let triple = ptr(14);
-            if triple == 0 { return None; }
-            let first = read_block(self.source.as_ref(), triple * self.block_size, self.block_size as usize).ok()?;
-            let a = (idx / (n * n)) as usize;
-            let b = ((idx / n) % n) as usize;
-            let c = (idx % n) as usize;
-            let second = le32(&first, a * 4) as u64;
-            if second == 0 { return None; }
-            let mid = read_block(self.source.as_ref(), second * self.block_size, self.block_size as usize).ok()?;
-            let third = le32(&mid, b * 4) as u64;
-            if third == 0 { return None; }
-            let block = read_block(self.source.as_ref(), third * self.block_size, self.block_size as usize).ok()?;
-            let p = le32(&block, c * 4) as u64;
-            return if p == 0 { None } else { Some(p) };
-        }
-
-        None
-    }
-
-    fn logical_block_physical(&self, inode: &[u8], logical_block: u64) -> Option<u64> {
-        if let Some(runs) = self.extents(inode) {
-            for (start, physical, len) in runs {
-                if logical_block >= start && logical_block < start + len {
-                    return Some(physical + (logical_block - start));
+            let mut selected = None;
+            let mut previous = None;
+            for entry in data[12..12 + entries * 12].chunks_exact(12) {
+                let first = u64::from(le32(entry, 0));
+                if previous.is_some_and(|offset| first <= offset) {
+                    return Err(Error::Eio);
+                }
+                previous = Some(first);
+                if first <= logical {
+                    selected = Some((entry, logical - first));
                 }
             }
-            None
-        } else {
-            self.direct_pointer(inode, logical_block)
+            let Some((entry, delta)) = selected else { return Ok(None) };
+            if depth == 0 {
+                let length = u64::from(le16(entry, 4));
+                // 32768 is an initialized extent; larger values mark unwritten extents.
+                if length == 0 {
+                    return Err(Error::Eio);
+                }
+                if length > 32768 || delta >= length {
+                    return Ok(None);
+                }
+                let physical = (u64::from(le16(entry, 6)) << 32) | u64::from(le32(entry, 8));
+                return Ok(Some(physical + delta));
+            }
+            let child = (u64::from(le16(entry, 8)) << 32) | u64::from(le32(entry, 4));
+            scratch = Some(self.block(child)?);
+            depth -= 1;
         }
     }
 
-    fn read_logical_block(&self, inode: &[u8], logical_block: u64) -> Result<Vec<u8>> {
-        let phys = self.logical_block_physical(inode, logical_block).ok_or(Error::Eio)?;
-        read_block(self.source.as_ref(), phys * self.block_size, self.block_size as usize)
+    fn indirect_pointer(&self, inode: &[u8], logical: u64) -> Result<Option<u64>> {
+        let pointers = &inode[40..100];
+        if logical < 12 {
+            let block = u64::from(le32(pointers, logical as usize * 4));
+            return Ok((block != 0).then_some(block));
+        }
+        let per_block = self.block_size / 4;
+        let mut index = logical - 12;
+        let mut capacity = per_block;
+        for level in 1..=3 {
+            if index < capacity {
+                let mut block = u64::from(le32(pointers, (11 + level) * 4));
+                let mut span = capacity;
+                for _ in 0..level {
+                    if block == 0 {
+                        return Ok(None);
+                    }
+                    span /= per_block;
+                    let data = self.block(block)?;
+                    block = u64::from(le32(&data, (index / span) as usize * 4));
+                    index %= span;
+                }
+                return Ok((block != 0).then_some(block));
+            }
+            index -= capacity;
+            capacity *= per_block;
+        }
+        Err(Error::Efbig)
+    }
+
+    fn logical_block(&self, inode: &[u8], logical: u64) -> Result<Option<Vec<u8>>> {
+        let physical = if le32(inode, 32) & INODE_EXTENTS != 0 {
+            self.extent_pointer(&inode[40..100], logical)?
+        } else {
+            self.indirect_pointer(inode, logical)?
+        };
+        physical.map(|block| self.block(block)).transpose()
     }
 
     fn list_dir_entries(&self, id: u64) -> Result<Vec<FsNode>> {
@@ -234,24 +227,33 @@ impl ExtFilesystem {
         if !info.is_dir {
             return Err(Error::Enotdir);
         }
-        let blocks = (info.size + self.block_size - 1) / self.block_size;
+        let blocks = info.size.div_ceil(self.block_size);
+        if blocks > self.block_count {
+            return Err(Error::Eio);
+        }
         let mut out = Vec::new();
 
         for b in 0..blocks {
-            let block = self.read_logical_block(&inode, b)?;
+            let block = self.logical_block(&inode, b)?.ok_or(Error::Eio)?;
             let mut pos = 0usize;
             while pos + 8 <= block.len() {
                 let ino = le32(&block, pos) as u64;
-                let rec_len = le16(&block, pos + 4) as usize;
-                if rec_len < 8 || pos + rec_len > block.len() {
-                    break;
+                let length = le16(&block, pos + 4);
+                let rec_len = if block.len() == 65536 && matches!(length, 0 | 65535) {
+                    65536
+                } else {
+                    usize::from(length)
+                };
+                if rec_len < 8 || rec_len % 4 != 0 || pos + rec_len > block.len() {
+                    return Err(Error::Eio);
                 }
                 if ino != 0 {
                     let name_len = block[pos + 6] as usize;
-                    if name_len > 0 && pos + 8 + name_len <= block.len() {
+                    if name_len > 0 && 8 + name_len <= rec_len {
                         let name = &block[pos + 8..pos + 8 + name_len];
                         let child = self.read_inode(ino)?;
                         let child_info = self.inode_info(&child, ino, name);
+                        out.try_reserve(1).map_err(|_| Error::Enomem)?;
                         out.push(child_info);
                     }
                 }
@@ -296,14 +298,23 @@ impl Filesystem for ExtFilesystem {
             return Ok(0);
         }
         let want = core::cmp::min(buf.len() as u64, info.size - offset);
+        if info.mode & 0xf000 == 0xa000 && info.size <= 60 && le32(&inode, 28) == 0 {
+            let range = 40 + offset as usize..40 + (offset + want) as usize;
+            buf[..want as usize].copy_from_slice(&inode[range]);
+            return Ok(want as usize);
+        }
         let mut done = 0usize;
         while (done as u64) < want {
             let pos = offset + done as u64;
             let logical_block = pos / self.block_size;
             let within = pos % self.block_size;
-            let block = self.read_logical_block(&inode, logical_block)?;
-            let n = core::cmp::min((want - done as u64) as usize, block.len() - within as usize);
-            buf[done..done + n].copy_from_slice(&block[within as usize..within as usize + n]);
+            let n = (want - done as u64).min(self.block_size - within) as usize;
+            let output = &mut buf[done..done + n];
+            if let Some(block) = self.logical_block(&inode, logical_block)? {
+                output.copy_from_slice(&block[within as usize..within as usize + n]);
+            } else {
+                output.fill(0);
+            }
             done += n;
         }
         Ok(done)

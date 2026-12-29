@@ -1430,6 +1430,8 @@ pub trait FatDevice: Send + Sync {
     fn sector_size(&self) -> usize;
     /// Get total sectors
     fn total_sectors(&self) -> u64;
+    /// Persist sectors previously written through this device.
+    fn flush(&self) -> Result<()> { Err(Error::Erofs) }
 }
 
 // ============================================================================
@@ -1738,7 +1740,7 @@ impl FatFileSystem {
     }
 
     /// Convert FatDirEntry to bytes
-    fn entry_to_bytes(entry: &FatDirEntry) -> [u8; 32] {
+    pub(crate) fn entry_to_bytes(entry: &FatDirEntry) -> [u8; 32] {
         let mut bytes = [0u8; 32];
         bytes[0..11].copy_from_slice(&entry.name);
         bytes[11] = entry.attr;

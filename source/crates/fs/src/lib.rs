@@ -26,6 +26,7 @@ pub mod block;
 pub mod generic;
 pub mod ext;
 pub mod ntfs;
+pub mod ufs;
 pub mod xfs;
 pub mod fatimage;
 pub mod native_fossil;
@@ -38,6 +39,7 @@ pub use block::{FsBlockReader, read_exact, read_block, le16, le32, le64, be16, b
 pub use generic::{Filesystem, FsNode, plan9_mode};
 pub use ext::ExtFilesystem;
 pub use ntfs::NtfsFilesystem;
+pub use ufs::UfsFilesystem;
 pub use xfs::XfsFilesystem;
 pub use fatimage::FatImage;
 pub use ramfs::{RamFileSystem, RamfsEntry, RamfsNode, RamfsFile, RamfsDir};

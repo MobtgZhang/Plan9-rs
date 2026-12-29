@@ -24,7 +24,9 @@ pub struct FsNode {
 }
 
 pub trait Filesystem: Send + Sync {
+    fn fat32(&self) -> Option<&super::FatImage> { None }
     fn root_id(&self) -> u64;
+    fn parent_id(&self, _id: u64) -> Result<u64> { Ok(self.root_id()) }
     fn node_info(&self, id: u64) -> Result<FsNode>;
     fn lookup(&self, dir: u64, name: &[u8]) -> Result<u64>;
     fn list_dir(&self, dir: u64) -> Result<Vec<FsNode>>;
