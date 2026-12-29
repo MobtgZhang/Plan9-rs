@@ -44,8 +44,10 @@ fn only_ready_or_running_processes_are_runnable() {
 #[test_case]
 fn reused_pid_cannot_resolve_an_old_proc_qid() {
     let mut table = ProcTable::new();
+    assert_eq!(table.assign_id(&mut Proc::new()), Some(1));
     let mut original = Box::new(Proc::new());
     let pid = table.assign_id(&mut original).unwrap();
+    assert_eq!(pid, 2);
     let id = original.id();
     let saved_qid = id.qid_path(4);
     assert_eq!(table.add(original), Some(pid));
@@ -61,6 +63,26 @@ fn reused_pid_cannot_resolve_an_old_proc_qid() {
     assert!(table.get_by_id(ProcId::from_qid(saved_qid)).is_none());
     assert!(table.get_mut_by_id(id).is_none());
     assert!(table.get_mut_by_id(current).is_some());
+}
+
+#[test_case]
+fn restarted_init_cannot_resolve_an_old_proc_qid() {
+    let mut table = ProcTable::new();
+    let mut original = Box::new(Proc::new());
+    assert_eq!(table.assign_id(&mut original), Some(1));
+    let previous = original.id();
+    let saved_qid = previous.qid_path(4);
+    assert_eq!(table.add(original), Some(1));
+    table.remove(1).unwrap();
+
+    table.restart_pid_range_for_test();
+    assert_eq!(table.assign_id(&mut Proc::new()), Some(2));
+    let mut replacement = Box::new(Proc::new());
+    let current = previous.next_init_generation().unwrap();
+    replacement.set_id(current);
+    assert_eq!(table.add(replacement), Some(1));
+    assert!(table.get_by_id(ProcId::from_qid(saved_qid)).is_none());
+    assert!(table.get_by_id(current).is_some());
 }
 
 #[test_case]

@@ -480,6 +480,8 @@ pub enum Error {
     Enoent,
     /// Permission denied
     Eperm,
+    /// Read-only file system or device
+    Erofs,
     /// Out of memory
     Enomem,
     Etoobig,
@@ -552,6 +554,7 @@ impl Error {
             Error::Ok => 0,
             Error::Enoent => -12,
             Error::Eperm => -6,
+            Error::Erofs => plan9_elf_abi::error::EROFS as isize,
             Error::Enomem => -2,
             Error::Etoobig => -35,
             Error::Ebadaddr => -1,

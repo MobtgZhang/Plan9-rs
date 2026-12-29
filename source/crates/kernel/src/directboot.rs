@@ -16,13 +16,7 @@
 //!                              end in `rootfs.cpio` for the loader).
 //!   * END           (tag 0)
 //!
-//! The blob and the modules all live inside the first 256 MiB because
-//! `frame_alloc`'s fallback pool (used when the memory map yields no
-//! usable region) starts at physical 0x100000, and module ranges are
-//! reserved from that pool — anything outside it could be handed out as
-//! a free frame and overwritten.
-
-use core::mem::size_of;
+use plan9_bootfs::handoff::{MemoryEntry, USABLE_MEMORY};
 
 /// Physical base of the synthesized Multiboot2 information blob.
 pub const BLOB_BASE: u64 = 0x0300_0000;
@@ -41,24 +35,7 @@ const TAG_MODULE: u32 = 3;
 const TAG_MEMINFO: u32 = 4;
 const TAG_MEMMAP: u32 = 6;
 
-/// One Multiboot2 memory-map entry, exactly as `parse_boot_info` walks
-/// them: a 28-byte record with a leading size field, `addr`, `len`,
-/// `type` and the trailing reserved word.
-#[repr(C)]
-struct MmapEntry {
-    size: u32,
-    addr: u64,
-    len: u64,
-    type_: u32,
-    _reserved: u32,
-}
-
-const MMAP_ENTRY_SIZE: u32 = size_of::<MmapEntry>() as u32 - 4; // payload only, like GRUB
-const MMAP_STRIDE: usize = size_of::<MmapEntry>(); // what the parser advances by
-// The frame allocator's `is_available()` accepts only region_type 7
-// (this kernel's "usable RAM" marker — see entry.rs MemoryRegion), so
-// the RAM entry uses that type.
-const MMAP_TYPE_RAM: u32 = 7;
+const MMAP_STRIDE: usize = size_of::<MemoryEntry>();
 
 #[inline]
 fn write_u32(addr: u64, val: u32) {
@@ -107,14 +84,15 @@ pub unsafe fn synthesize() -> (u64, u64) {
     let entries = 1usize;
     let tag_size = (8 + entries * MMAP_STRIDE) as u64;
     let payload = put_tag_header(cur, TAG_MEMMAP, tag_size as u32);
-    let entry = MmapEntry {
-        size: MMAP_ENTRY_SIZE,
-        addr: 0,
-        len: RAM_SIZE,
-        type_: MMAP_TYPE_RAM,
-        _reserved: 0,
+    let entry = MemoryEntry {
+        size: 24,
+        padding: 0,
+        address: 0,
+        length: RAM_SIZE,
+        kind: USABLE_MEMORY,
+        reserved: 0,
     };
-    unsafe { (payload as *mut MmapEntry).write_volatile(entry) };
+    unsafe { (payload as *mut MemoryEntry).write_volatile(entry) };
     cur = align8(cur + tag_size);
 
     // ---- MODULE: init ELF ----

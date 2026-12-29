@@ -7,7 +7,8 @@ PHDRS {
 }
 
 SECTIONS {
-    . = 0x01000000;
+    /* Leave room for the firmware-loaded root archive below the kernel. */
+    . = 0x02000000;
     _kernel_start = .;
     .text : {
         _text_start = .;
@@ -17,7 +18,7 @@ SECTIONS {
     } :text
     .rodata : { *(.rodata .rodata.*) } :text
     . = ALIGN(4096);
-    .data : { *(.data .data.*) *(.got .got.*) *(.toc .toc.*) } :data
+    .data : { *(.data .data.*) *(.got .got.*) *(.toc .toc.*) *(.branch_lt) } :data
     .bss (NOLOAD) : ALIGN(16) {
         *(.bss .bss.* COMMON)
         . = ALIGN(16);
@@ -29,6 +30,5 @@ SECTIONS {
         _power64_trap_top = .;
     } :data
     _kernel_end = ALIGN(4096);
-    ASSERT(_kernel_end < 0x04000000, "kernel overlaps boot heap")
     /DISCARD/ : { *(.eh_frame .eh_frame_hdr .comment .note.*) }
 }

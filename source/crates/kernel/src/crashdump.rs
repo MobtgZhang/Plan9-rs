@@ -3,6 +3,7 @@ use plan9_common::sync::Spinlock;
 
 use crate::devsd::{SdDev, SdError, SdResult, StorageBackend, SD_MAX_UNITS};
 use crate::entry::BootInfo;
+use crate::userelf::MACHINE;
 
 const PAGE: usize = 4096;
 const NOTE_OFFSET: usize = 3072;
@@ -104,13 +105,16 @@ fn elf_header(boot: &BootInfo) -> Option<([u8; PAGE], u64)> {
     if ELF32 {
         elf[4] = 1;
     }
-    elf[16..18].copy_from_slice(&4u16.to_le_bytes());
-    elf[18..20].copy_from_slice(&crate::rootdisk::MACHINE.to_le_bytes());
-    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    if cfg!(target_endian = "big") {
+        elf[5] = 2;
+    }
+    elf[16..18].copy_from_slice(&4u16.to_ne_bytes());
+    elf[18..20].copy_from_slice(&MACHINE.to_ne_bytes());
+    elf[20..24].copy_from_slice(&1u32.to_ne_bytes());
     put_word(&mut elf, 24 + WORD_SIZE, HEADER_SIZE as u64);
-    elf[PROGRAM_COUNT - 4..PROGRAM_COUNT - 2].copy_from_slice(&(HEADER_SIZE as u16).to_le_bytes());
-    elf[PROGRAM_COUNT - 2..PROGRAM_COUNT].copy_from_slice(&(PROGRAM_SIZE as u16).to_le_bytes());
-    elf[PROGRAM_COUNT..PROGRAM_COUNT + 2].copy_from_slice(&(count as u16).to_le_bytes());
+    elf[PROGRAM_COUNT - 4..PROGRAM_COUNT - 2].copy_from_slice(&(HEADER_SIZE as u16).to_ne_bytes());
+    elf[PROGRAM_COUNT - 2..PROGRAM_COUNT].copy_from_slice(&(PROGRAM_SIZE as u16).to_ne_bytes());
+    elf[PROGRAM_COUNT..PROGRAM_COUNT + 2].copy_from_slice(&(count as u16).to_ne_bytes());
     let mut offset = PAGE as u64;
     for (program, &(base, end)) in elf[HEADER_SIZE..].chunks_exact_mut(PROGRAM_SIZE).zip(&ranges[..count]) {
         let length = end - base;
@@ -118,8 +122,8 @@ fn elf_header(boot: &BootInfo) -> Option<([u8; PAGE], u64)> {
         if ELF32 && (end > 1 << 32 || next > 1 << 32) {
             return None;
         }
-        program[..4].copy_from_slice(&1u32.to_le_bytes());
-        program[FLAGS..FLAGS + 4].copy_from_slice(&7u32.to_le_bytes());
+        program[..4].copy_from_slice(&1u32.to_ne_bytes());
+        program[FLAGS..FLAGS + 4].copy_from_slice(&7u32.to_ne_bytes());
         put_word(program, OFFSET, offset);
         put_word(program, ADDRESS, base);
         put_word(program, PHYSICAL, base);
@@ -132,19 +136,26 @@ fn elf_header(boot: &BootInfo) -> Option<([u8; PAGE], u64)> {
 }
 
 fn put_word(bytes: &mut [u8], offset: usize, value: u64) {
-    bytes[offset..offset + WORD_SIZE].copy_from_slice(&value.to_le_bytes()[..WORD_SIZE]);
+    if ELF32 {
+        bytes[offset..offset + WORD_SIZE].copy_from_slice(&(value as u32).to_ne_bytes());
+    } else {
+        bytes[offset..offset + WORD_SIZE].copy_from_slice(&value.to_ne_bytes());
+    }
 }
 
 fn word(bytes: &[u8], offset: usize) -> u64 {
-    let mut value = [0; 8];
-    value[..WORD_SIZE].copy_from_slice(&bytes[offset..offset + WORD_SIZE]);
-    u64::from_le_bytes(value)
+    let field = &bytes[offset..offset + WORD_SIZE];
+    if ELF32 {
+        u32::from_ne_bytes(field.try_into().unwrap()).into()
+    } else {
+        u64::from_ne_bytes(field.try_into().unwrap())
+    }
 }
 
 pub(crate) fn capture(diagnostic: &[u8]) -> SdResult<bool> {
     let mut config = CAPTURE.try_lock().ok_or(SdError::NotOnline)?;
     let Some(config) = config.as_mut() else { return Ok(false) };
-    let count = u16::from_le_bytes(config.elf[PROGRAM_COUNT..PROGRAM_COUNT + 2].try_into().unwrap()) as usize;
+    let count = u16::from_ne_bytes(config.elf[PROGRAM_COUNT..PROGRAM_COUNT + 2].try_into().unwrap()) as usize;
     for program in config.elf[HEADER_SIZE..].chunks_exact(PROGRAM_SIZE).take(count) {
         let offset = word(program, OFFSET);
         let base = word(program, PHYSICAL);
@@ -158,17 +169,17 @@ pub(crate) fn capture(diagnostic: &[u8]) -> SdResult<bool> {
     let diagnostic = &diagnostic[..diagnostic.len().min(DIAGNOSTIC_LIMIT)];
     let note_size = (NOTE_HEADER + diagnostic.len() + 3) & !3;
     let note = &mut config.elf[NOTE_OFFSET..];
-    note[..4].copy_from_slice(&(NOTE_NAME.len() as u32).to_le_bytes());
-    note[4..8].copy_from_slice(&(diagnostic.len() as u32).to_le_bytes());
-    note[8..12].copy_from_slice(&1u32.to_le_bytes());
+    note[..4].copy_from_slice(&(NOTE_NAME.len() as u32).to_ne_bytes());
+    note[4..8].copy_from_slice(&(diagnostic.len() as u32).to_ne_bytes());
+    note[8..12].copy_from_slice(&1u32.to_ne_bytes());
     note[12..NOTE_HEADER].copy_from_slice(NOTE_NAME);
     note[NOTE_HEADER..NOTE_HEADER + diagnostic.len()].copy_from_slice(diagnostic);
     let program = &mut config.elf[HEADER_SIZE + count * PROGRAM_SIZE..][..PROGRAM_SIZE];
-    program[..4].copy_from_slice(&4u32.to_le_bytes());
+    program[..4].copy_from_slice(&4u32.to_ne_bytes());
     put_word(program, OFFSET, NOTE_OFFSET as u64);
     put_word(program, FILE_SIZE, note_size as u64);
     put_word(program, ALIGNMENT, 4);
-    config.elf[PROGRAM_COUNT..PROGRAM_COUNT + 2].copy_from_slice(&((count + 1) as u16).to_le_bytes());
+    config.elf[PROGRAM_COUNT..PROGRAM_COUNT + 2].copy_from_slice(&((count + 1) as u16).to_ne_bytes());
     config.storage.panic_write(config.sectors_per_page, &config.elf)?;
     config.storage.panic_flush()?;
     Ok(true)

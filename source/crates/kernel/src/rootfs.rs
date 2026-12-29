@@ -8,8 +8,10 @@
 
 extern crate alloc;
 
+use alloc::borrow::Cow;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::chan::chanflag::CRCLOSE;
 
@@ -31,7 +33,8 @@ pub struct AclEntry {
 }
 
 /// One node in the RAM root tree.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct RamNode {
     /// Qid path (unique within the device).
     pub id: u64,
@@ -54,7 +57,36 @@ pub struct RamNode {
     /// Explicit per-user access-control entries.
     pub acl: Vec<AclEntry>,
     /// File contents.
-    pub data: Vec<u8>,
+    pub data: Cow<'static, [u8]>,
+}
+
+impl RamNode {
+    fn writable_data(&mut self, length: usize) -> Result<&mut Vec<u8>, DevError> {
+        if let Cow::Borrowed(contents) = self.data {
+            let mut owned = Vec::new();
+            owned.try_reserve_exact(length.max(contents.len())).map_err(|_| DevError::Enomem)?;
+            owned.extend_from_slice(contents);
+            self.data = Cow::Owned(owned);
+        }
+        let Cow::Owned(contents) = &mut self.data else { unreachable!() };
+        if length > contents.len() {
+            contents.try_reserve(length - contents.len()).map_err(|_| DevError::Enomem)?;
+            contents.resize(length, 0);
+        }
+        Ok(contents)
+    }
+
+    fn resize_data(&mut self, length: usize) -> Result<(), DevError> {
+        if length > self.data.len() {
+            self.writable_data(length)?;
+        } else {
+            match &mut self.data {
+                Cow::Borrowed(contents) => *contents = &contents[..length],
+                Cow::Owned(contents) => contents.truncate(length),
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct RootFileUpdate<'a> {
@@ -136,6 +168,7 @@ fn permitted(node: &RamNode, who: &Caller, bits: u32) -> bool {
 pub struct RootFsDev {
     pub(super) nodes: Spinlock<Vec<RamNode>>,
     pub(super) next_id: Mutex<u64>,
+    read_only: AtomicBool,
 }
 
 impl RootFsDev {
@@ -154,12 +187,13 @@ impl RootFsDev {
             atime: 0,
             mtime: 0,
             acl: Vec::new(),
-            data: Vec::new(),
+            data: Cow::Borrowed(&[]),
         });
 
         let dev = Self {
             nodes: Spinlock::new(nodes),
             next_id: Mutex::new(1),
+            read_only: AtomicBool::new(false),
         };
 
         // Standard Plan 9 root directories.
@@ -184,6 +218,18 @@ impl RootFsDev {
         dev
     }
 
+    /// Finish boot-time population before exposing a rescue root to init.
+    pub(crate) fn seal(&self) {
+        self.read_only.store(true, Ordering::Release);
+    }
+
+    fn require_writable(&self) -> Result<(), DevError> {
+        if self.read_only.load(Ordering::Acquire) {
+            return Err(DevError::Erofs);
+        }
+        Ok(())
+    }
+
     fn new_id(&self) -> u64 {
         let mut next = self.next_id.lock();
         let id = *next;
@@ -193,32 +239,34 @@ impl RootFsDev {
 
     /// Resolve an absolute or slash-separated path to a node id.
     pub fn lookup_path(&self, path: &str) -> Option<u64> {
+        Self::lookup(&self.nodes.lock(), path)
+    }
+
+    fn lookup(nodes: &[RamNode], path: &str) -> Option<u64> {
         let mut parent = 0u64;
         for comp in path.split('/').filter(|s| !s.is_empty() && *s != ".") {
             if comp == ".." {
-                parent = self.node(parent)?.parent.unwrap_or(0);
+                parent = Self::node(nodes, parent)?.parent.unwrap_or(0);
                 continue;
             }
-            parent = self.find_child(parent, comp)?.id;
+            parent = Self::find_child(nodes, parent, comp)?.id;
         }
         Some(parent)
     }
 
-    fn find_child(&self, parent: u64, name: &str) -> Option<RamNode> {
-        let nodes = self.nodes.lock();
+    fn find_child<'a>(nodes: &'a [RamNode], parent: u64, name: &str) -> Option<&'a RamNode> {
         nodes.iter()
             .find(|n| n.parent == Some(parent) && n.name == name)
-            .cloned()
     }
 
-    fn node(&self, id: u64) -> Option<RamNode> {
-        let nodes = self.nodes.lock();
-        nodes.iter().find(|n| n.id == id).cloned()
+    fn node(nodes: &[RamNode], id: u64) -> Option<&RamNode> {
+        nodes.iter().find(|n| n.id == id)
     }
 
     pub(crate) fn read_file_data(&self, path: &str) -> Option<Vec<u8>> {
-        let node = self.node(self.lookup_path(path)?)?;
-        (!node.is_dir).then_some(node.data)
+        let nodes = self.nodes.lock();
+        let node = Self::node(&nodes, Self::lookup(&nodes, path)?)?;
+        (!node.is_dir).then(|| node.data.to_vec())
     }
 
     pub(crate) fn replace_root_file(
@@ -246,6 +294,7 @@ impl RootFsDev {
         changes: [RootFileUpdate<'_>; COUNT],
         home: Option<AccountHome<'_>>,
     ) -> Result<(), DevError> {
+        self.require_writable()?;
         let mut nodes = self.nodes.lock();
         let mut parent = 0;
         for component in directory.split('/').filter(|part| !part.is_empty()) {
@@ -263,7 +312,7 @@ impl RootFsDev {
             if current.is_some_and(|node| node.is_dir || node.uid != 0) {
                 return Err(DevError::Eperm);
             }
-            if current.map(|node| node.data.as_slice()) != change.expected {
+            if current.map(|node| node.data.as_ref()) != change.expected {
                 return Err(DevError::Eagain);
             }
             positions[index] = position;
@@ -280,7 +329,7 @@ impl RootFsDev {
             let Some((data, perm)) = change.replacement else { continue };
             if let Some(position) = position {
                 let node = &mut nodes[position];
-                node.data = data;
+                node.data = data.into();
                 node.perm = 0o100000 | perm;
                 node.gid = 0;
                 node.acl.clear();
@@ -330,14 +379,7 @@ impl RootFsDev {
         Ok(additions)
     }
 
-    fn insert(&self, parent: u64, name: &str, is_dir: bool, perm: u32, data: Vec<u8>) -> u64 {
-        let node = self.new_node(parent, name, is_dir, perm, data, &Caller::current());
-        let id = node.id;
-        self.nodes.lock().push(node);
-        id
-    }
-
-    fn new_node(&self, parent: u64, name: &str, is_dir: bool, perm: u32, data: Vec<u8>, owner: &Caller) -> RamNode {
+    fn new_node(&self, parent: u64, name: &str, is_dir: bool, perm: u32, data: impl Into<Cow<'static, [u8]>>, owner: &Caller) -> RamNode {
         RamNode {
             id: self.new_id(),
             name: name.to_string(),
@@ -350,7 +392,7 @@ impl RootFsDev {
             atime: 0,
             mtime: 0,
             acl: Vec::new(),
-            data,
+            data: data.into(),
         }
     }
 
@@ -365,20 +407,7 @@ impl RootFsDev {
         let bits = if bits & 0o777 == 0 { 0o755 } else { bits & 0o777 };
         let mut parent = 0u64;
         for comp in path.split('/').filter(|s| !s.is_empty()) {
-            if let Some(node) = self.find_child(parent, comp) {
-                if !node.is_dir {
-                    // Replace a file with a directory.
-                    let mut nodes = self.nodes.lock();
-                    if let Some(n) = nodes.iter_mut().find(|n| n.id == node.id) {
-                        n.is_dir = true;
-                        n.data.clear();
-                        n.perm = bits | 0o40000;
-                    }
-                }
-                parent = node.id;
-            } else {
-                parent = self.insert(parent, comp, true, bits | 0o40000, Vec::new());
-            }
+            parent = self.mkdir_path_from(parent, comp, bits);
         }
         parent
     }
@@ -388,11 +417,11 @@ impl RootFsDev {
     /// `perm` is the permission word from the archive (mode bits only are
     /// used); pass 0 to get the default 0o755.
     pub fn add_file(&self, path: &str, data: Vec<u8>) -> u64 {
-        self.add_file_mode(path, data, 0o755)
+        self.add_file_mode(path, data.into(), 0o755)
     }
 
     /// `add_file` with an explicit permission word.
-    pub fn add_file_mode(&self, path: &str, data: Vec<u8>, perm: u32) -> u64 {
+    fn add_file_mode(&self, path: &str, data: Cow<'static, [u8]>, perm: u32) -> u64 {
         let bits = if perm & 0o777 == 0 { 0o755 } else { perm & 0o777 };
         let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
         if parts.is_empty() {
@@ -400,39 +429,42 @@ impl RootFsDev {
         }
         let mut parent = 0u64;
         for comp in &parts[..parts.len() - 1] {
-            parent = self.mkdir_path_from(parent, comp);
+            parent = self.mkdir_path_from(parent, comp, 0o755);
         }
         let name = parts[parts.len() - 1];
-        if let Some(node) = self.find_child(parent, name) {
-            let mut nodes = self.nodes.lock();
-            if let Some(n) = nodes.iter_mut().find(|n| n.id == node.id) {
-                n.is_dir = false;
-                n.data = data;
-                n.perm = bits | 0o100000;
-            }
-            node.id
-        } else {
-            self.insert(parent, name, false, bits | 0o100000, data)
+        let who = Caller::current();
+        let mut nodes = self.nodes.lock();
+        if let Some(node) = nodes.iter_mut().find(|n| n.parent == Some(parent) && n.name == name) {
+            node.is_dir = false;
+            node.data = data;
+            node.perm = bits | 0o100000;
+            return node.id;
         }
+        let node = self.new_node(parent, name, false, bits | 0o100000, data, &who);
+        let id = node.id;
+        nodes.push(node);
+        id
     }
 
-    fn mkdir_path_from(&self, parent: u64, comp: &str) -> u64 {
-        if let Some(node) = self.find_child(parent, comp) {
-            if node.is_dir {
-                return node.id;
-            }
-            let mut nodes = self.nodes.lock();
-            if let Some(n) = nodes.iter_mut().find(|n| n.id == node.id) {
-                n.is_dir = true;
-                n.data.clear();
-                n.perm = 0o755 | 0o40000;
+    fn mkdir_path_from(&self, parent: u64, name: &str, bits: u32) -> u64 {
+        let who = Caller::current();
+        let mut nodes = self.nodes.lock();
+        if let Some(node) = nodes.iter_mut().find(|n| n.parent == Some(parent) && n.name == name) {
+            if !node.is_dir {
+                node.is_dir = true;
+                node.data = Cow::Borrowed(&[]);
+                node.perm = bits | 0o40000;
             }
             return node.id;
         }
-        self.insert(parent, comp, true, 0o755 | 0o40000, Vec::new())
+        let node = self.new_node(parent, name, true, bits | 0o40000, Vec::new(), &who);
+        let id = node.id;
+        nodes.push(node);
+        id
     }
 
     fn remove_node(&self, id: u64, caller: Option<&Caller>) -> Result<(), DevError> {
+        self.require_writable()?;
         let mut nodes = self.nodes.lock();
         let index = nodes.iter().position(|node| node.id == id).ok_or(DevError::Enoent)?;
         let parent = nodes[index].parent.ok_or(DevError::Eperm)?;
@@ -451,16 +483,19 @@ impl RootFsDev {
 
     /// Owner (uid, gid) of a node.
     pub fn owner(&self, id: u64) -> Option<(u32, u32)> {
-        self.node(id).map(|n| (n.uid, n.gid))
+        Self::node(&self.nodes.lock(), id).map(|n| (n.uid, n.gid))
     }
 
     /// Permission bits of a node.
     pub fn node_perm(&self, id: u64) -> Option<u32> {
-        self.node(id).map(|n| n.perm & 0o777)
+        Self::node(&self.nodes.lock(), id).map(|n| n.perm & 0o777)
     }
 
     /// Change the permission bits.  `bits` is masked to the low nine bits.
     pub fn set_perm(&self, id: u64, bits: u32) -> bool {
+        if self.require_writable().is_err() {
+            return false;
+        }
         let mut nodes = self.nodes.lock();
         match nodes.iter_mut().find(|n| n.id == id) {
             Some(n) => {
@@ -473,6 +508,9 @@ impl RootFsDev {
 
     /// Change ownership.
     pub fn set_owner(&self, id: u64, uid: u32, gid: u32) -> bool {
+        if self.require_writable().is_err() {
+            return false;
+        }
         let mut nodes = self.nodes.lock();
         match nodes.iter_mut().find(|n| n.id == id) {
             Some(n) => {
@@ -485,7 +523,8 @@ impl RootFsDev {
     }
 
     /// Add, replace or (with `bits == 0`) remove an ACL entry.
-    pub fn set_acl(&self, id: u64, uid: u32, bits: u32) -> bool {
+    pub fn set_acl(&self, id: u64, uid: u32, bits: u32) -> Result<(), DevError> {
+        self.require_writable()?;
         let mut nodes = self.nodes.lock();
         match nodes.iter_mut().find(|n| n.id == id) {
             Some(n) => {
@@ -493,15 +532,15 @@ impl RootFsDev {
                 if bits & 0o7 != 0 {
                     n.acl.push(AclEntry { uid, bits: bits & 0o7 });
                 }
-                true
+                Ok(())
             }
-            None => false,
+            None => Err(DevError::Enoent),
         }
     }
 
     /// Current ACL of a node.
     pub fn acl_entries(&self, id: u64) -> Vec<AclEntry> {
-        self.node(id).map(|n| n.acl).unwrap_or_default()
+        Self::node(&self.nodes.lock(), id).map(|n| n.acl.clone()).unwrap_or_default()
     }
 
     fn dir_entry(&self, node: &RamNode) -> DirEntry {
@@ -528,6 +567,7 @@ impl RootFsDev {
     }
 
     pub(crate) fn create_symlink(&self, parent_id: u64, name: &str, target: &[u8]) -> Result<(), DevError> {
+        self.require_writable()?;
         if name.is_empty() || name.contains(['/', '\0', '\n']) || target.contains(&0) {
             return Err(DevError::Einval);
         }
@@ -550,7 +590,8 @@ impl RootFsDev {
     }
 
     pub(crate) fn read_symlink(&self, id: u64, output: &mut [u8]) -> Result<usize, DevError> {
-        let node = self.node(id).ok_or(DevError::Enoent)?;
+        let nodes = self.nodes.lock();
+        let node = Self::node(&nodes, id).ok_or(DevError::Enoent)?;
         if !node.is_symlink {
             return Err(DevError::Einval);
         }
@@ -559,8 +600,8 @@ impl RootFsDev {
         Ok(count)
     }
 
-    /// Populate the root from a newc cpio archive.
-    pub fn import_cpio(&self, archive: &[u8]) -> usize {
+    /// Populate the root from a reserved boot archive, copying file data on write.
+    pub fn import_cpio(&self, archive: &'static [u8]) -> usize {
         let entries = crate::cpio::parse_newc(archive);
         let mut count = 0usize;
         for entry in entries {
@@ -578,8 +619,7 @@ impl RootFsDev {
             if entry.is_dir {
                 self.mkdir_path_mode(path, entry.mode & 0o777);
             } else {
-                // The archive is borrowed; own a single copy for the VFS.
-                self.add_file_mode(path, entry.data.to_vec(), entry.mode & 0o777);
+                self.add_file_mode(path, Cow::Borrowed(entry.data), entry.mode & 0o777);
             }
             count += 1;
         }
@@ -597,7 +637,9 @@ impl Dev for RootFsDev {
     }
 
     fn walk(&mut self, ch: &mut Chan, name: &str) -> Result<Option<crate::chan::Qid>, DevError> {
-        let node = self.node(ch.qid.path).ok_or(DevError::Enoent)?;
+        let who = Caller::current();
+        let nodes = self.nodes.lock();
+        let node = Self::node(&nodes, ch.qid.path).ok_or(DevError::Enoent)?;
         if !node.is_dir {
             return Err(DevError::Enotdir);
         }
@@ -611,14 +653,13 @@ impl Dev for RootFsDev {
         // Walking through a directory requires search permission on it;
         // the final component only needs to be reachable, the operation
         // performed on it is checked when it is opened.
-        let who = Caller::current();
-        if !permitted(&node, &who, want::EXEC) {
+        if !permitted(node, &who, want::EXEC) {
             return Err(DevError::Eperm);
         }
 
         // A missing name is reported as "not found" rather than an error so
         // that `namec` can create the entry when the caller asked for it.
-        let child = match self.find_child(node.id, name) {
+        let child = match Self::find_child(&nodes, node.id, name) {
             Some(c) => c,
             None => return Ok(None),
         };
@@ -633,6 +674,9 @@ impl Dev for RootFsDev {
     }
 
     fn open(&mut self, ch: &mut Chan, mode: u8) -> Result<(), DevError> {
+        if matches!(mode & 3, 1 | 2) || mode & 0x10 != 0 || ch.flag & CRCLOSE != 0 {
+            self.require_writable()?;
+        }
         let who = Caller::current();
         let mut nodes = self.nodes.lock();
         let index = nodes.iter().position(|node| node.id == ch.qid.path).ok_or(DevError::Enoent)?;
@@ -664,7 +708,7 @@ impl Dev for RootFsDev {
             return Err(DevError::Eperm);
         }
         if truncate {
-            nodes[index].data.clear();
+            nodes[index].resize_data(0)?;
         }
         Ok(())
     }
@@ -677,6 +721,7 @@ impl Dev for RootFsDev {
     }
 
     fn create(&mut self, ch: &mut Chan, name: &str, _mode: u8, perm: u32) -> Result<(), DevError> {
+        self.require_writable()?;
         let who = Caller::current();
         let mut nodes = self.nodes.lock();
         let node = nodes.iter().find(|node| node.id == ch.qid.path).ok_or(DevError::Enoent)?;
@@ -709,10 +754,11 @@ impl Dev for RootFsDev {
     }
 
     fn read(&mut self, ch: &mut Chan, buf: &mut [u8], offset: u64) -> Result<usize, DevError> {
-        let node = self.node(ch.qid.path).ok_or(DevError::Enoent)?;
         let who = Caller::current();
+        let nodes = self.nodes.lock();
+        let node = Self::node(&nodes, ch.qid.path).ok_or(DevError::Enoent)?;
         let access = if ch.mode & 3 == 3 { want::EXEC } else { want::READ };
-        if !permitted(&node, &who, access) {
+        if !permitted(node, &who, access) {
             return Err(DevError::Eperm);
         }
 
@@ -720,7 +766,6 @@ impl Dev for RootFsDev {
         // prototype renders the names as newline-separated text so that
         // `ls` and LIST can consume it directly.
         if node.is_dir {
-            let nodes = self.nodes.lock();
             let mut names: Vec<String> = nodes
                 .iter()
                 .filter(|n| n.parent == Some(node.id))
@@ -735,75 +780,58 @@ impl Dev for RootFsDev {
                 text.push_str(&name);
                 text.push('\n');
             }
-            let start = offset as usize;
-            if start >= text.len() {
-                return Ok(0);
-            }
-            let bytes = text.as_bytes();
-            let end = core::cmp::min(start + buf.len(), bytes.len());
-            let n = end - start;
-            buf[..n].copy_from_slice(&bytes[start..end]);
-            return Ok(n);
+            return Ok(crate::dev::read_bytes(text.as_bytes(), buf, offset));
         }
 
-        let start = offset as usize;
-        if start >= node.data.len() {
-            return Ok(0);
-        }
-        let end = core::cmp::min(start + buf.len(), node.data.len());
-        let n = end - start;
-        buf[..n].copy_from_slice(&node.data[start..end]);
-        Ok(n)
+        Ok(crate::dev::read_bytes(&node.data, buf, offset))
     }
 
     fn write(&mut self, ch: &mut Chan, buf: &[u8], offset: u64) -> Result<usize, DevError> {
-        let node = self.node(ch.qid.path).ok_or(DevError::Enoent)?;
+        self.require_writable()?;
+        let who = Caller::current();
+        let mut nodes = self.nodes.lock();
+        let node = nodes.iter_mut().find(|n| n.id == ch.qid.path).ok_or(DevError::Enoent)?;
         if node.is_dir {
             return Err(DevError::Eisdir);
         }
-        let who = Caller::current();
-        if !permitted(&node, &who, want::WRITE) {
+        if !permitted(node, &who, want::WRITE) {
             return Err(DevError::Eperm);
         }
-        let mut nodes = self.nodes.lock();
-        let n = nodes.iter_mut().find(|n| n.id == node.id).ok_or(DevError::Enoent)?;
         if buf.is_empty() {
             return Ok(0);
         }
         let start = usize::try_from(offset).map_err(|_| DevError::Einval)?;
         let end = start.checked_add(buf.len()).ok_or(DevError::Einval)?;
-        if end > n.data.len() {
-            n.data.try_reserve(end - n.data.len()).map_err(|_| DevError::Enomem)?;
-            n.data.resize(end, 0);
-        }
-        n.data[start..end].copy_from_slice(buf);
+        node.writable_data(end)?[start..end].copy_from_slice(buf);
         Ok(buf.len())
     }
 
     fn stat(&mut self, ch: &mut Chan) -> Result<DirEntry, DevError> {
-        let node = self.node(ch.qid.path).ok_or(DevError::Enoent)?;
-        Ok(self.dir_entry(&node))
+        let nodes = self.nodes.lock();
+        let node = Self::node(&nodes, ch.qid.path).ok_or(DevError::Enoent)?;
+        Ok(self.dir_entry(node))
     }
 
     fn truncate(&mut self, ch: &mut Chan) -> Result<(), DevError> {
-        let node = self.node(ch.qid.path).ok_or(DevError::Enoent)?;
+        self.require_writable()?;
+        let who = Caller::current();
+        let mut nodes = self.nodes.lock();
+        let node = nodes.iter_mut().find(|n| n.id == ch.qid.path).ok_or(DevError::Enoent)?;
         if node.is_dir {
             return Err(DevError::Eisdir);
         }
-        let who = Caller::current();
-        if !permitted(&node, &who, want::WRITE) {
+        if !permitted(node, &who, want::WRITE) {
             return Err(DevError::Eperm);
         }
-        let mut nodes = self.nodes.lock();
-        if let Some(n) = nodes.iter_mut().find(|n| n.id == node.id) {
-            n.data.clear();
-        }
-        Ok(())
+        node.resize_data(0)
     }
 
     fn wstat(&mut self, ch: &mut Chan, dir: &DirEntry) -> Result<(), DevError> {
-        let node = self.node(ch.qid.path).ok_or(DevError::Enoent)?;
+        self.require_writable()?;
         let who = Caller::current();
+        let mut nodes = self.nodes.lock();
+        let index = nodes.iter().position(|n| n.id == ch.qid.path).ok_or(DevError::Enoent)?;
+        let node = &nodes[index];
 
         // Changing the mode or the file times requires ownership (or root);
         // Plan 9 additionally lets the directory owner *chmod* a file, but
@@ -822,27 +850,26 @@ impl Dev for RootFsDev {
 
         let name = core::str::from_utf8(&dir.name).map_err(|_| DevError::Einval)?;
         let length = usize::try_from(dir.length).map_err(|_| DevError::Einval)?;
-        if length != node.data.len() && (node.is_dir || !permitted(&node, &who, want::WRITE)) {
+        if length != node.data.len() && (node.is_dir || !permitted(node, &who, want::WRITE)) {
             return Err(DevError::Eperm);
         }
-        if name != node.name {
+        let rename = name != node.name;
+        if rename {
             if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\n', '\0']) {
                 return Err(DevError::Einval);
             }
-            let parent = node.parent.and_then(|id| self.node(id)).ok_or(DevError::Eperm)?;
-            if !permitted(&parent, &who, want::WRITE | want::EXEC) {
+            let parent = node.parent.and_then(|id| Self::node(&nodes, id)).ok_or(DevError::Eperm)?;
+            if !permitted(parent, &who, want::WRITE | want::EXEC) {
                 return Err(DevError::Eperm);
+            }
+            if Self::find_child(&nodes, parent.id, name).is_some() {
+                return Err(DevError::Eexists);
             }
         }
 
-        let mut nodes = self.nodes.lock();
-        if name != node.name && nodes.iter().any(|other| other.parent == node.parent && other.name == name) {
-            return Err(DevError::Eexists);
-        }
-        let n = nodes.iter_mut().find(|n| n.id == node.id).ok_or(DevError::Enoent)?;
-        n.data.try_reserve(length.saturating_sub(n.data.len())).map_err(|_| DevError::Enomem)?;
-        n.data.resize(length, 0);
-        if name != node.name {
+        let n = &mut nodes[index];
+        n.resize_data(length)?;
+        if rename {
             n.name = name.to_string();
         }
         // The mode field carries the type bits when it comes from `stat`;
@@ -878,8 +905,29 @@ impl Dev for RootFsDev {
 
 #[cfg(test)]
 mod tests {
-    use super::RootFsDev;
+    use super::{Cow, RootFsDev};
     use crate::dev::Dev;
+
+    #[test_case]
+    fn boot_file_keeps_archive_bytes_until_written() {
+        let mut root = RootFsDev::new();
+        let archive = b"archive";
+        let id = root.add_file_mode("/boot/test", Cow::Borrowed(archive), 0o600);
+        {
+            let mut nodes = root.nodes.lock();
+            let node = nodes.iter_mut().find(|node| node.id == id).unwrap();
+            node.resize_data(2).unwrap();
+            assert!(matches!(&node.data, Cow::Borrowed(b"ar")));
+        }
+        let mut chan = root.attach(None).unwrap();
+        root.walk(&mut chan, "boot").unwrap();
+        root.walk(&mut chan, "test").unwrap();
+        root.write(&mut chan, b"!", 4).unwrap();
+        assert_eq!(root.read_file_data("/boot/test").unwrap(), b"ar\0\0!");
+        assert_eq!(archive, b"archive");
+        root.truncate(&mut chan).unwrap();
+        assert!(root.read_file_data("/boot/test").unwrap().is_empty());
+    }
 
     #[test_case]
     fn symlink_stores_and_reads_the_exact_target() {

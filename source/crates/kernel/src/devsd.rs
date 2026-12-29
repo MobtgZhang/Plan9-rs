@@ -59,6 +59,8 @@ pub enum SdError {
     WriteProtected,
     /// No media
     NoMedia,
+    /// Cannot allocate an I/O buffer
+    NoMemory,
 }
 
 impl From<SdError> for DevError {
@@ -72,6 +74,7 @@ impl From<SdError> for DevError {
             SdError::MediaError => DevError::Eio,
             SdError::WriteProtected => DevError::Eperm,
             SdError::NoMedia => DevError::Eio,
+            SdError::NoMemory => DevError::Enomem,
         }
     }
 }
@@ -220,6 +223,7 @@ pub struct SdUnit {
     backend: Spinlock<Option<Arc<dyn StorageBackend>>>,
     /// Lock for I/O operations
     io_lock: Spinlock<()>,
+    filesystem_owned: AtomicBool,
 }
 
 impl SdUnit {
@@ -236,6 +240,7 @@ impl SdUnit {
             serial: [0; 20],
             backend: Spinlock::new(None),
             io_lock: Spinlock::new(()),
+            filesystem_owned: AtomicBool::new(false),
         }
     }
     
@@ -381,7 +386,7 @@ impl SdUnit {
         Ok((start + sector, within, (length as u128).min(available) as usize))
     }
 
-    fn read_bytes(&self, start: u64, end: u64, offset: u64, buf: &mut [u8]) -> SdResult<usize> {
+    pub(crate) fn read_bytes(&self, start: u64, end: u64, offset: u64, buf: &mut [u8]) -> SdResult<usize> {
         if !self.online.load(Ordering::SeqCst) { return Err(SdError::NotOnline); }
         let (mut lba, mut within, length) = self.byte_window(start, end, offset, buf.len())?;
         if length == 0 { return Ok(0); }
@@ -398,7 +403,10 @@ impl SdUnit {
                 done += bytes;
                 lba += (bytes / self.block_size) as u64;
             } else {
-                scratch.resize(self.block_size, 0);
+                if scratch.is_empty() {
+                    scratch.try_reserve_exact(self.block_size).map_err(|_| SdError::NoMemory)?;
+                    scratch.resize(self.block_size, 0);
+                }
                 self.read_blocks(backend, lba, &mut scratch)?;
                 let bytes = remaining.min(self.block_size - within);
                 buf[done..done + bytes].copy_from_slice(&scratch[within..within + bytes]);
@@ -415,6 +423,9 @@ impl SdUnit {
         let (mut lba, mut within, length) = self.byte_window(start, end, offset, buf.len())?;
         if length == 0 { return Ok(0); }
         let _guard = self.io_lock.lock();
+        if self.filesystem_owned.load(Ordering::Acquire) {
+            return Err(SdError::WriteProtected);
+        }
         let backend = self.backend.lock();
         let backend = backend.as_deref().ok_or(SdError::NoDevice)?;
         let mut done = 0;
@@ -464,6 +475,16 @@ impl SdUnit {
         } else {
             Err(SdError::NoDevice)
         }
+    }
+
+    pub(crate) fn reserve_filesystem(&self) -> bool {
+        let _guard = self.io_lock.lock();
+        !self.filesystem_owned.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn release_filesystem(&self) {
+        let _guard = self.io_lock.lock();
+        self.filesystem_owned.store(false, Ordering::Release);
     }
 
     pub(crate) fn supports_checkpoint(&self) -> bool {
@@ -679,6 +700,18 @@ impl Dev for SdDev {
         if !sd_qid::is_dir(ch.qid.path) && crate::proc::curproc().is_some_and(|process| process.uid != 0) {
             return Err(DevError::Eperm);
         }
+        if matches!(mode & 3, 1 | 2)
+            && matches!(ch.qid.path & 0xf, sd_qid::QRAW | sd_qid::QPART)
+            && self.get_unit(sd_qid::unit(ch.qid.path))
+                .is_some_and(|unit| unit.filesystem_owned.load(Ordering::Acquire))
+        {
+            return Err(DevError::Erofs);
+        }
+        if matches!(mode & 3, 1 | 2) && crate::rootdisk::rescue_active()
+            && self.get_unit(sd_qid::unit(ch.qid.path)).is_some_and(SdUnit::supports_checkpoint)
+        {
+            return Err(DevError::Erofs);
+        }
         ch.mode = mode;
         Ok(())
     }
@@ -782,6 +815,9 @@ impl Dev for SdDev {
         
         if !unit_ref.online.load(Ordering::SeqCst) {
             return Err(DevError::Eio);
+        }
+        if crate::rootdisk::rescue_active() && unit_ref.supports_checkpoint() {
+            return Err(DevError::Erofs);
         }
         
         match qid.path & 0xF {

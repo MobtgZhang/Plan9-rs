@@ -144,15 +144,5 @@ unsafe fn syscall(saved: &mut SavedUserFrame, native: bool) -> ! {
 
 #[no_mangle]
 extern "C" fn sparc_bad_trap(vector: u64, pc: u64, status: u64, tag: u64) -> ! {
-    use core::fmt::Write;
-
-    struct Serial;
-    impl Write for Serial {
-        fn write_str(&mut self, text: &str) -> core::fmt::Result {
-            crate::serial::put_bytes(text.as_bytes());
-            Ok(())
-        }
-    }
-    let _ = writeln!(Serial, "SPARC64 kernel exception {vector:#x} pc={pc:#x} tstate={status:#x} data={tag:#x}");
-    loop { core::hint::spin_loop(); }
+    panic!("SPARC64 kernel exception {vector:#x} pc={pc:#x} tstate={status:#x} data={tag:#x}");
 }

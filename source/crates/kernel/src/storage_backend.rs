@@ -51,6 +51,22 @@ impl AtaBackend {
         }
         count.checked_mul(self.block_size).filter(|&bytes| bytes <= len).ok_or(SdError::Invalid)
     }
+
+    fn write(&self, channel: &mut AtaChannel, lba: u64, count: usize, buf: &[u8]) -> SdResult<usize> {
+        let block = self.block_size;
+        let bytes = self.transfer_size(lba, count, buf.len())?;
+        #[cfg(target_arch = "sparc64")]
+        let _interrupts = crate::sparc64::AtaInterrupts::enable(channel.base + 7);
+        for (index, chunk) in buf[..bytes].chunks(128 * block).enumerate() {
+            channel.write_sectors(
+                self.slave,
+                lba + index as u64 * 128,
+                (chunk.len() / block) as u8,
+                chunk,
+            ).map_err(|_| SdError::IoError)?;
+        }
+        Ok(bytes)
+    }
 }
 
 impl StorageBackend for AtaBackend {
@@ -73,25 +89,38 @@ impl StorageBackend for AtaBackend {
     }
 
     fn write_sectors(&self, lba: u64, count: usize, buf: &[u8]) -> SdResult<usize> {
-        let block = self.block_size;
-        let bytes = self.transfer_size(lba, count, buf.len())?;
-
-        let mut channel = self.channel.lock();
-        #[cfg(target_arch = "sparc64")]
-        let _interrupts = crate::sparc64::AtaInterrupts::enable(channel.base + 7);
-        for (index, chunk) in buf[..bytes].chunks(128 * block).enumerate() {
-            channel.write_sectors(
-                self.slave,
-                lba + index as u64 * 128,
-                (chunk.len() / block) as u8,
-                chunk,
-            ).map_err(|_| SdError::IoError)?;
-        }
-        Ok(bytes)
+        self.write(&mut self.channel.lock(), lba, count, buf)
     }
 
     fn flush(&self) -> SdResult<()> {
+        // Every PIO write already waits for FLUSH CACHE on the ATA device.
         Ok(())
+    }
+
+    #[cfg(target_arch = "sparc64")]
+    fn supports_checkpoint(&self) -> bool {
+        self.block_size == 512
+    }
+
+    #[cfg(target_arch = "sparc64")]
+    fn panic_write(&self, lba: u64, buf: &[u8]) -> SdResult<()> {
+        let mut channel = self.channel.try_lock().ok_or(SdError::NotOnline)?;
+        if buf.len() % self.block_size != 0 {
+            return Err(SdError::Invalid);
+        }
+        self.write(&mut channel, lba, buf.len() / self.block_size, buf)?;
+        Ok(())
+    }
+
+    #[cfg(target_arch = "sparc64")]
+    unsafe fn panic_write_page(&self, lba: u64, phys: u64) -> SdResult<()> {
+        let addr = crate::vm::boot_memory_virt(phys).as_u64() as *const u8;
+        self.panic_write(lba, unsafe { core::slice::from_raw_parts(addr, 4096) })
+    }
+
+    #[cfg(target_arch = "sparc64")]
+    fn panic_flush(&self) -> SdResult<()> {
+        self.flush()
     }
 
     fn capacity(&self) -> u64 {
@@ -222,20 +251,26 @@ impl Drop for AhciBackend {
 
 /// Minimal NVMe controller state.  Only one I/O queue is created, which is
 /// sufficient for the SD device's synchronous block reads and writes.
+#[derive(Clone, Copy, Default)]
+struct NvmePage {
+    phys: u64,
+    bus: u64,
+}
+
 struct NvmeController {
     base: usize,
-    asq: u64,
-    acq: u64,
+    asq: NvmePage,
+    acq: NvmePage,
     sq_tail: u32,
     cq_head: u32,
-    io_sq: u64,
-    io_cq: u64,
+    io_sq: NvmePage,
+    io_cq: NvmePage,
     io_sq_tail: u32,
     io_cq_head: u32,
     admin_phase: bool,
     io_phase: bool,
     stride: usize,
-    bounce: u64,
+    bounce: NvmePage,
     online: bool,
     next_cid: u16,
     sectors: u64,
@@ -247,8 +282,8 @@ impl NvmeController {
         let bytes = self.transfer_size(lba, count, buffer.len())?;
         let per_page = 4096 / self.block_size;
         for (index, chunk) in buffer[..bytes].chunks(4096).enumerate() {
-            unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), Self::dma(self.bounce), chunk.len()) };
-            if !self.submit_io(0x01, lba + (index * per_page) as u64, chunk.len() / self.block_size, self.bounce) {
+            unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), Self::dma(self.bounce.phys), chunk.len()) };
+            if !self.submit_io(0x01, lba + (index * per_page) as u64, chunk.len() / self.block_size, self.bounce.bus) {
                 return Err(SdError::IoError);
             }
         }
@@ -270,16 +305,16 @@ impl NvmeController {
     }
 
     fn read32(&self, off: usize) -> u32 {
-        unsafe { core::ptr::read_volatile((self.base + off) as *const u32) }
+        u32::from_le(unsafe { core::ptr::read_volatile((self.base + off) as *const u32) })
     }
     fn read64(&self, off: usize) -> u64 {
-        unsafe { core::ptr::read_volatile((self.base + off) as *const u64) }
+        u64::from_le(unsafe { core::ptr::read_volatile((self.base + off) as *const u64) })
     }
     fn write32(&self, off: usize, val: u32) {
-        unsafe { core::ptr::write_volatile((self.base + off) as *mut u32, val) }
+        unsafe { core::ptr::write_volatile((self.base + off) as *mut u32, val.to_le()) }
     }
     fn write64(&self, off: usize, val: u64) {
-        unsafe { core::ptr::write_volatile((self.base + off) as *mut u64, val) }
+        unsafe { core::ptr::write_volatile((self.base + off) as *mut u64, val.to_le()) }
     }
 
     fn wait_ready(&self, ready: bool) -> bool {
@@ -303,18 +338,18 @@ impl NvmeController {
     fn init(base: usize) -> Option<Self> {
         let mut c = Self {
             base,
-            asq: 0,
-            acq: 0,
+            asq: NvmePage::default(),
+            acq: NvmePage::default(),
             sq_tail: 0,
             cq_head: 0,
-            io_sq: 0,
-            io_cq: 0,
+            io_sq: NvmePage::default(),
+            io_cq: NvmePage::default(),
             io_sq_tail: 0,
             io_cq_head: 0,
             admin_phase: true,
             io_phase: true,
             stride: 0,
-            bounce: 0,
+            bounce: NvmePage::default(),
             online: true,
             next_cid: 1,
             sectors: 0,
@@ -333,13 +368,28 @@ impl NvmeController {
             return None;
         }
 
-        c.asq = crate::frame_alloc::frame_alloc_zeroed()?.as_u64();
-        c.acq = crate::frame_alloc::frame_alloc_zeroed()?.as_u64();
+        let mut frames = [PhysAddr::new(0); 5];
+        for index in 0..frames.len() {
+            let Some(frame) = crate::frame_alloc::frame_alloc_zeroed() else {
+                for &frame in &frames[..index] {
+                    let _ = crate::vm::free_frame(frame);
+                }
+                return None;
+            };
+            frames[index] = frame;
+        }
+        #[cfg(target_arch = "powerpc64")]
+        let bus = crate::power64::pci::map_owned_dma(frames)?;
+        #[cfg(not(target_arch = "powerpc64"))]
+        let bus = frames.map(PhysAddr::as_u64);
+        [c.asq, c.acq, c.io_sq, c.io_cq, c.bounce] = core::array::from_fn(|index| {
+            NvmePage { phys: frames[index].as_u64(), bus: bus[index] }
+        });
 
         // Admin queue size: 4 entries => AQA value 3.
         c.write32(0x24, (3 << 16) | 3);
-        c.write64(0x28, c.asq);
-        c.write64(0x30, c.acq);
+        c.write64(0x28, c.asq.bus);
+        c.write64(0x30, c.acq.bus);
 
         // Enable controller.
         c.write32(0x14, (4 << 20) | (6 << 16) | 1);
@@ -350,12 +400,10 @@ impl NvmeController {
         // Identify namespace 1.  Identify Controller is not required for
         // block I/O, but Identify Namespace gives the sector count and LBA
         // format.
-        c.bounce = crate::frame_alloc::frame_alloc_zeroed()?.as_u64();
-        let ns_ptr = c.bounce;
-        if !c.submit_admin(0x06, 1, ns_ptr, 0, 0) {
+        if !c.submit_admin(0x06, 1, c.bounce.bus, 0, 0) {
             return None;
         }
-        let ns_data = unsafe { core::slice::from_raw_parts(Self::dma(ns_ptr), 4096) };
+        let ns_data = unsafe { core::slice::from_raw_parts(Self::dma(c.bounce.phys), 4096) };
 
         let nsze = u64::from_le_bytes([
             ns_data[0], ns_data[1], ns_data[2], ns_data[3],
@@ -372,15 +420,11 @@ impl NvmeController {
         }
         c.block_size = 1 << block_shift;
 
-        // Create one I/O completion and submission queue pair.
-        c.io_sq = crate::frame_alloc::frame_alloc_zeroed()?.as_u64();
-        c.io_cq = crate::frame_alloc::frame_alloc_zeroed()?.as_u64();
-
-        // QID 1, queue size 4.
-        if !c.submit_admin(0x05, 0, c.io_cq, (3 << 16) | 1, 1) {
+        // Create the I/O completion and submission queues (QID 1, depth 4).
+        if !c.submit_admin(0x05, 0, c.io_cq.bus, (3 << 16) | 1, 1) {
             return None;
         }
-        if !c.submit_admin(0x01, 0, c.io_sq, (3 << 16) | 1, (1 << 16) | 1) {
+        if !c.submit_admin(0x01, 0, c.io_sq.bus, (3 << 16) | 1, (1 << 16) | 1) {
             return None;
         }
 
@@ -391,7 +435,7 @@ impl NvmeController {
         let cid = self.next_cid;
         self.next_cid = self.next_cid.wrapping_add(1);
 
-        let cmd = self.asq + (self.sq_tail as u64) * 64;
+        let cmd = self.asq.phys + (self.sq_tail as u64) * 64;
         let words: [u32; 16] = [
             opcode | ((cid as u32) << 16),
             nsid,
@@ -429,7 +473,7 @@ impl NvmeController {
         let cid = self.next_cid;
         self.next_cid = self.next_cid.wrapping_add(1);
 
-        let cmd = self.io_sq + (self.io_sq_tail as u64) * 64;
+        let cmd = self.io_sq.phys + (self.io_sq_tail as u64) * 64;
         let nlb = (count as u32).saturating_sub(1);
         let words: [u32; 16] = [
             opcode | ((cid as u32) << 16),
@@ -463,9 +507,9 @@ impl NvmeController {
 
     fn complete(&mut self, io: bool, cid: u16) -> bool {
         let (queue, head, phase, doorbell) = if io {
-            (self.io_cq, self.io_cq_head, self.io_phase, 3)
+            (self.io_cq.phys, self.io_cq_head, self.io_phase, 3)
         } else {
-            (self.acq, self.cq_head, self.admin_phase, 1)
+            (self.acq.phys, self.cq_head, self.admin_phase, 1)
         };
         let entry = Self::dma(queue + u64::from(head) * 16);
         let deadline = plan9_arch::hal::timer::ms_since_boot().saturating_add(2_000);
@@ -512,13 +556,18 @@ impl NvmeController {
 impl Drop for NvmeController {
     fn drop(&mut self) {
         let frames = [self.asq, self.acq, self.io_sq, self.io_cq, self.bounce];
-        if frames.iter().all(|&frame| frame == 0) {
+        if self.asq.phys == 0 {
             return;
         }
         self.write32(0x14, 0);
         if self.wait_ready(false) {
-            for frame in frames.into_iter().filter(|&frame| frame != 0) {
-                let _ = crate::vm::free_frame(PhysAddr::new(frame));
+            #[cfg(target_arch = "powerpc64")]
+            if !crate::power64::pci::unmap_dma(&frames.map(|page| page.bus)) {
+                crate::serial::put_bytes(b"[nvme] TCE removal failed; DMA pages reserved\n");
+                return;
+            }
+            for frame in frames {
+                let _ = crate::vm::free_frame(PhysAddr::new(frame.phys));
             }
         }
     }
@@ -538,10 +587,10 @@ impl StorageBackend for NvmeBackend {
         let bounce = ctrl.bounce;
         let per_page = 4096 / block;
         for (index, chunk) in buf[..bytes].chunks_mut(4096).enumerate() {
-            if !ctrl.submit_io(0x02, lba + (index * per_page) as u64, chunk.len() / block, bounce) {
+            if !ctrl.submit_io(0x02, lba + (index * per_page) as u64, chunk.len() / block, bounce.bus) {
                 return Err(SdError::IoError);
             }
-            chunk.copy_from_slice(unsafe { core::slice::from_raw_parts(NvmeController::dma(bounce), chunk.len()) });
+            chunk.copy_from_slice(unsafe { core::slice::from_raw_parts(NvmeController::dma(bounce.phys), chunk.len()) });
         }
         Ok(bytes)
     }
@@ -581,7 +630,24 @@ impl StorageBackend for NvmeBackend {
         let mut ctrl = self.ctrl.try_lock().ok_or(SdError::NotOnline)?;
         let count = 4096 / ctrl.block_size;
         ctrl.transfer_size(lba, count, 4096)?;
-        ctrl.submit_io(0x01, lba, count, phys).then_some(()).ok_or(SdError::IoError)
+        #[cfg(not(target_arch = "powerpc64"))]
+        let bus = phys;
+        #[cfg(target_arch = "powerpc64")]
+        let bus = {
+            // Only the queue and bounce pages have TCEs. The dump includes the
+            // bounce page itself, so skip copying when it is the source.
+            if phys != ctrl.bounce.phys {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        NvmeController::dma(phys),
+                        NvmeController::dma(ctrl.bounce.phys),
+                        4096,
+                    );
+                }
+            }
+            ctrl.bounce.bus
+        };
+        ctrl.submit_io(0x01, lba, count, bus).then_some(()).ok_or(SdError::IoError)
     }
 
     fn panic_flush(&self) -> SdResult<()> {
@@ -734,21 +800,26 @@ pub fn probe_nvme(device: &PciDeviceInfo) -> Option<Arc<dyn StorageBackend>> {
     let config = |register| PciConfigAddr::new(device.bus, device.dev, device.func, register);
     let bars = crate::devpci::bar_resources(device)?;
     let (base, bar_size) = bars[0].memory_range(0x1000)?;
-    let registers = unsafe { crate::vm::map_phys_range(base, 0x1000) };
-    if registers.is_null() {
-        return None;
-    }
+    let map_registers = |size| {
+        #[cfg(target_arch = "powerpc64")]
+        let registers = crate::power64::pci::memory_address(base, size)? as *mut u8;
+        #[cfg(not(target_arch = "powerpc64"))]
+        let registers = unsafe { crate::vm::map_phys_range(base, size) };
+        (!registers.is_null()).then_some(registers)
+    };
+    let registers = map_registers(0x1000)?;
     let command = pci_config_read(config(4)) as u16;
     pci_config_write_word(device.bus, device.dev, device.func, 4, command | 2);
-    let cap = unsafe { registers.cast::<u64>().read_volatile() };
+    let cap = u64::from_le(unsafe { registers.cast::<u64>().read_volatile() });
     let size = 0x1000 + (12 << ((cap >> 32) & 0xf)) + 4;
     if cap == 0 || cap == u64::MAX || size > bar_size {
+        pci_config_write_word(device.bus, device.dev, device.func, 4, command);
         return None;
     }
-    let registers = unsafe { crate::vm::map_phys_range(base, size) };
-    if registers.is_null() {
+    let Some(registers) = map_registers(size) else {
+        pci_config_write_word(device.bus, device.dev, device.func, 4, command);
         return None;
-    }
+    };
     pci_config_write_word(device.bus, device.dev, device.func, 4, command | 6);
     let ctrl = Spinlock::new(NvmeController::init(registers as usize)?);
     let model = [0u8; 40];

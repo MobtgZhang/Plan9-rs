@@ -238,23 +238,20 @@ impl Scheduler {
         // Establish those standard descriptors here, after the namespace
         // mounts are installed and before any user-mode syscall runs.
         let p = unsafe { &mut *proc_ptr };
-        if let Some(fgrp) = p.fgrp.as_mut() {
-            match crate::vfs::open(b"/dev/console", 2) {
-                Ok(chan) => {
-                    let adapter = Box::new(crate::vfs::DevChanAdapter::new(chan));
-                    if fgrp.set_stdio(adapter) {
-                        crate::serial::put_bytes(b"[sched] stdin/stdout/stderr = /dev/console\n");
-                    }
-                }
-                Err(_) => {
-                    crate::serial::put_bytes(b"[sched] could not open /dev/console for stdio\n");
-                }
-            }
+        if setup_console_stdio(p) {
+            crate::serial::put_bytes(b"[sched] stdin/stdout/stderr = /dev/console\n");
+        } else {
+            crate::serial::put_bytes(b"[sched] could not open /dev/console for stdio\n");
         }
 
         let p = unsafe { &*proc_ptr };
         let idx = (PRI_KPROC as usize).min(NPRIQ - 1);
         self.run_queues[idx].lock().push(p);
+    }
+
+    pub(crate) fn remove_boot_queue_entry(&self, proc: &'static Proc) {
+        let index = (PRI_KPROC as usize).min(NPRIQ - 1);
+        self.run_queues[index].lock().remove(proc);
     }
 
     /// Add a process to the ready queue
@@ -862,7 +859,8 @@ impl Scheduler {
     ) -> crate::syscall::Result<Pid> {
         use crate::syscall::Error;
 
-        let mut proc = Box::new(Proc::new());
+        let p = self.procs.get_by_id(parent).ok_or(Error::Ebadpid)?;
+        let mut proc = Proc::try_boxed(Some(p))?;
         proc.wtime = plan9_arch::hal::timer::ms_since_boot();
 
         // Allocate PID
@@ -878,7 +876,8 @@ impl Scheduler {
         proc.note_group = p.note_group;
         proc.notify = p.notify;
         proc.notified = p.notified;
-        proc.note_frames = p.note_frames.clone();
+        proc.note_frames.try_reserve_exact(p.note_frames.len()).map_err(|_| Error::Enomem)?;
+        proc.note_frames.extend_from_slice(&p.note_frames);
         proc.last_note = p.last_note;
         proc.private_memory = p.private_memory;
         proc.pri = p.basepri;
@@ -889,9 +888,6 @@ impl Scheduler {
         // Fork process groups based on flags
         proc.fork_groups(Some(p), flags);
 
-        // Inherit the textual working-directory path (`dot` itself is
-        // per-process; userland's `pwd` reads this through GETCWD).
-        proc.cwd_path = p.cwd_path.clone();
         proc.exec_image = p.exec_image.as_ref().map(crate::dev::Chan::dup);
         proc.native_plan9 = p.native_plan9;
         #[cfg(plan9_aout)]
@@ -899,7 +895,7 @@ impl Scheduler {
 
         for (i, seg) in p.seg.iter().enumerate() {
             if let Some(s) = seg {
-                proc.set_segment_info(i, s.segtype, s.base, s.top);
+                proc.try_set_segment_info(i, s.segtype, s.base, s.top)?;
                 let segment = proc.seg[i].as_mut().ok_or(Error::Eagain)?;
                 segment.fstart = s.fstart;
                 segment.flen = s.flen;
@@ -1231,6 +1227,12 @@ pub fn ready(proc: &'static Proc) {
 /// Initialize idle process and enter scheduler
 pub fn schedinit() {
     init_scheduler();
+}
+
+pub(crate) fn setup_console_stdio(proc: &mut Proc) -> bool {
+    let Some(fgrp) = proc.fgrp.as_mut() else { return false };
+    let Ok(console) = crate::vfs::open(b"/dev/console", 2) else { return false };
+    fgrp.set_stdio(Box::new(crate::vfs::DevChanAdapter::new(console)))
 }
 
 /// Get current tick count

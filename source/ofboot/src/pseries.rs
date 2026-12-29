@@ -2,14 +2,24 @@ use plan9_bootfs::handoff::{PciWindow, PseriesPci};
 
 use crate::{be_cells, Firmware};
 
-pub(super) fn pci(firmware: &Firmware) -> Option<PseriesPci> {
+fn qemu_rtas(firmware: &Firmware) -> Option<(crate::Cell, crate::Cell)> {
     let root = firmware.find(c"/")?;
     let mut bytes = [0; 112];
     let length = firmware.property(root, c"compatible", &mut bytes)?;
     if !bytes[..length].split(|&byte| byte == 0).any(|name| name == b"qemu,pseries") {
         return None;
     }
-    let rtas = firmware.find(c"/rtas")?;
+    Some((root, firmware.find(c"/rtas")?))
+}
+
+pub(super) fn reboot_token(firmware: &Firmware) -> Option<u32> {
+    let (_, rtas) = qemu_rtas(firmware)?;
+    firmware.property_u32(rtas, c"system-reboot").filter(|&token| token != 0)
+}
+
+pub(super) fn pci(firmware: &Firmware) -> Option<PseriesPci> {
+    let (root, rtas) = qemu_rtas(firmware)?;
+    let mut bytes = [0; 112];
     let mut node = firmware.relation(c"child", root)?;
     loop {
         if firmware.property(node, c"device_type", &mut bytes) == Some(4) && &bytes[..4] == b"pci\0"

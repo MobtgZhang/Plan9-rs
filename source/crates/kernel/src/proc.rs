@@ -114,7 +114,11 @@ pub struct ProcSegment {
 impl ProcSegment {
     /// Create a new segment
     pub fn new(segtype: SegType, base: u64, size: usize) -> Self {
-        Self {
+        Self::try_new(segtype, base, size).expect("allocate segment metadata")
+    }
+
+    pub(crate) fn try_new(segtype: SegType, base: u64, size: usize) -> Result<Self> {
+        Ok(Self {
             segtype,
             base,
             top: base + (size as u64),
@@ -122,11 +126,11 @@ impl ProcSegment {
             flen: 0,
             mmap: false,
             attachment: None,
-            page_table: Arc::new(Spinlock::new([0; 512])),
+            page_table: Arc::try_new(Spinlock::new([0; 512])).map_err(|_| Error::Enomem)?,
             profile: None,
             refcount: 1,
             lock: Spinlock::new(()),
-        }
+        })
     }
 
     pub(crate) fn fork_shared(&self) -> Option<Self> {
@@ -507,6 +511,11 @@ pub(crate) struct ProcId(u64);
 impl ProcId {
     pub(crate) fn pid(self) -> Pid {
         self.0 as Pid
+    }
+
+    pub(crate) fn next_init_generation(self) -> Option<Self> {
+        let next = self.0 + (1 << 32);
+        (self.pid() == 1 && next < 1 << 56).then_some(Self(next))
     }
 
     pub(crate) fn from_qid(path: u64) -> Self {
@@ -1321,6 +1330,7 @@ pub enum Error {
     Eisstream,
     /// Permission denied
     Eperm,
+    Erofs,
     /// General error
     General,
     Remote(crate::dev::RemoteError),
@@ -2106,7 +2116,23 @@ pub struct Proc {
 impl Proc {
     /// Create a new process structure
     pub fn new() -> Self {
-        Self {
+        Self::try_new(None).expect("allocate process metadata")
+    }
+
+    pub(crate) fn try_boxed(parent: Option<&Self>) -> Result<Box<Self>> {
+        let boxed = Box::<Self>::try_new_uninit().map_err(|_| Error::Enomem)?;
+        Ok(Box::write(boxed, Self::try_new(parent)?))
+    }
+
+    fn try_new(parent: Option<&Self>) -> Result<Self> {
+        let mut seg = Vec::new();
+        seg.try_reserve_exact(NSEG).map_err(|_| Error::Enomem)?;
+        seg.resize_with(NSEG, || None);
+        let rgrp = match parent {
+            Some(parent) => Arc::clone(&parent.rgrp),
+            None => Arc::try_new(Spinlock::new(BTreeMap::new())).map_err(|_| Error::Enomem)?,
+        };
+        Ok(Self {
             pid: 0,
             id: ProcId::default(),
             state: State::Dead,
@@ -2122,7 +2148,7 @@ impl Proc {
             delaysched: 0,
             kstack: 0,
             kstack_size: 0,
-            seg: (0..NSEG).map(|_| None).collect(),
+            seg,
             mmupdb: PhysAddr::new(0),
             thread_group: 0,
             thread_stack: None,
@@ -2144,7 +2170,7 @@ impl Proc {
             fgrp: None,
             pgrp: None,
             egrp: None,
-            rgrp: Arc::new(Spinlock::new(BTreeMap::new())),
+            rgrp,
             sleep: Rendez::new(),
             nlocks: 0,
             errlab: [const { Label::new() }; NERR],
@@ -2213,7 +2239,7 @@ impl Proc {
                 n[3] = b't';
                 n
             },
-        }
+        })
     }
 
     /// Check if process is runnable
@@ -2377,10 +2403,15 @@ impl Proc {
     /// table for address spaces that were built directly through the
     /// page-table helpers (init) or inherited page by page (fork).
     pub fn set_segment_info(&mut self, idx: usize, segtype: SegType, base: u64, top: u64) {
+        self.try_set_segment_info(idx, segtype, base, top).expect("allocate segment metadata");
+    }
+
+    pub(crate) fn try_set_segment_info(&mut self, idx: usize, segtype: SegType, base: u64, top: u64) -> Result<()> {
         if idx < NSEG && (top > base || (top == base && segtype == SegType::Bss)) {
             let size = (top - base) as usize;
-            self.seg[idx] = Some(ProcSegment::new(segtype, base, size));
+            self.seg[idx] = Some(ProcSegment::try_new(segtype, base, size)?);
         }
+        Ok(())
     }
 
     pub fn setup_segments(&mut self, entry: u64, text_size: usize, data_size: usize, stack_top: u64) {
@@ -2616,6 +2647,14 @@ pub struct ProcTable {
     pid_generation: u32,
 }
 
+impl Proc {
+    pub(crate) fn set_id(&mut self, id: ProcId) {
+        self.id = id;
+        self.pid = id.pid();
+        self.note_group = id;
+    }
+}
+
 impl ProcTable {
     /// Create a new process table
     pub fn new() -> Self {
@@ -2628,9 +2667,7 @@ impl ProcTable {
 
     pub(crate) fn assign_id(&mut self, proc: &mut Proc) -> Option<Pid> {
         let id = self.alloc_id()?;
-        proc.id = id;
-        proc.pid = id.pid();
-        proc.note_group = id;
+        proc.set_id(id);
         Some(proc.pid)
     }
 
@@ -2652,7 +2689,8 @@ impl ProcTable {
 
             // Check if PID is in use
             let index = (pid % NPROC as Pid) as usize;
-            if self.processes[index].is_none()
+            // The PID 1 slot has to remain available while init is restarting.
+            if (index != 1 || id.0 == 1) && self.processes[index].is_none()
                 && !self.iter().any(|proc| proc.reserves_pid(pid))
                 && !crate::syscall::thread_tid_reserved(pid)
             {

@@ -626,11 +626,6 @@ impl Pager {
             return;
         }
 
-        // Hold the swap-device lock while we issue I/O so concurrent
-        // writers don't interleave on the same swap slot. The lock is
-        // released at the end of the scope.
-        let _dev = swap_device_lock().lock();
-
         for page in pages {
             let pa_u64 = page.pa as u64;
             let swap_off = page.swap_addr;
@@ -917,18 +912,15 @@ pub struct SwapDevice {
     base_offset: usize,
     /// Block device for actual I/O
     block_device: Option<Box<dyn BlockDevice>>,
-    /// Page size for alignment
-    page_size: usize,
 }
 
 impl SwapDevice {
     /// Create a new swap device (uninitialized)
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             initialized: false,
             base_offset: 0,
             block_device: None,
-            page_size: 4096,
         }
     }
 
@@ -942,7 +934,6 @@ impl SwapDevice {
             initialized: true,
             base_offset,
             block_device: Some(block_device),
-            page_size: 4096,
         }
     }
 
@@ -954,7 +945,6 @@ impl SwapDevice {
 
     /// Set the block device for actual I/O operations
     ///
-    /// This enables real block I/O instead of simulation.
     pub fn set_block_device(&mut self, device: Box<dyn BlockDevice>) {
         self.block_device = Some(device);
         self.initialized = true;
@@ -965,155 +955,54 @@ impl SwapDevice {
         self.initialized && self.block_device.is_some()
     }
 
-    /// Get the block size from the underlying device
-    fn get_block_size(&self) -> usize {
-        self.block_device
-            .as_ref()
-            .map(|d| d.block_size())
-            .unwrap_or(self.page_size)
+    /// Validate the complete page before handing any part of it to the device.
+    fn blocks(&mut self, swap_offset: usize, len: usize) -> Result<(&mut dyn BlockDevice, usize, u64), ()> {
+        if !self.initialized || len != BY2PG {
+            return Err(());
+        }
+        let device = self.block_device.as_deref_mut().ok_or(())?;
+        let block_size = device.block_size();
+        let offset = self.base_offset.checked_add(swap_offset).ok_or(())?;
+        if block_size == 0 || len % block_size != 0 || offset % block_size != 0 {
+            return Err(());
+        }
+        let first = (offset / block_size) as u64;
+        let end = first.checked_add((len / block_size) as u64).ok_or(())?;
+        if end > device.num_blocks() {
+            return Err(());
+        }
+        Ok((device, block_size, first))
     }
 
-    /// Read from swap space into memory
+    /// Read one complete page from its backing block device.
     ///
-    /// This performs actual block I/O to read a page from swap.
-    ///
-    /// # Arguments
-    /// * `swap_offset` - Byte offset within swap space
-    /// * `dest` - Destination physical address to write data
-    /// * `len` - Number of bytes to read (should be page size)
-    ///
-    /// # Returns
-    /// * `Ok(())` if successful
-    /// * `Err(())` if I/O error
-    pub fn read(&mut self, swap_offset: usize, dest: *mut u8, len: usize) -> Result<(), ()> {
-        if !self.initialized {
+    /// # Safety
+    /// `dest` must refer to `len` writable bytes for the duration of the read.
+    pub unsafe fn read(&mut self, swap_offset: usize, dest: *mut u8, len: usize) -> Result<(), ()> {
+        if dest.is_null() {
             return Err(());
         }
-
-        // Validate parameters
-        if dest.is_null() || len == 0 || len != self.page_size {
-            return Err(());
+        let (device, block_size, first) = self.blocks(swap_offset, len)?;
+        let page = core::slice::from_raw_parts_mut(dest, len);
+        for (index, block) in page.chunks_exact_mut(block_size).enumerate() {
+            device.read_block(first + index as u64, block)?;
         }
-
-        // Calculate actual device offset
-        let device_offset = self.base_offset + swap_offset;
-
-        // Try real block I/O if available
-        if let Some(ref mut device) = self.block_device {
-            let block_size = device.block_size();
-            let block_num = device_offset / block_size;
-            let offset_in_block = device_offset % block_size;
-
-            // For page-aligned reads (most common case)
-            if offset_in_block == 0 && len == block_size {
-                // Single block read
-                unsafe {
-                    let buf = core::slice::from_raw_parts_mut(dest, len);
-                    return device.read_block(block_num as u64, buf);
-                }
-            } else {
-                // Cross-block read - need to handle carefully
-                // For now, handle the common case of page-aligned I/O
-                // In production, this would use an intermediate buffer
-                let mut buffer = alloc::vec![0u8; block_size];
-                device.read_block(block_num as u64, &mut buffer)?;
-                let start = offset_in_block;
-                let count = len.min(block_size - offset_in_block);
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        buffer[start..start + count].as_ptr(),
-                        dest,
-                        count
-                    );
-                }
-                return Ok(());
-            }
-        }
-
-        // Fallback: simulation
-        self.simulate_read(device_offset, dest, len)
-    }
-
-    /// Write to swap space from memory
-    ///
-    /// This performs actual block I/O to write a page to swap.
-    ///
-    /// # Arguments
-    /// * `swap_offset` - Byte offset within swap space
-    /// * `src` - Source pointer with data to write
-    /// * `len` - Number of bytes to write (should be page size)
-    ///
-    /// # Returns
-    /// * `Ok(())` if successful
-    /// * `Err(())` if I/O error
-    pub fn write(&mut self, swap_offset: usize, src: *const u8, len: usize) -> Result<(), ()> {
-        if !self.initialized {
-            return Err(());
-        }
-
-        // Validate parameters
-        if src.is_null() || len == 0 || len != self.page_size {
-            return Err(());
-        }
-
-        // Calculate actual device offset
-        let device_offset = self.base_offset + swap_offset;
-
-        // Try real block I/O if available
-        if let Some(ref mut device) = self.block_device {
-            let block_size = device.block_size();
-            let block_num = device_offset / block_size;
-            let offset_in_block = device_offset % block_size;
-
-            // For page-aligned writes (most common case)
-            if offset_in_block == 0 && len == block_size {
-                // Single block write
-                unsafe {
-                    let buf = core::slice::from_raw_parts(src, len);
-                    return device.write_block(block_num as u64, buf);
-                }
-            } else {
-                // Cross-block write - need to handle carefully
-                // For now, handle the common case of page-aligned I/O
-                let mut buffer = alloc::vec![0u8; block_size];
-                unsafe {
-                    core::ptr::copy_nonoverlapping(src, buffer.as_mut_ptr(), len);
-                }
-                return device.write_block(block_num as u64, &buffer);
-            }
-        }
-
-        // Fallback: simulation
-        self.simulate_write(device_offset, src, len)
-    }
-
-    /// Simulated read (placeholder for actual block I/O)
-    fn simulate_read(&self, _offset: usize, dest: *mut u8, len: usize) -> Result<(), ()> {
-        if dest.is_null() || len == 0 {
-            return Err(());
-        }
-
-        // In production, this would be actual disk I/O through the block layer.
-        // For now, simulate a successful read by zeroing the destination buffer.
-        unsafe {
-            core::ptr::write_bytes(dest, 0, len);
-        }
-
         Ok(())
     }
 
-    /// Simulated write (placeholder for actual block I/O)
-    fn simulate_write(&self, _offset: usize, src: *const u8, len: usize) -> Result<(), ()> {
-        // In a real implementation, this would write to the swap device
-        // For now, we just succeed (the data is assumed to be in memory)
-        if src.is_null() || len == 0 {
+    /// Write one complete page to its backing block device.
+    ///
+    /// # Safety
+    /// `src` must refer to `len` readable bytes for the duration of the write.
+    pub unsafe fn write(&mut self, swap_offset: usize, src: *const u8, len: usize) -> Result<(), ()> {
+        if src.is_null() {
             return Err(());
         }
-
-        // Simulate successful write
-        // In production, this would be actual disk I/O
-        let _ = src;
-        let _ = len;
+        let (device, block_size, first) = self.blocks(swap_offset, len)?;
+        let page = core::slice::from_raw_parts(src, len);
+        for (index, block) in page.chunks_exact(block_size).enumerate() {
+            device.write_block(first + index as u64, block)?;
+        }
         Ok(())
     }
 }
@@ -1124,27 +1013,20 @@ impl Default for SwapDevice {
     }
 }
 
-/// Global swap device instance (lazily initialised).
-static SWAP_DEVICE: spin::Once<Swaplock> = spin::Once::new();
+/// Swap is unavailable until a caller supplies a dedicated backing device.
+static SWAP_DEVICE: Spinlock<SwapDevice> = Spinlock::new(SwapDevice::new());
 
-/// Lock type for swap device
-struct Swaplock(Spinlock<SwapDevice>);
+/// Install swap backing after validating the first complete page.
+pub fn init_swap_device(device: Box<dyn BlockDevice>, base_offset: usize) -> Result<(), ()> {
+    let mut backing = SwapDevice::with_device(device, base_offset);
+    backing.blocks(0, BY2PG)?;
 
-/// Initialize the global swap device
-pub fn init_swap_device(base_offset: usize) {
-    SWAP_DEVICE.call_once(|| {
-        let dev = Spinlock::new(SwapDevice::new());
-        dev.lock().init(base_offset);
-        Swaplock(dev)
-    });
-}
-
-/// Get reference to the global swap device
-fn swap_device_lock() -> &'static Spinlock<SwapDevice> {
-    let lock = SWAP_DEVICE
-        .get()
-        .expect("swap device not initialized");
-    &lock.0
+    let mut active = SWAP_DEVICE.lock();
+    if active.is_ready() {
+        return Err(());
+    }
+    *active = backing;
+    Ok(())
 }
 
 /// Read a page from swap into physical memory
@@ -1161,7 +1043,7 @@ pub fn read_page_from_swap(phys_addr: u64, swap_offset: usize) -> Result<(), ()>
     use crate::plan9_common::types::PhysAddr;
 
     let virt = phys_to_virt(PhysAddr::new(phys_addr));
-    swap_device_lock().lock().read(swap_offset, virt.as_mut_ptr(), BY2PG)
+    unsafe { SWAP_DEVICE.lock().read(swap_offset, virt.as_mut_ptr(), BY2PG) }
 }
 
 /// Write a page from physical memory to swap
@@ -1178,7 +1060,7 @@ pub fn write_page_to_swap(phys_addr: u64, swap_offset: usize) -> Result<(), ()> 
     use crate::plan9_common::types::PhysAddr;
 
     let virt = phys_to_virt(PhysAddr::new(phys_addr));
-    swap_device_lock().lock().write(swap_offset, virt.as_ptr(), BY2PG)
+    unsafe { SWAP_DEVICE.lock().write(swap_offset, virt.as_ptr(), BY2PG) }
 }
 
 // ============================================================================
@@ -1303,25 +1185,42 @@ mod tests {
 
     #[test_case]
     fn test_swap_device_with_ram_block() {
-        // Create RAM block device with 4KB blocks
-        let ram_dev = Box::new(RamBlockDevice::new(4096, 100));
+        let ram_dev = Box::new(RamBlockDevice::new(512, 100));
         let mut swap = SwapDevice::with_device(ram_dev, 0x1000);
 
         // Create test data (one page)
-        let mut page = alloc::vec![0u8; 4096];
+        let mut page = alloc::vec![0u8; BY2PG];
         for (i, byte) in page.iter_mut().enumerate() {
             *byte = (i % 256) as u8;
         }
 
         // Write to swap
-        swap.write(0x1000, page.as_ptr(), 4096).unwrap();
+        unsafe { swap.write(BY2PG, page.as_ptr(), page.len()).unwrap() };
 
         // Read back
-        let mut read_buf = alloc::vec![0u8; 4096];
+        let mut read_buf = alloc::vec![0u8; BY2PG];
         let dest = read_buf.as_mut_ptr();
-        swap.read(0x1000, dest, 4096).unwrap();
+        unsafe { swap.read(BY2PG, dest, read_buf.len()).unwrap() };
 
         assert_eq!(&read_buf[..], &page[..]);
+    }
+
+    #[test_case]
+    fn swap_io_rejects_missing_backing_and_out_of_range_pages() {
+        let mut page = [0x5a; BY2PG];
+        let mut swap = SwapDevice::new();
+        swap.init(0);
+        assert!(unsafe { swap.read(0, page.as_mut_ptr(), page.len()) }.is_err());
+        assert_eq!(page, [0x5a; BY2PG]);
+        assert!(unsafe { swap.write(0, page.as_ptr(), page.len()) }.is_err());
+
+        let mut swap = SwapDevice::with_device(Box::new(RamBlockDevice::new(512, (BY2PG / 512) as u64)), 0);
+        assert!(unsafe { swap.write(1, page.as_ptr(), page.len()) }.is_err());
+        assert!(unsafe { swap.write(512, page.as_ptr(), page.len()) }.is_err());
+        assert!(unsafe { swap.read(512, page.as_mut_ptr(), page.len()) }.is_err());
+        assert_eq!(page, [0x5a; BY2PG]);
+        unsafe { swap.read(0, page.as_mut_ptr(), page.len()).unwrap() };
+        assert_eq!(page, [0; BY2PG]);
     }
 
     #[test_case]

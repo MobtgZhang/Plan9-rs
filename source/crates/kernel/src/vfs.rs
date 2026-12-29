@@ -341,6 +341,7 @@ pub enum VfsError {
     Ok,
     Enoent,
     Eperm,
+    Erofs,
     Enoattach,
     Enomem,
     Ebadfd,
@@ -363,6 +364,7 @@ impl VfsError {
             VfsError::Ok => 0,
             VfsError::Enoent => -12,
             VfsError::Eperm | VfsError::Enoattach => -6,
+            VfsError::Erofs => crate::syscall::Error::Erofs.to_isize(),
             VfsError::Enomem => -2,
             VfsError::Ebadfd => -4,
             VfsError::Eio => -3,
@@ -384,6 +386,7 @@ impl VfsError {
             DevError::Ok => VfsError::Ok,
             DevError::Enoent => VfsError::Enoent,
             DevError::Eperm => VfsError::Eperm,
+            DevError::Erofs => VfsError::Erofs,
             DevError::Enomem => VfsError::Enomem,
             DevError::Ebadfd => VfsError::Ebadfd,
             DevError::Eio => VfsError::Eio,
@@ -1051,6 +1054,7 @@ impl crate::proc::Chan for DevChanAdapter {
             Err(DevError::Eintr) => Err(crate::proc::Error::Eintr),
             Err(DevError::Eagain) => Err(crate::proc::Error::Eagain),
             Err(DevError::Enomem) => Err(crate::proc::Error::Enomem),
+            Err(DevError::Erofs) => Err(crate::proc::Error::Erofs),
             Err(DevError::Etoobig) => Err(crate::proc::Error::Etoobig),
             Err(DevError::Remote(error)) => Err(crate::proc::Error::Remote(error)),
             Err(_) => Err(crate::proc::Error::Eio),
@@ -1423,9 +1427,7 @@ fn root_acl(proc: &crate::proc::Proc, mut chan: Chan, uid: u32, bits: u32, query
         return Ok(root.acl_entries(entry.qid.path).iter().find(|entry| entry.uid == uid)
             .map_or(0, |entry| entry.bits as usize));
     }
-    if !root.set_acl(entry.qid.path, uid, bits) {
-        return Err(Error::Enoent);
-    }
+    root.set_acl(entry.qid.path, uid, bits)?;
     Ok(0)
 }
 
@@ -1438,7 +1440,7 @@ fn open_special(proc: &crate::proc::Proc, chan: &Chan, mode: u32, close_on_exec:
         return install_open_channel(proc, crate::devfd::reopen(chan, mode, proc.native_plan9)?, close_on_exec, destination).map(Some);
     }
     if crate::devsrv::is_service(chan) {
-        let published = crate::devsrv::open_service(chan, mode as u8).map_err(VfsError::from_dev_error)?;
+        let published = crate::devsrv::open_service(chan, mode).map_err(VfsError::from_dev_error)?;
         return install_open_channel(proc, published, close_on_exec, destination).map(Some);
     }
     Ok(None)

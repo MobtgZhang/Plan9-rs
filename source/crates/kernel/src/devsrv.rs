@@ -44,31 +44,33 @@ impl Service {
     }
 }
 
-pub(crate) fn open_service(chan: &Chan, mode: u8) -> Result<Box<dyn crate::proc::Chan>, Error> {
-    if mode & !3 != 0 {
-        return Err(Error::Eperm);
-    }
+pub(crate) fn open_service(chan: &Chan, mode: u32) -> Result<Box<dyn crate::proc::Chan>, Error> {
+    let requested = match mode {
+        0 => 4,
+        1 => 2,
+        2 => 6,
+        _ => return Err(Error::Eperm),
+    };
     let caller = crate::proc::curproc().ok_or(Error::Eperm)?;
-    let (published, required) = {
+    let (published, permissions) = {
         let services = SERVICES.lock();
         let service = services.iter().find(|entry| entry.path == chan.qid.path)
             .ok_or(Error::Enoent)?;
-        let access = match mode {
-            0 => 4,
-            1 => 2,
-            2 => 6,
-            _ => return Err(Error::Eperm),
-        };
         let shift = if caller.uid == service.owner { 6 }
             else if caller.gid == service.group || caller.groups.contains(&service.group) { 3 }
             else { 0 };
-        if caller.uid != 0 && (service.perm >> shift) & access != access {
+        let permissions = service.perm >> shift;
+        if caller.uid != 0 && permissions & requested != requested {
             return Err(Error::Eperm);
         }
-        (service.channel.as_ref().ok_or(Error::Enoent)?.dup(), mode)
+        (service.channel.as_ref().ok_or(Error::Enoent)?.dup(), permissions)
     };
     let actual = published.access_mode();
-    if actual != 2 && actual != required {
+    if actual != 2 && u32::from(actual) != mode {
+        return Err(Error::Eperm);
+    }
+    // A service open shares the published handle, including its access mode.
+    if actual == 2 && caller.uid != 0 && permissions & 6 != 6 {
         return Err(Error::Eperm);
     }
     Ok(published)

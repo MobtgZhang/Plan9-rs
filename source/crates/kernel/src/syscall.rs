@@ -28,150 +28,9 @@ use crate::vfs::namec;
 // System Call Numbers
 // ============================================================================
 
-/// System call numbers (matches Plan 9 syscall.h)
+/// ELF numbers plus the private dispatch entries for native Plan 9 images.
 pub mod nr {
-    /// rfork - create new process
-    pub const RFORK: usize = 0;
-    /// exec - execute program
-    pub const EXEC: usize = 1;
-    /// exits - terminate process
-    pub const EXITS: usize = 2;
-    /// open - open file
-    pub const OPEN: usize = 3;
-    /// create - create file
-    pub const CREATE: usize = 4;
-    /// read - read data
-    pub const READ: usize = 5;
-    /// write - write data
-    pub const WRITE: usize = 6;
-    /// close - close file
-    pub const CLOSE: usize = 7;
-    /// seek - seek file position
-    pub const SEEK: usize = 8;
-    /// dup - duplicate file descriptor
-    pub const DUP: usize = 9;
-    /// pipe - create pipe
-    pub const PIPE: usize = 10;
-    /// pread - positioned read
-    pub const PREAD: usize = 11;
-    /// pwrite - positioned write
-    pub const PWRITE: usize = 12;
-    /// remove - remove file
-    pub const REMOVE: usize = 13;
-    /// notify - set exception handler
-    pub const NOTIFY: usize = 14;
-    /// noted - return from signal handler
-    pub const NOTED: usize = 15;
-    /// segbrk - change memory segment
-    pub const SEGBRK: usize = 16;
-    /// unread - unread data (pipe)
-    pub const UNREAD: usize = 17;
-    /// stat - get file status
-    pub const STAT: usize = 18;
-    /// fstat - get file status (by fd)
-    pub const FSTAT: usize = 19;
-    /// wstat - set file status
-    pub const WSTAT: usize = 20;
-    /// fwstat - set file status (by fd)
-    pub const FWSTAT: usize = 21;
-    /// mount - mount filesystem
-    pub const MOUNT: usize = 22;
-    /// unmount - unmount filesystem
-    pub const UNMOUNT: usize = 23;
-    /// segattach - attach shared memory
-    pub const SEGATTACH: usize = 24;
-    /// segdetach - detach shared memory
-    pub const SEGDETACH: usize = 25;
-    /// segfree - free shared memory
-    pub const SEGFREE: usize = 26;
-    /// segflush - flush instruction cache
-    pub const SEGFLUSH: usize = 27;
-    /// rendezvous - process synchronization
-    pub const RENDEZVOUS: usize = 28;
-    /// sleep - sleep for specified time
-    pub const SLEEP: usize = 29;
-    /// wakeup - wake sleeping process
-    pub const WAKEUP: usize = 30;
-    /// threadcreate - create thread
-    pub const THREADCREATE: usize = 84;
-    /// threadexit - terminate thread
-    pub const THREADEXIT: usize = 85;
-    /// threadwait - wait for thread
-    pub const THREADWAIT: usize = 86;
-    /// yield - yield processor
-    pub const YIELD: usize = 33;
-    /// alarm - alarm clock
-    pub const ALARM: usize = 34;
-    /// await - wait for event
-    pub const AWAIT: usize = 35;
-    /// bind - bind name to channel
-    pub const BIND: usize = 36;
-    /// chdir - change directory
-    pub const CHDIR: usize = 37;
-    /// brk_ - set break
-    pub const BRK_: usize = 38;
-    /// errstr - exchange the process error string
-    pub const ERRSTR: usize = 39;
-    /// fork - fork process (Plan 9 style)
-    pub const FORK: usize = 40;
-
-    /// semacquire - acquire semaphore
-    pub const SEMACQUIRE: usize = 41;
-    /// semrelease - release semaphore
-    pub const SEMRELEASE: usize = 42;
-    /// tsemacquire - timed acquire semaphore
-    pub const TSEMACQUIRE: usize = 43;
-    /// procctl - process control
-    pub const PROCCTL: usize = 44;
-
-    /// flock - file lock
-    pub const FLOCK: usize = 45;
-    /// symlink - create symbolic link
-    pub const SYMLINK: usize = 46;
-    /// readlink - read symbolic link
-    pub const READLINK: usize = 47;
-
-    /// list - list directory names (prototype extension)
-    pub const LIST: usize = 48;
-    /// puts - write a C string to the console (prototype extension)
-    pub const PUTS: usize = 49;
-    /// getpid - get current process id (prototype extension)
-    pub const GETPID: usize = 50;
-    /// wait - wait for a child process (prototype extension)
-    pub const WAIT: usize = 51;
-    /// time - read wall clock / uptime (prototype extension)
-    ///
-    /// arg0 = 0: seconds since the Unix epoch from the CMOS RTC
-    /// arg0 = 1: milliseconds of uptime since kernel start
-    /// arg0 = 2: boot time (Unix epoch seconds, cached)
-    pub const TIME: usize = 52;
-    /// getcwd - copy the working directory path into a user buffer
-    /// (prototype extension backing `pwd` / `getwd`).
-    pub const GETCWD: usize = 53;
-    /// getuid - current user id (0 = root/hostowner).
-    pub const GETUID: usize = 54;
-    /// setuid - change credentials; only root may switch uid.
-    pub const SETUID: usize = 55;
-    /// getgid - current group id.
-    pub const GETGID: usize = 56;
-    /// getuser - copy the login name into a user buffer.
-    pub const GETUSER: usize = 57;
-    /// getgroups - copy the supplementary group list into a user buffer.
-    pub const GETGROUPS: usize = 58;
-    /// chmod - change a file's permission bits.
-    pub const CHMOD: usize = 59;
-    /// chown - change a file's owner and group.
-    pub const CHOWN: usize = 60;
-    /// acl - add, replace or remove an access-control entry.
-    pub const ACL: usize = 61;
-    /// auth - verify a login name and password.
-    pub const AUTH: usize = 62;
-    /// login - change the caller's credentials (verifying a password when
-    /// the caller is not root).
-    pub const LOGIN: usize = 63;
-    pub const FAUTH: usize = 64;
-    pub const EXITS_TEXT: usize = 65;
-    pub const WAIT_STATUS: usize = 66;
+    pub use plan9_elf_abi::nr::*;
     #[cfg(plan9_aout)]
     pub const NATIVE_EXITS: usize = 67;
     #[cfg(plan9_aout)]
@@ -194,31 +53,9 @@ pub mod nr {
     pub const NATIVE_OLD_WSTAT: usize = 76;
     #[cfg(plan9_aout)]
     pub const NATIVE_OLD_FWSTAT: usize = 77;
-
-    pub const CHANGE_PASSWORD: usize = 78;
-    pub const UPDATE_ACCOUNT: usize = 79;
-    pub const UPDATE_GROUP: usize = 80;
-    pub const PIPE_SHUTDOWN_WRITE: usize = 81;
-    pub const OPEN_INTO: usize = 82;
-    pub const CREATE_INTO: usize = 83;
-    pub const NUM: usize = THREADWAIT + 1;
 }
 
-/// Plan 9 rfork ABI flags supported by this kernel.
-pub mod rfork {
-    pub const RFENVG: u32 = 1 << 1;
-    pub const RFNAMEG: u32 = 1;
-    pub const RFFDG: u32 = 1 << 2;
-    pub const RFNOTEG: u32 = 1 << 3;
-    pub const RFPROC: u32 = 1 << 4;
-    pub const RFMEM: u32 = 1 << 5;
-    pub const RFNOWAIT: u32 = 1 << 6;
-    pub const RFCNAMEG: u32 = 1 << 10;
-    pub const RFCENVG: u32 = 1 << 11;
-    pub const RFCFDG: u32 = 1 << 12;
-    pub const RFREND: u32 = 1 << 13;
-    pub const RFNOMNT: u32 = 1 << 14;
-}
+pub use plan9_elf_abi::rfork;
 
 // ============================================================================
 // Error Codes
@@ -236,6 +73,7 @@ pub enum Error {
     Ebadfd,      // Bad file descriptor
     Enofile,     // No such file
     Eperm,       // Permission denied
+    Erofs,
     Eexists,     // File exists
     Enotdir,     // Not a directory
     Eisdir,      // Is a directory
@@ -288,6 +126,7 @@ impl Error {
             Self::Etoobig => b"read or write too large",
             Self::Enofile | Self::Enoent => b"file does not exist",
             Self::Eperm => b"permission denied",
+            Self::Erofs => b"read-only file system",
             Self::Eexists => b"file already exists",
             Self::Enotdir => b"not a directory",
             Self::Eisdir if proc.native_plan9 => b"file is a directory",
@@ -328,16 +167,17 @@ impl Error {
             Self::Failed => -1,
             Self::Enomem => -2,
             Self::Eio => -3,
-            Self::Ebadfd => -4,
+            Self::Ebadfd => plan9_elf_abi::error::EBADFD as isize,
             Self::Enofile => -5,
             Self::Eperm => -6,
+            Self::Erofs => plan9_elf_abi::error::EROFS as isize,
             Self::Eexists => -7,
             Self::Enotdir => -8,
             Self::Eisdir => -9,
             Self::Einval => -10,
             Self::Ebadf => -11,
             Self::Enotsup => -38,
-            Self::Enoent => -12,
+            Self::Enoent => plan9_elf_abi::error::ENOENT as isize,
             Self::Eintr => -13,
             Self::Eagain => -14,
             Self::Eoverflow => -15,
@@ -375,20 +215,21 @@ impl Error {
     }
 
     pub fn from_usize(e: usize) -> Self {
-        match e as isize {
+        match e as isize as i64 {
             0 => Error::Ok,
             -1 => Error::Failed,
             -2 => Error::Enomem,
             -3 => Error::Eio,
-            -4 => Error::Ebadfd,
+            plan9_elf_abi::error::EBADFD => Error::Ebadfd,
             -5 => Error::Enofile,
             -6 => Error::Eperm,
+            plan9_elf_abi::error::EROFS => Error::Erofs,
             -7 => Error::Eexists,
             -8 => Error::Enotdir,
             -9 => Error::Eisdir,
             -10 => Error::Einval,
             -11 => Error::Ebadf,
-            -12 => Error::Enoent,
+            plan9_elf_abi::error::ENOENT => Error::Enoent,
             -30 => Error::Eexecdir,
             -35 => Error::Etoobig,
             _ => Error::Failed,
@@ -403,6 +244,7 @@ impl From<crate::vfs::VfsError> for Error {
             crate::vfs::VfsError::Ok => Error::Ok,
             crate::vfs::VfsError::Enoent => Error::Enoent,
             crate::vfs::VfsError::Eperm => Error::Eperm,
+            crate::vfs::VfsError::Erofs => Error::Erofs,
             crate::vfs::VfsError::Enoattach => Error::Enoattach,
             crate::vfs::VfsError::Enomem => Error::Enomem,
             crate::vfs::VfsError::Ebadfd => Error::Ebadfd,
@@ -428,6 +270,7 @@ impl From<crate::dev::Error> for Error {
             crate::dev::Error::Ok => Error::Ok,
             crate::dev::Error::Enoent => Error::Enoent,
             crate::dev::Error::Eperm => Error::Eperm,
+            crate::dev::Error::Erofs => Error::Erofs,
             crate::dev::Error::Enomem => Error::Enomem,
             crate::dev::Error::Etoobig => Error::Etoobig,
             crate::dev::Error::Ebadaddr => Error::Einval,
@@ -463,6 +306,7 @@ impl From<crate::proc::Error> for Error {
             crate::proc::Error::Ebadfd => Error::Ebadfd,
             crate::proc::Error::Enofd => Error::Enofd,
             crate::proc::Error::Eperm => Error::Eperm,
+            crate::proc::Error::Erofs => Error::Erofs,
             crate::proc::Error::Eagain => Error::Eagain,
             crate::proc::Error::Eintr => Error::Eintr,
             crate::proc::Error::Eisdir => Error::Eisdir,
@@ -1202,13 +1046,18 @@ pub(crate) fn finish_user_with_status(pid: Pid, status: i32, message: Option<all
         report_user_exit(&mut proc, status, message, group)
     };
     drop(proc.fgrp.take());
+    if pid == 1 {
+        crate::entry::schedule_init_restart(proc.id());
+    }
     next
 }
 
 fn finish_user_relationships(proc: &Proc) {
     record_trace(proc, TraceEvent::Dead);
-    for child in scheduler().procs.iter_mut().filter(|child| child.parent == Some(proc.id())) {
-        child.parent = None;
+    if proc.pid != 1 {
+        for child in scheduler().procs.iter_mut().filter(|child| child.parent == Some(proc.id())) {
+            child.parent = None;
+        }
     }
     wake_stop_waiters(proc.id(), proc.state == State::Broken);
     if let Some(reader) = proc_wait_reader(proc.id()).and_then(crate::proc::find_proc) {
@@ -1619,7 +1468,7 @@ impl PendingExec {
 
     pub(crate) fn poll(&mut self, proc: &mut Proc) -> Result<Option<usize>> {
         let Some(image) = self.load(proc.has_pending_signals())? else { return Ok(None) };
-        proc.ready_exec = Some(Box::new(image));
+        proc.ready_exec = Some(Box::try_new(image).map_err(|_| Error::Enomem)?);
         Ok(Some(0))
     }
 }
@@ -1639,11 +1488,11 @@ fn sys_internalexec(frame: &SyscallFrame) -> Result<usize> {
         return Err(Error::Ebadf);
     }
     let path = copy_cstring_from_user(path_ptr)?;
-    let mut pending = Box::new(PendingExec {
+    let mut pending = Box::try_new(PendingExec {
         file: ExecFile::Walk(crate::vfs::PathLookup::new(&path)?),
         path, args: copy_argv_from_user(frame.arg(1))?, envp: copy_envp_from_user(frame.arg(2))?,
         interpreter: false,
-    });
+    }).map_err(|_| Error::Enomem)?;
     let proc = curproc_mut().ok_or(Error::Eperm)?;
     if let Some(image) = pending.load(proc.has_pending_signals())? {
         install_exec(image, proc)?;
@@ -1659,7 +1508,7 @@ fn install_exec(image: ExecImage, proc: &mut Proc) -> Result<()> {
         return Err(Error::Ebusy);
     }
     let ExecImage { chan, mut data, path, args, envp } = image;
-    let elf = crate::userelf::Image::parse(data.as_slice(), USER_ELF_BIAS,
+    let elf = crate::userelf::parse(data.as_slice(), USER_ELF_BIAS,
         USER_BASE..crate::init_loader::USER_STACK_FLOOR);
     let (image, native_bss): (_, Option<core::ops::Range<u64>>) = match elf {
         Some(image) => (image, None),
@@ -1675,6 +1524,8 @@ fn install_exec(image: ExecImage, proc: &mut Proc) -> Result<()> {
     image.relocate_pointers(&mut data);
     let stack = exec_stack_range(native_plan9);
     let mut layout = Vec::new();
+    layout.try_reserve_exact(image.segments.len() + 1 + usize::from(native_plan9))
+        .map_err(|_| Error::Enomem)?;
     for segment in &image.segments {
         let top = match &native_bss {
             Some(bss) if segment.writable => bss.start,
@@ -1682,13 +1533,20 @@ fn install_exec(image: ExecImage, proc: &mut Proc) -> Result<()> {
             None => segment.memory.end,
         };
         if top > segment.memory.start {
-            layout.push((segment.segtype(), segment.memory.start, top, segment.file.clone()));
+            let mut metadata = ProcSegment::try_new(
+                crate::userelf::segment_type(segment), segment.memory.start, (top - segment.memory.start) as usize,
+            )?;
+            if native_plan9 {
+                metadata.fstart = segment.file.start as u64;
+                metadata.flen = segment.file.len() as u64;
+            }
+            layout.push(metadata);
         }
     }
     if let Some(bss) = native_bss {
-        layout.push((SegType::Bss, bss.start, bss.end, 0..0));
+        layout.push(ProcSegment::try_new(SegType::Bss, bss.start, (bss.end - bss.start) as usize)?);
     }
-    layout.push((SegType::Stack, stack.start, stack.end, 0..0));
+    layout.push(ProcSegment::try_new(SegType::Stack, stack.start, (stack.end - stack.start) as usize)?);
 
     let mut remaining = proc.seg.len();
     for segment in proc.seg.iter().flatten().filter(|segment| keep_during_exec(segment)) {
@@ -1706,6 +1564,32 @@ fn install_exec(image: ExecImage, proc: &mut Proc) -> Result<()> {
         return Err(Error::Enomem);
     }
 
+    let mut exec_args = Vec::new();
+    let capacity = args.iter().try_fold(0usize, |total, argument| {
+        let quoted = argument.iter().filter(|&&byte| byte == b'\'').count();
+        total.checked_add(argument.len())?.checked_add(quoted)?.checked_add(3)
+    }).ok_or(Error::Enomem)?;
+    exec_args.try_reserve_exact(capacity).map_err(|_| Error::Enomem)?;
+    for argument in &args {
+        if !exec_args.is_empty() {
+            exec_args.push(b' ');
+        }
+        exec_args.push(b'\'');
+        for &byte in argument {
+            exec_args.push(byte);
+            if byte == b'\'' {
+                exec_args.push(byte);
+            }
+        }
+        exec_args.push(b'\'');
+    }
+
+    #[cfg(plan9_aout)]
+    let native_image = if native_plan9 {
+        Some(alloc::sync::Arc::<Vec<u8>>::try_new_uninit().map_err(|_| Error::Enomem)?)
+    } else {
+        None
+    };
     let previous_root = proc.mmupdb;
     if previous_root.as_u64() == 0 {
         return Err(Error::Eperm);
@@ -1743,41 +1627,30 @@ fn install_exec(image: ExecImage, proc: &mut Proc) -> Result<()> {
     }
     proc.native_plan9 = native_plan9;
     #[cfg(plan9_aout)]
-    { proc.native_image = native_plan9.then(|| alloc::sync::Arc::new(data)); }
+    {
+        proc.native_image = native_image.map(|mut image| {
+            alloc::sync::Arc::get_mut(&mut image).unwrap().write(data);
+            unsafe { image.assume_init() }
+        });
+    }
     crate::plan9_arch::hal::mmu::switch_page_table(root);
     crate::init_loader::release_user_root(previous_root);
-    for (kind, base, top, file) in layout {
-        let index = proc.seg.iter().position(Option::is_none).unwrap();
-        proc.set_segment_info(index, kind, base, top);
-        if native_plan9 {
-            let segment = proc.seg[index].as_mut().unwrap();
-            segment.fstart = file.start as u64;
-            segment.flen = file.len() as u64;
-            #[cfg(plan9_aout)]
-            if matches!(kind, SegType::Data | SegType::Bss) {
-                segment.attachment = Some(crate::usersegment::Attachment::from_image(root, base, top));
-            }
+    for segment in layout {
+        #[cfg(plan9_aout)]
+        let mut segment = segment;
+        #[cfg(plan9_aout)]
+        if native_plan9 && matches!(segment.segtype, SegType::Data | SegType::Bss) {
+            segment.attachment = Some(crate::usersegment::Attachment::from_image(root, segment.base, segment.top));
         }
+        let index = proc.seg.iter().position(Option::is_none).unwrap();
+        proc.seg[index] = Some(segment);
     }
 
     if let Some(name) = crate::vfs::file_name(&path) {
         proc.set_text(name);
     }
     proc.exec_image = Some(chan);
-    proc.exec_args.clear();
-    for argument in &args {
-        if !proc.exec_args.is_empty() {
-            proc.exec_args.push(b' ');
-        }
-        proc.exec_args.push(b'\'');
-        for &byte in argument {
-            proc.exec_args.push(byte);
-            if byte == b'\'' {
-                proc.exec_args.push(byte);
-            }
-        }
-        proc.exec_args.push(b'\'');
-    }
+    proc.exec_args = exec_args;
     proc.notify = None;
     proc.private_memory = false;
     proc.notified = false;
@@ -1822,6 +1695,7 @@ fn copy_string_vector(mut address: u64) -> Result<Vec<Vec<u8>>> {
         }
         let value = copy_cstring_from_user(value)?;
         remaining = remaining.checked_sub(width + value.len() + 1).ok_or(Error::Einval)?;
+        values.try_reserve(1).map_err(|_| Error::Enomem)?;
         values.push(value);
         address = address.checked_add(width as u64).ok_or(Error::Efault)?;
     }
@@ -1865,7 +1739,9 @@ fn build_exec_stack(
         return Err(Error::Enomem);
     }
 
-    let mut payload = vec![0; top - sp];
+    let mut payload = Vec::new();
+    payload.try_reserve_exact(top - sp).map_err(|_| Error::Enomem)?;
+    payload.resize(top - sp, 0);
     let mut slot = 0;
     let mut string = words * word;
     let store_word = |payload: &mut [u8], offset: &mut usize, value: usize| {
@@ -2123,11 +1999,13 @@ fn copy_user_string<const LIMIT: usize>(ptr: u64) -> Result<Vec<u8>> {
         let count = (LIMIT - result.len()).min(user_page_remaining(address)).min((segment.top - address) as usize);
         let bytes = &mut chunk[..count];
         get_user_bytes(proc, address, bytes)?;
-        if let Some(end) = bytes.iter().position(|byte| *byte == 0) {
-            result.extend_from_slice(&bytes[..end]);
+        let end = bytes.iter().position(|byte| *byte == 0);
+        let length = end.unwrap_or(bytes.len());
+        result.try_reserve(length).map_err(|_| Error::Enomem)?;
+        result.extend_from_slice(&bytes[..length]);
+        if end.is_some() {
             return Ok(result);
         }
-        result.extend_from_slice(bytes);
         address = address.checked_add(count as u64).ok_or(Error::Efault)?;
     }
     Ok(result)
@@ -2362,7 +2240,7 @@ fn sys_internalwrite(frame: &SyscallFrame) -> Result<usize> {
         Err(crate::proc::Error::Eintr) => Err(Error::Eintr),
         Err(crate::proc::Error::Enoent) => Err(Error::Enoent),
         Err(crate::proc::Error::Einval) if position.is_some() => Err(Error::Einval),
-        Err(error @ (crate::proc::Error::Enomem | crate::proc::Error::Etoobig)) => Err(error.into()),
+        Err(error @ (crate::proc::Error::Enomem | crate::proc::Error::Etoobig | crate::proc::Error::Erofs)) => Err(error.into()),
         Err(_) => Err(Error::Eio),
     }
 }
@@ -3422,13 +3300,10 @@ fn note_exit_message(proc: &Proc) -> Option<alloc::string::String> {
 fn terminate_note(proc: &mut Proc) -> ! {
     let pid = proc.pid;
     let message = note_exit_message(proc);
-    if proc.thread_group != 0 || !proc.last_note.is_some_and(|note| note.flag == DEBUG_NOTE) {
+    if pid == 1 || proc.thread_group != 0 || !proc.last_note.is_some_and(|note| note.flag == DEBUG_NOTE) {
         resume_next(finish_user_with_status(pid, 1, message).or_else(|| ready_user(pid)));
     }
     let reason = message.as_deref().unwrap_or("sys: trap");
-    if pid == 1 {
-        panic!("boot process died: {reason}");
-    }
     let end = proc.text.iter().position(|byte| *byte == 0).unwrap_or(proc.text.len());
     let name = core::str::from_utf8(&proc.text[..end]).unwrap_or("process");
     let diagnostic = format!("{name} {pid}: {reason}\n");
@@ -3860,6 +3735,7 @@ pub(crate) fn user_io_interrupted() -> bool {
 fn poll_user_deadlines() {
     crate::devmnt::poll_background();
     let now = plan9_arch::hal::timer::ms_since_boot();
+    crate::entry::poll_init_restart(now);
     for proc in scheduler().procs.iter_mut() {
         poll_alarm(proc, now);
         if proc.sleep_deadline.is_some_and(|deadline| now >= deadline) {
@@ -4290,7 +4166,7 @@ fn sys_internalthreadcreate(frame: &SyscallFrame) -> Result<usize> {
         return Err(Error::Eagain);
     }
     user_buffer(caller, stack, stack_size, true)?;
-    let mut child = Box::new(Proc::new());
+    let mut child = Proc::try_boxed(Some(caller))?;
     let child_pid = scheduler().procs.assign_id(&mut child).ok_or(Error::Eagain)?;
     child.thread_group = group;
     child.thread_stack = Some((stack, stack_end));
@@ -4303,7 +4179,6 @@ fn sys_internalthreadcreate(frame: &SyscallFrame) -> Result<usize> {
     child.private_memory = caller.private_memory;
     child.note_group = caller.note_group;
     child.notify = caller.notify;
-    child.rgrp = alloc::sync::Arc::clone(&caller.rgrp);
     child.fork_groups(Some(caller), crate::proc::rfork::FLAGFDG);
     for (index, segment) in caller.seg.iter().enumerate() {
         if let Some(segment) = segment {

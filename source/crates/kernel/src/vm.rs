@@ -7,7 +7,6 @@
 //! - Kernel heap allocator
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
 use crate::plan9_arch::hal::paging::{
     self, PteFlags,
     PageTableIndices, PAGESIZE, PT_ENTRIES, PHYS_MEMORY_VIRT, KERNEL_VIRT_BASE,
@@ -21,314 +20,113 @@ use crate::serial;
 // Physical Frame Allocator
 // ============================================================================
 
-/// Physical frame allocator using a bitmap
+struct FrameRegion {
+    base: u64,
+    frames: usize,
+    free: usize,
+    bitmap: Vec<u64>,
+}
+
+impl FrameRegion {
+    fn allocate(&mut self, count: usize) -> Option<PhysAddr> {
+        if count > self.free {
+            return None;
+        }
+        let first = if count == 1 {
+            let (word, used) = self.bitmap.iter().enumerate().find(|(_, used)| **used != u64::MAX)?;
+            word * 64 + used.trailing_ones() as usize
+        } else {
+            let mut run = 0;
+            let mut first = None;
+            for frame in 0..self.frames {
+                if self.bitmap[frame / 64] & (1 << (frame % 64)) == 0 {
+                    run += 1;
+                    if run == count {
+                        first = Some(frame + 1 - count);
+                        break;
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+            first?
+        };
+        for frame in first..first + count {
+            self.bitmap[frame / 64] |= 1 << (frame % 64);
+        }
+        self.free -= count;
+        Some(PhysAddr::new(self.base + (first * PAGESIZE) as u64))
+    }
+}
+
+/// Page frames in disjoint ranges, each with its own allocation bitmap.
 pub struct FrameAllocator {
-    /// Base address of managed physical memory
-    base: PhysAddr,
-    /// Total number of frames
-    total_frames: usize,
-    /// Bitmap of allocated frames (atomic for safe concurrent access)
-    bitmap: &'static mut [AtomicU64],
-    /// Lock for thread safety
-    lock: crate::plan9_common::sync::Spinlock<()>,
+    regions: plan9_common::sync::Spinlock<Vec<FrameRegion>>,
 }
 
 impl FrameAllocator {
-    /// Create a new frame allocator for the given memory region
-    pub fn new(base: PhysAddr, size: usize) -> &'static mut Self {
-        let frame_size = PAGESIZE;
-        let total_frames = size / frame_size;
-        let bitmap_words = (total_frames + 63) / 64;
-
-        serial::put_bytes(b"[FrameAllocator::new] STEP1: base=");
-        serial::put_hex_u64(base.as_u64());
-        serial::put_bytes(b" size=");
-        serial::put_hex_u64(size as u64);
-        serial::put_hex_u64(total_frames as u64);
-        serial::put_bytes(b" frames bitmap_words=");
-        serial::put_hex_u64(bitmap_words as u64);
-        serial::put_bytes(b"\n");
-
-        let allocator_size = core::mem::size_of::<Self>() + bitmap_words * 8;
-        let allocator_base = base;
-
-        serial::put_bytes(b"[FrameAllocator::new] STEP2: writing to ");
-        serial::put_hex_u64(allocator_base.as_u64());
-        serial::put_bytes(b"\n");
-
-        // We need static mut for the allocator - this is safe because we're
-        // initializing it once at boot
-        unsafe {
-            let allocator_virt = boot_memory_virt(allocator_base.as_u64()).as_u64();
-            let alloc_ptr = allocator_virt as *mut Self;
-            serial::put_bytes(b"[FrameAllocator::new] STEP3: got ptr\n");
-
-            // Create the bitmap as a separate slice of AtomicU64
-            let bitmap_ptr = (allocator_virt + core::mem::size_of::<Self>() as u64) as *mut AtomicU64;
-            let bitmap_slice = core::slice::from_raw_parts_mut(bitmap_ptr, bitmap_words);
-
-            // Use write instead of write_bytes to properly initialize the entire struct
-            // including the Spinlock field
-            core::ptr::write(alloc_ptr, Self {
-                base,
-                total_frames,
-                bitmap: bitmap_slice,
-                lock: crate::plan9_common::sync::Spinlock::new(()),
-            });
-            serial::put_bytes(b"[FrameAllocator::new] STEP4: write done\n");
-
-            let alloc = &mut *alloc_ptr;
-            serial::put_bytes(b"[FrameAllocator::new] STEP5: dereferenced\n");
-
-            // Initialize all bitmap words to 0 (all frames free initially)
-            for word in alloc.bitmap.iter() {
-                word.store(0, Ordering::Relaxed);
-            }
-
-            // Reserve the allocator's own memory (self-referencing fix)
-            // The allocator metadata occupies the first `allocator_size` bytes.
-            // Mark these frames as used so they will never be allocated.
-            let reserved_frames = (allocator_size + PAGESIZE - 1) / PAGESIZE;
-            for i in 0..reserved_frames {
-                let word_idx = i / 64;
-                let bit = i % 64;
-                if word_idx < bitmap_words {
-                    alloc.bitmap[word_idx].fetch_or(1u64 << bit, Ordering::Relaxed);
-                }
-            }
-
-            serial::put_bytes(b"[FrameAllocator::new] STEP6: bitmap filled, reserved_frames=");
-            serial::put_hex_u64(reserved_frames as u64);
-            serial::put_bytes(b"\n");
-
-            serial::put_bytes(b"[FrameAllocator::new] alloc_ptr=");
-            serial::put_hex_u64(alloc_ptr as u64);
-            serial::put_bytes(b"\n");
-
-            alloc
-        }
+    pub fn alloc_frame(&self) -> Option<PhysAddr> {
+        self.alloc_frames(1)
     }
 
-    /// Mark every frame in `[start, end)` as allocated (reserved).
-    ///
-    /// Used at init to record frames that hold live data (kernel image,
-    /// boot heap, loader modules, ...).  Frames outside the managed pool
-    /// are ignored.
-    pub fn mark_range_reserved(&mut self, start: u64, end: u64) {
-        let frame_size = PAGESIZE as u64;
-        let base_u64 = self.base.as_u64();
-        let total = self.total_frames;
-        // Skip everything below the pool start; align to a frame boundary.
-        let mut cur = if start < base_u64 { base_u64 } else { start };
-        cur &= !(frame_size - 1);
-        while cur < end {
-            let frame_idx = ((cur - base_u64) / frame_size) as usize;
-            if frame_idx >= total {
-                break;
-            }
-            self.bitmap[frame_idx / 64]
-                .fetch_or(1u64 << (frame_idx % 64), core::sync::atomic::Ordering::Relaxed);
-            cur += frame_size;
-        }
-    }
-
-    /// Allocate a single physical frame
-    pub fn alloc_frame(&mut self) -> Option<PhysAddr> {
-        let _guard = self.lock.lock();
-
-        for word_idx in 0..self.bitmap.len() {
-            let old_val = self.bitmap[word_idx].load(Ordering::Acquire);
-            if old_val == u64::MAX {
-                continue;
-            }
-            let free_bit = old_val.trailing_ones() as usize;
-            let new_val = old_val | (1u64 << free_bit);
-
-            // Use compare_exchange to atomically mark the bit
-            match self.bitmap[word_idx].compare_exchange(
-                old_val,
-                new_val,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    let frame_idx = word_idx * 64 + free_bit;
-                    if frame_idx < self.total_frames {
-                        return Some(PhysAddr::new(
-                            self.base.as_u64() + (frame_idx * PAGESIZE) as u64,
-                        ));
-                    }
-                }
-                Err(_) => {
-                    // CAS failed, another thread modified this word, retry
-                    continue;
-                }
-            }
-        }
-        None
-    }
-
-    /// Allocate a contiguous range of frames
-    pub fn alloc_frames(&mut self, count: usize) -> Option<PhysAddr> {
+    /// A contiguous allocation must fit in one usable region.
+    pub fn alloc_frames(&self, count: usize) -> Option<PhysAddr> {
         if count == 0 {
-            return Some(self.base);
+            return None;
         }
-
-        let _guard = self.lock.lock();
-
-        for word_idx in 0..self.bitmap.len() {
-            // Snapshot the starting word atomically.
-            let start_word = self.bitmap[word_idx].load(Ordering::Acquire);
-            let mut current_word = start_word;
-
-            for bit in 0..64 {
-                if current_word & 1 == 0 {
-                    // This bit is free, check if we have enough consecutive bits
-                    let frame_idx = word_idx * 64 + bit;
-
-                    // Check if we can allocate 'count' frames starting here
-                    let mut can_alloc = true;
-                    let mut remaining = count;
-
-                    for check_word in word_idx..self.bitmap.len() {
-                        let check_bit = if check_word == word_idx { bit } else { 0 };
-
-                        while remaining > 0 && check_bit < 64 {
-                            let word = if check_word == word_idx {
-                                start_word
-                            } else {
-                                self.bitmap[check_word].load(Ordering::Acquire)
-                            };
-
-                            let available_in_word = if check_word == word_idx {
-                                (64 - check_bit) as usize
-                            } else {
-                                64
-                            };
-
-                            let needed = remaining.min(available_in_word);
-                            let mut check_word_val = word >> check_bit;
-
-                            for _i in 0..needed {
-                                if check_word_val & 1 != 0 {
-                                    can_alloc = false;
-                                    break;
-                                }
-                                check_word_val >>= 1;
-                                remaining -= 1;
-                            }
-
-                            if !can_alloc || remaining == 0 {
-                                break;
-                            }
-                        }
-
-                        if !can_alloc {
-                            break;
-                        }
-                    }
-
-                    if can_alloc && remaining == 0 {
-                        // Allocate the frames using atomic CAS for each word
-                        let mut rem = count;
-                        let mut w = word_idx;
-                        let mut b = bit;
-
-                        while rem > 0 {
-                            if w >= self.bitmap.len() {
-                                // Should not happen given the check above,
-                                // but bail out safely.
-                                return None;
-                            }
-                            let target_bit = b;
-                            // CAS-loop: set the bit in word w atomically
-                            let mut current = self.bitmap[w].load(Ordering::Acquire);
-                            loop {
-                                let new_val = current | (1u64 << target_bit);
-                                match self.bitmap[w].compare_exchange(
-                                    current,
-                                    new_val,
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                ) {
-                                    Ok(_) => break,
-                                    Err(actual) => current = actual,
-                                }
-                            }
-
-                            b += 1;
-                            rem -= 1;
-
-                            if b >= 64 {
-                                w += 1;
-                                b = 0;
-                            }
-                        }
-
-                        return Some(PhysAddr::new(
-                            self.base.as_u64() + (frame_idx * PAGESIZE) as u64
-                        ));
-                    }
-                }
-                current_word >>= 1;
-            }
-        }
-        None
+        self.regions.lock().iter_mut().find_map(|region| region.allocate(count))
     }
 
-    /// Free a physical frame
-    pub fn free_frame(&mut self, addr: PhysAddr) -> Result<()> {
-        let _guard = self.lock.lock();
-
-        let offset = (addr.as_u64() - self.base.as_u64()) as usize;
-        if offset % PAGESIZE != 0 {
+    pub fn free_frame(&self, addr: PhysAddr) -> Result<()> {
+        let address = addr.as_u64();
+        if address % PAGESIZE as u64 != 0 {
             return Err(Error::Einval);
         }
-
-        let frame_idx = offset / PAGESIZE;
-        if frame_idx >= self.total_frames {
-            return Err(Error::Einval);
+        let mut regions = self.regions.lock();
+        let region = regions.iter_mut().find(|region|
+            address >= region.base && address - region.base < (region.frames * PAGESIZE) as u64
+        ).ok_or(Error::Einval)?;
+        let index = ((address - region.base) / PAGESIZE as u64) as usize;
+        let word = &mut region.bitmap[index / 64];
+        let bit = 1 << (index % 64);
+        if *word & bit == 0 {
+            return Err(Error::Eperm);
         }
-
-        let word_idx = frame_idx / 64;
-        let bit = frame_idx % 64;
-
-        // Atomically clear the bit (CAS-loop to handle concurrent modifications)
-        loop {
-            let current = self.bitmap[word_idx].load(Ordering::Acquire);
-            if current & (1u64 << bit) == 0 {
-                return Err(Error::Eperm); // Not allocated
-            }
-            let new_val = current & !(1u64 << bit);
-            match self.bitmap[word_idx].compare_exchange(
-                current,
-                new_val,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Ok(());
-                }
-                Err(_) => continue, // Retry on contention
-            }
-        }
+        *word &= !bit;
+        region.free += 1;
+        Ok(())
     }
 
-    /// Get total number of frames
     pub fn total_frames(&self) -> usize {
-        self.total_frames
+        self.regions.lock().iter().map(|region| region.frames).sum()
     }
 
-    /// Get number of free frames
     pub fn free_frames(&self) -> usize {
-        let _guard = self.lock.lock();
-        let mut used = 0;
-        for word in self.bitmap.iter() {
-            let val = word.load(Ordering::Acquire);
-            used += val.count_ones() as usize;
-        }
-        self.total_frames - used
+        self.regions.lock().iter().map(|region| region.free).sum()
     }
+}
+
+#[cfg(test)]
+#[test_case]
+fn frame_pool_exhaustion_and_reuse() {
+    let page = PAGESIZE as u64;
+    let pools = FrameAllocator {
+        regions: plan9_common::sync::Spinlock::new(alloc::vec![
+            FrameRegion { base: page, frames: 2, free: 2, bitmap: alloc::vec![u64::MAX << 2] },
+            FrameRegion { base: 4 * page, frames: 1, free: 1, bitmap: alloc::vec![u64::MAX << 1] },
+        ]),
+    };
+    assert!(pools.alloc_frames(0).is_none());
+    assert!(pools.alloc_frames(3).is_none());
+    assert_eq!(pools.alloc_frames(2).unwrap().as_u64(), page);
+    let last = pools.alloc_frame().unwrap();
+    assert_eq!(last.as_u64(), 4 * page);
+    assert!(pools.alloc_frame().is_none());
+    assert_eq!(pools.free_frames(), 0);
+    assert!(pools.free_frame(PhysAddr::new(3 * page)).is_err());
+    assert!(pools.free_frame(last).is_ok());
+    assert!(pools.free_frame(last).is_err());
+    assert_eq!(pools.alloc_frame(), Some(last));
 }
 
 // ============================================================================
@@ -338,14 +136,14 @@ impl FrameAllocator {
 /// Virtual memory manager for kernel address space
 pub struct VmManager {
     /// Physical frame allocator
-    frame_alloc: &'static mut FrameAllocator,
+    frame_alloc: &'static FrameAllocator,
     /// Kernel page table (temporary, will be replaced by actual PML4)
     pml4_virt: VirtAddr,
 }
 
 impl VmManager {
     /// Create a new VM manager
-    pub fn new(frame_alloc: &'static mut FrameAllocator) -> Self {
+    pub fn new(frame_alloc: &'static FrameAllocator) -> Self {
         Self {
             frame_alloc,
             pml4_virt: VirtAddr::null(),
@@ -1247,7 +1045,7 @@ pub struct UserPageTable {
     /// PML4 physical address
     pml4_phys: PhysAddr,
     /// Reference to the frame allocator
-    frame_alloc: &'static mut FrameAllocator,
+    frame_alloc: &'static FrameAllocator,
 }
 
 impl UserPageTable {
@@ -1255,7 +1053,7 @@ impl UserPageTable {
     ///
     /// This allocates a new PML4 table and sets up the required identity
     /// mappings for kernel access (so the kernel can still access its memory).
-    pub fn new(frame_alloc: &'static mut FrameAllocator) -> Option<Self> {
+    pub fn new(frame_alloc: &'static FrameAllocator) -> Option<Self> {
         // Allocate a frame for the PML4 table
         let pml4_phys = frame_alloc.alloc_frame()?;
 
@@ -1674,29 +1472,32 @@ fn invalidate_tlb(virt: VirtAddr) {
 // Global Frame Allocator
 // ============================================================================
 
-use core::sync::atomic::AtomicPtr;
-use crate::plan9_common::types::PhysAddr as CommonPhysAddr;
+static FRAME_ALLOCATOR: FrameAllocator = FrameAllocator {
+    regions: plan9_common::sync::Spinlock::new(Vec::new()),
+};
 
-static FRAME_ALLOCATOR_INSTANCE: AtomicPtr<FrameAllocator> = AtomicPtr::new(core::ptr::null_mut());
-
-/// Initialize the global frame allocator
-/// Called during kernel initialization
-pub fn init_allocator(base: CommonPhysAddr, size: usize) {
-    serial::put_bytes(b"[vm::init_allocator] STEP1: calling FrameAllocator::new\n");
-    // FrameAllocator::new() writes to the managed memory region at `base`
-    // and returns a reference pointing to that memory.
-    // We take its address to store in the global.
-    let alloc = FrameAllocator::new(base, size);
-    serial::put_bytes(b"[vm::init_allocator] STEP2: FrameAllocator::new returned\n");
-    let alloc_ptr = alloc as *const FrameAllocator as *mut FrameAllocator;
-    serial::put_bytes(b"[vm::init_allocator] STEP3: storing ptr\n");
-    FRAME_ALLOCATOR_INSTANCE.store(alloc_ptr, Ordering::SeqCst);
-    serial::put_bytes(b"[vm::init_allocator] STEP4: ptr stored\n");
+/// Publish ranges carved out of the validated firmware memory map.
+pub(crate) fn init_allocator(ranges: &[core::ops::Range<u64>]) -> Result<()> {
+    let mut regions = Vec::new();
+    regions.try_reserve_exact(ranges.len()).map_err(|_| Error::Enomem)?;
+    for range in ranges {
+        let frames = usize::try_from((range.end - range.start) / PAGESIZE as u64)
+            .map_err(|_| Error::Einval)?;
+        let words = frames.div_ceil(64);
+        let mut bitmap = Vec::new();
+        bitmap.try_reserve_exact(words).map_err(|_| Error::Enomem)?;
+        bitmap.resize(words, 0);
+        if frames % 64 != 0 {
+            bitmap[words - 1] = u64::MAX << (frames % 64);
+        }
+        regions.push(FrameRegion { base: range.start, frames, free: frames, bitmap });
+    }
+    *FRAME_ALLOCATOR.regions.lock() = regions;
+    Ok(())
 }
 
-/// Get mutable reference to global frame allocator
-pub fn frame_allocator() -> &'static mut FrameAllocator {
-    unsafe { &mut *FRAME_ALLOCATOR_INSTANCE.load(Ordering::SeqCst) }
+pub fn frame_allocator() -> &'static FrameAllocator {
+    &FRAME_ALLOCATOR
 }
 
 /// Allocate a physical frame

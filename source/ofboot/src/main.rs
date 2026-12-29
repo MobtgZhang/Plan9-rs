@@ -224,18 +224,26 @@ fn prepare_handoff(firmware: &Firmware, console: &mut Console<'_>, chosen: Cell,
     let have_seed = firmware.take_seed(chosen, &mut seed);
     #[cfg(target_arch = "powerpc64")]
     let pseries_pci = pseries::pci(firmware);
+    #[cfg(target_arch = "powerpc64")]
+    let pseries_reboot = pseries::reboot_token(firmware);
+    #[cfg(not(target_arch = "powerpc64"))]
+    let pseries_reboot = None;
     #[cfg(not(target_arch = "powerpc64"))]
     let pseries_pci: Option<handoff::PseriesPci> = None;
     if let Some(pci) = pseries_pci {
         writeln!(console, "open-firmware {PLATFORM}: pSeries PCI host {:#x}", pci.buid).ok()?;
     }
+    let mut bootargs = [0; handoff::MAX_BOOT_ARGS];
+    let cmdline = firmware.property(chosen, c"bootargs", &mut bootargs[..handoff::MAX_BOOT_ARGS - 1])
+        .and_then(|_| CStr::from_bytes_until_nul(&bootargs).ok())
+        .filter(|args| !args.is_empty() && args.to_str().is_ok());
     let generated = block.generate(c"Plan 9 Rust Open Firmware", |map| {
         available_memory(firmware, &archive, |range| {
             total = total.checked_add(range.end - range.start)?;
             writeln!(console, "  {:#018x}..{:#018x}", range.start, range.end).ok()?;
             map.push(range)
         })
-    }, modules, routes, have_seed.then_some(&seed), pseries_pci);
+    }, modules, routes, have_seed.then_some(&seed), pseries_pci, pseries_reboot, cmdline);
     for byte in &mut seed {
         unsafe { core::ptr::write_volatile(byte, 0) };
     }

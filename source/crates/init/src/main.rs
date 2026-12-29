@@ -1,11 +1,11 @@
 //! Plan 9 init — user-mode bootstrap process. It runs entirely in ring 3,
 //! only talks to the kernel via syscall, and execs `/rc/bin/rc`, respawning
-//! it forever whenever it terminates (Plan 9's init behavior).
+//! it after exit. A failed login exec starts the rescue shell on the console.
 
 #![no_std]
 #![no_main]
 
-use plan9_init::syscall::{exec, exit, fork, getpid, puts, wait, write, yield_cpu};
+use plan9_init::syscall::{exec, exit, fork, getpid, puts, sleep_ms, time, wait, write, EINTR};
 
 fn print(s: &str) {
     let (_, buf) = cstr(s);
@@ -38,37 +38,59 @@ fn main() -> ! {
     print(p);
     print("\n");
 
-    // Plan 9 bootstrap split: init is just a loader, the boot script
-    // lives in `rc`.  Like Plan 9's init, respawn `/rc/bin/rc` forever
-    // whenever it terminates — there is no built-in fallback shell.
+    // A replacement init inherits the still-running login shell. Let it
+    // finish before forking another process that reads from the console.
     loop {
-        let (_n, path_buf) = cstr("/rc/bin/rc");
-        let argv_arr = [path_buf.as_ptr(), b"-l\0".as_ptr(), core::ptr::null()];
+        let status = wait(0);
+        if status < 0 && status != EINTR {
+            break;
+        }
+    }
+
+    const FIRST_RETRY_MS: u64 = 250;
+    const MAX_RETRY_MS: u64 = 8_000;
+    const HEALTHY_RUN_MS: i64 = 10_000;
+    let mut retry_ms = FIRST_RETRY_MS;
+    loop {
+        let started = time(1);
         let pid = fork();
         if pid == 0 {
-            // Child: exec the rc script.
-            let r = exec(path_buf.as_ptr(), argv_arr.as_ptr(), 2);
-            // exec failed: report the kernel error code, then exit so
-            // init's loop respawns rc.
-            print("[init] exec rc failed r=");
-            let mut b = [0u8; 24];
-            print(format_u64(r as u64, &mut b));
-            print("\n");
+            let (_, login) = cstr("/rc/bin/rc");
+            let (_, login_flag) = cstr("-l");
+            let argv = [login.as_ptr(), login_flag.as_ptr(), core::ptr::null()];
+            exec(login.as_ptr(), argv.as_ptr(), 2);
+
+            print("[init] login shell exec failed; starting rescue shell\n");
+            let (_, rescue) = cstr("/bin/rc");
+            let argv = [rescue.as_ptr(), core::ptr::null()];
+            exec(rescue.as_ptr(), argv.as_ptr(), 1);
+            print("[init] rescue shell exec failed\n");
             exit(127);
-        } else if pid > 0 {
-            // Parent: wait for rc, then respawn it like init would.
-            let status = wait(pid as i32);
-            print("[init] rc exited with status ");
-            let mut b = [0u8; 16];
-            print(format_u64(status as u64, &mut b));
-            print("\n");
+        }
+        if pid > 0 {
+            let mut status = wait(pid as i32);
+            while status == EINTR {
+                status = wait(pid as i32);
+            }
+            if status >= 0 {
+                print("[init] rc exited with status ");
+                let mut b = [0u8; 20];
+                print(format_u64(status as u64, &mut b));
+                print("\n");
+            } else {
+                print("[init] wait for rc failed\n");
+            }
         } else {
-            // fork failed; give the kernel a chance to reap and retry.
-            yield_cpu();
+            print("[init] fork failed\n");
+        }
+        if started >= 0 && time(1).saturating_sub(started) >= HEALTHY_RUN_MS {
+            retry_ms = FIRST_RETRY_MS;
+        } else {
+            sleep_ms(retry_ms);
+            retry_ms = (retry_ms * 2).min(MAX_RETRY_MS);
         }
     }
 }
-
 
 fn format_u64(mut v: u64, buf: &mut [u8]) -> &str {
     if v == 0 {
@@ -97,7 +119,7 @@ impl core::fmt::Write for PanicWriter {
     }
 }
 
-/// Panic handler: report the source location and message, then halt.
+/// Report the error and let the kernel restart PID 1.
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     write_str(1, "[user panic] ");
@@ -114,12 +136,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     let mut out = PanicWriter;
     let _ = core::fmt::write(&mut out, format_args!("{}", info.message()));
     write_str(1, "\n");
-    loop {
-        #[cfg(target_arch = "x86_64")]
-        unsafe { core::arch::asm!("hlt", options(nostack, preserves_flags)) }
-        #[cfg(target_arch = "aarch64")]
-        unsafe { core::arch::asm!("wfi", options(nostack, preserves_flags)) }
-    }
+    exit(1)
 }
 
 /// Binary entry point.

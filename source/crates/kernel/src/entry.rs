@@ -61,41 +61,6 @@ pub mod tag_type {
 // Boot Information Structures
 // ============================================================================
 
-#[derive(Debug, Clone, Copy)]
-#[repr(C)]
-pub struct Multiboot2Info {
-    pub total_size: u32,
-    pub reserved:   u32,
-}
-
-#[derive(Debug, Clone, Copy)]
-#[repr(C)]
-pub struct TagHeader {
-    pub typ:  u32,
-    pub size: u32,
-}
-
-#[derive(Debug, Clone, Copy)]
-#[repr(C)]
-pub struct BasicMemInfo {
-    pub mem_lower: u32,
-    pub mem_upper: u32,
-}
-
-use plan9_bootfs::handoff::MemoryEntry as MmapEntry;
-
-#[derive(Debug, Clone, Copy)]
-#[repr(C)]
-pub struct FramebufferInfo {
-    pub addr:    u64,
-    pub pitch:   u32,
-    pub width:   u32,
-    pub height:  u32,
-    pub bpp:     u8,
-    pub fb_type: u8,
-    _reserved:   u16,
-}
-
 /// A single multiboot module (e.g. the `init` ELF).
 #[derive(Debug, Clone)]
 pub struct ModuleInfo {
@@ -129,6 +94,25 @@ impl RawModuleInfo {
             name_len: len,
         }
     }
+
+    fn conflicts_with(&self, other: &Self) -> bool {
+        if self.end <= other.start || other.end <= self.start {
+            return false;
+        }
+        #[cfg(any(target_arch = "powerpc64", target_arch = "sparc64"))]
+        {
+            // Open Firmware points its init tag at the ELF inside the archive.
+            let is_embedded_init = |init: &Self, archive: &Self| {
+                &init.name[..init.name_len] == b"boot/init"
+                    && &archive.name[..archive.name_len] == b"rootfs.cpio"
+                    && archive.start < init.start && init.end < archive.end
+            };
+            if is_embedded_init(self, other) || is_embedded_init(other, self) {
+                return false;
+            }
+        }
+        true
+    }
     fn to_module_info(&self) -> ModuleInfo {
         let name_str = core::str::from_utf8(&self.name[..self.name_len]).unwrap_or("").to_string();
         ModuleInfo {
@@ -158,6 +142,8 @@ pub struct BootInfo {
     pub wallclock_ns: Option<i64>,
     #[cfg(target_arch = "powerpc64")]
     pseries_pci: Option<plan9_bootfs::handoff::PseriesPci>,
+    #[cfg(target_arch = "powerpc64")]
+    pseries_reboot: Option<u32>,
     #[cfg(target_arch = "sparc64")]
     sabre_routes: [Option<plan9_bootfs::handoff::SabreRoute>; plan9_bootfs::handoff::MAX_SABRE_ROUTES],
     /// Modules loaded by GRUB (`module2 /path`).
@@ -222,9 +208,7 @@ pub struct BootString {
 impl BootString {
     pub const fn new() -> Self { Self { len: 0, buf: [0; 256] } }
     pub fn as_str(&self) -> &str {
-        // Defensive: only read `len` bytes; zero-init prevents UB on
-        // uninitialised tail.
-        unsafe { core::str::from_utf8_unchecked(&self.buf[..self.len as usize]) }
+        core::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
     }
     pub fn is_empty(&self) -> bool { self.len == 0 }
 }
@@ -243,6 +227,8 @@ impl BootInfo {
             wallclock_ns: None,
             #[cfg(target_arch = "powerpc64")]
             pseries_pci: None,
+            #[cfg(target_arch = "powerpc64")]
+            pseries_reboot: None,
             #[cfg(target_arch = "sparc64")]
             sabre_routes: [None; plan9_bootfs::handoff::MAX_SABRE_ROUTES],
             modules: BootModules::new(),
@@ -297,261 +283,169 @@ pub struct FramebufferConfig {
 }
 
 impl FramebufferConfig {
-    unsafe fn from_tag(tag: *const TagHeader, size: usize) -> Option<Self> {
+    fn from_payload(bytes: &[u8]) -> Option<Self> {
         use crate::gpu::PixelFormat;
-        if size < 38 {
+        if bytes.get(20..22)? != [32, 1] {
             return None;
         }
-        let fb = &*tag.byte_add(8).cast::<FramebufferInfo>();
-        if fb.fb_type != 1 || fb.bpp != 32 {
-            return None;
-        }
-        let color_fields = tag.byte_add(32).cast::<[u8; 6]>().read();
-        let format = match color_fields {
+        let format = match bytes.get(24..30)? {
             [16, 8, 8, 8, 0, 8] => PixelFormat::BGRA8888,
             [0, 8, 8, 8, 16, 8] => PixelFormat::RGBA8888,
             _ => return None,
         };
-        Some(Self {
-            address: fb.addr,
-            pitch: fb.pitch,
-            width: fb.width,
-            height: fb.height,
-            format,
-        })
+        let address = read_u64(bytes, 0)?;
+        let pitch = read_u32(bytes, 8)?;
+        let width = read_u32(bytes, 12)?;
+        let height = read_u32(bytes, 16)?;
+        if address == 0 || width == 0 || height == 0 || width.checked_mul(4)? > pitch {
+            return None;
+        }
+        address.checked_add(u64::from(pitch) * u64::from(height))?;
+        Some(Self { address, pitch, width, height, format })
     }
 }
 
-// ============================================================================
-// Multiboot2 parser
-// ============================================================================
+fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_ne_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?))
+}
 
-pub fn parse_boot_info(info_addr: u64) -> Option<BootInfo> {
-    serial::put_bytes(b"[parse_boot_info] STEP1: entered\n");
-    if info_addr == 0 { return None; }
-    serial::put_bytes(b"[parse_boot_info] STEP2: info_addr valid\n");
+fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+    Some(u64::from_ne_bytes(bytes.get(offset..offset + 8)?.try_into().ok()?))
+}
 
-    let info = unsafe { &*(info_addr as *const Multiboot2Info) };
-    let total_size = info.total_size as usize;
-    serial::put_bytes(b"[parse_boot_info] STEP3: total_size=");
-    serial::put_hex_u32(total_size as u32);
-    serial::put_bytes(b"\n");
-    if total_size < 8 { return None; }
+fn boot_name(bytes: &[u8]) -> Option<&str> {
+    core::ffi::CStr::from_bytes_until_nul(bytes).ok()?.to_str().ok()
+}
 
-    serial::put_bytes(b"[parse_boot_info] STEP4: creating BootInfo\n");
+fn boot_string(bytes: &[u8]) -> Option<BootString> {
+    let name = boot_name(bytes)?.as_bytes();
+    let mut output = BootString::new();
+    output.buf.get_mut(..name.len())?.copy_from_slice(name);
+    output.len = name.len() as u16;
+    Some(output)
+}
+
+fn parse_boot_info(bytes: &mut [u8]) -> Option<BootInfo> {
+    use plan9_bootfs::handoff::{self, Tags};
+
     let mut boot = BootInfo::new();
-    serial::put_bytes(b"[parse_boot_info] STEP5: BootInfo created\n");
-
-    let mut offset = 8usize;
-
-    serial::put_bytes(b"[parse_boot_info] STEP6: entering while loop\n");
-    serial::put_bytes(b"[parse_boot_info] STEP6b: offset=8, total_size set\n");
-
-    while offset + 8 <= total_size {
-        serial::put_bytes(b"[parse_boot_info] LOOP_TOP\n");
-        let tag_ptr = (info_addr + offset as u64) as *const TagHeader;
-
-        let tag = unsafe { &*tag_ptr };
-        let tag_type = tag.typ;
-        let tag_size = tag.size as usize;
-
-        serial::put_bytes(b"[kernel] parse_boot_info: tag type=");
-        serial::put_hex_u32(tag_type as u32);
-        serial::put_bytes(b" size=");
-        serial::put_hex_u32(tag.size as u32);
-        serial::put_bytes(b" offset=");
-        serial::put_hex_u32(offset as u32);
-        serial::put_bytes(b"\n");
-
-        if tag_type == tag_type::END {
-            serial::put_bytes(b"[kernel] parse_boot_info: found END tag\n");
-            break;
-        }
-
-        // Always advance by at least 8 bytes. If size is 0, the tag is malformed
-        // or is just a spacer — skip it and advance by the minimum tag size.
-        if tag_size == 0 {
-            serial::put_bytes(b"[kernel] parse_boot_info: WARNING: zero-size tag, skipping\n");
-            offset += 8;
-            continue;
-        }
-
-        // Ensure the tag fits within bounds
-        let aligned_size = (tag_size + 7) & !7;
-        if offset + aligned_size > total_size {
-            serial::put_bytes(b"[kernel] parse_boot_info: tag exceeds bounds, breaking\n");
-            break;
-        }
-
-        serial::put_bytes(b"[kernel] parse_boot_info: about to match tag_type\n");
-        match tag_type {
-            plan9_bootfs::handoff::RNG_SEED if tag_size == 8 + plan9_bootfs::handoff::RNG_SEED_SIZE => {
-                let seed = unsafe { &mut *(tag_ptr.byte_add(8) as *mut [u8; plan9_bootfs::handoff::RNG_SEED_SIZE]) };
-                if crate::krandom::init(seed) {
+    let mut has_memory_map = false;
+    for tag in Tags::new(bytes).ok()? {
+        let (kind, payload) = tag.ok()?;
+        match kind {
+            handoff::RNG_SEED => {
+                if crate::krandom::init(payload.try_into().ok()?) {
                     serial::put_bytes(b"[kernel] firmware RNG initialized\n");
                 }
             }
             #[cfg(target_arch = "sparc64")]
-            plan9_bootfs::handoff::SABRE_INTX if tag_size >= 8 => {
-                use plan9_bootfs::handoff::{SabreRoute, MAX_SABRE_ROUTES};
-                let length = tag_size - 8;
-                if length % SabreRoute::SIZE == 0 && length <= MAX_SABRE_ROUTES * SabreRoute::SIZE {
-                    let bytes = unsafe { core::slice::from_raw_parts(tag_ptr.byte_add(8).cast::<u8>(), length) };
-                    boot.sabre_routes.fill(None);
-                    for (route, bytes) in boot.sabre_routes.iter_mut().zip(bytes.chunks_exact(SabreRoute::SIZE)) {
-                        *route = SabreRoute::decode(bytes);
-                    }
+            handoff::SABRE_INTX => {
+                use handoff::{SabreRoute, MAX_SABRE_ROUTES};
+                if payload.len() % SabreRoute::SIZE != 0 || payload.len() > MAX_SABRE_ROUTES * SabreRoute::SIZE {
+                    return None;
+                }
+                boot.sabre_routes.fill(None);
+                for (route, bytes) in boot.sabre_routes.iter_mut().zip(payload.chunks_exact(SabreRoute::SIZE)) {
+                    *route = Some(SabreRoute::decode(bytes)?);
                 }
             }
-            plan9_bootfs::handoff::RTC_UNIX_NS if tag_size == 16 => {
-                let ns = unsafe { tag_ptr.byte_add(8).cast::<i64>().read_unaligned() };
+            handoff::RTC_UNIX_NS => {
+                let ns = i64::from_ne_bytes(payload.try_into().ok()?);
                 boot.wallclock_ns = (ns > 0).then_some(ns);
             }
             #[cfg(target_arch = "powerpc64")]
-            plan9_bootfs::handoff::PSERIES_PCI if tag_size == 8 + plan9_bootfs::handoff::PseriesPci::SIZE => {
-                let bytes = unsafe { core::slice::from_raw_parts(tag_ptr.byte_add(8).cast::<u8>(), tag_size - 8) };
-                boot.pseries_pci = plan9_bootfs::handoff::PseriesPci::decode(bytes);
+            handoff::PSERIES_PCI => {
+                if payload.len() != handoff::PseriesPci::SIZE {
+                    return None;
+                }
+                boot.pseries_pci = Some(handoff::PseriesPci::decode(payload)?);
+            }
+            #[cfg(target_arch = "powerpc64")]
+            handoff::PSERIES_REBOOT => {
+                let token = u32::from_ne_bytes(payload.try_into().ok()?);
+                if token == 0 || boot.pseries_reboot.replace(token).is_some() {
+                    return None;
+                }
             }
             tag_type::BASIC_MEMINFO => {
-                serial::put_bytes(b"[kernel] parse_boot_info: handling MEMINFO\n");
-                let mem = unsafe { &*(tag_ptr.byte_add(8) as *const BasicMemInfo) };
-                boot.mem_lower = mem.mem_lower;
-                boot.mem_upper = mem.mem_upper;
-                serial::put_bytes(b"[kernel] parse_boot_info: MEMINFO mem_lower=");
-                serial::put_hex_u32(mem.mem_lower);
-                serial::put_bytes(b" mem_upper=");
-                serial::put_hex_u32(mem.mem_upper);
-                serial::put_bytes(b"\n");
+                boot.mem_lower = read_u32(payload, 0)?;
+                boot.mem_upper = read_u32(payload, 4)?;
             }
-            tag_type::CMDLINE => {
-                // Multiboot2: CMDLINE tag layout is { type, size, cstring... }.
-                // The string lives immediately after the 8-byte header.
-                let cmdline_str_ptr = unsafe { tag_ptr.byte_add(8) } as *const u8;
-                if let Some(s) = unsafe { read_cstring_to(cmdline_str_ptr, 256) } {
-                    boot.cmdline = s;
-                    serial::put_bytes(b"[kernel] parse_boot_info: CMDLINE parsed\n");
-                }
-            }
-            tag_type::BOOT_LOADER_NAME => {
-                let name_str_ptr = unsafe { tag_ptr.byte_add(8) } as *const u8;
-                boot.bootloader_name = unsafe { read_cstring_to(name_str_ptr, 256) };
-                serial::put_bytes(b"[kernel] parse_boot_info: BOOT_LOADER_NAME parsed\n");
-            }
-            tag_type::BOOTDEV => {
-                let dev = unsafe { *(tag_ptr.byte_add(8) as *const u32) };
-                boot.boot_device = Some(dev);
-                serial::put_bytes(b"[kernel] parse_boot_info: BOOTDEV parsed\n");
-            }
+            tag_type::CMDLINE => boot.cmdline = boot_string(payload)?,
+            tag_type::BOOT_LOADER_NAME => boot.bootloader_name = Some(boot_string(payload)?),
+            tag_type::BOOTDEV => boot.boot_device = Some(read_u32(payload, 0)?),
             tag_type::MEMMAP => {
-                serial::put_bytes(b"[kernel] parse_boot_info: MEMMAP tag found\n");
-                let entry_ptr = unsafe { tag_ptr.byte_add(8) as *const MmapEntry };
-                let tag_end = info_addr + offset as u64 + tag_size as u64;
-
-                let mut pos = entry_ptr;
-                let mut count = 0u32;
-                while (pos as u64) + core::mem::size_of::<MmapEntry>() as u64 <= tag_end {
-                    let entry = unsafe { &*pos };
-                    boot.memory_map.push(MemoryRegion {
-                        base: entry.address,
-                        length: entry.length,
-                        region_type: entry.kind,
-                    });
-                    count += 1;
-                    pos = unsafe { pos.add(1) };
+                const STRIDE: usize = size_of::<handoff::MemoryEntry>();
+                if has_memory_map || payload.len() % STRIDE != 0 || payload.len() / STRIDE > handoff::MAX_REGIONS {
+                    return None;
                 }
-                serial::put_bytes(b"[kernel] parse_boot_info: MEMMAP entries=");
-                serial::put_hex_u32(count);
-                serial::put_bytes(b"\n");
+                has_memory_map = true;
+                for entry in payload.chunks_exact(STRIDE) {
+                    let base = read_u64(entry, 8)?;
+                    let length = read_u64(entry, 16)?;
+                    base.checked_add(length)?;
+                    if read_u32(entry, 0)? != 24 || read_u32(entry, 4)? != 0 || read_u32(entry, 28)? != 0 {
+                        return None;
+                    }
+                    boot.memory_map.push(MemoryRegion { base, length, region_type: read_u32(entry, 24)? });
+                }
             }
             tag_type::MODULE => {
-                // Multiboot2 MODULE layout (after the 8-byte tag header):
-                //   u32 mod_start, u32 mod_end, u8 cmdline[] (NUL-terminated).
-                // GRUB's `module2 /path/to/init` puts the path here.
-                let mod_start = unsafe { *(tag_ptr.byte_add(8) as *const u32) } as u64;
-                let mod_end   = unsafe { *(tag_ptr.byte_add(12) as *const u32) } as u64;
-                let name_ptr  = unsafe { tag_ptr.byte_add(16) } as *const u8;
-                // Do not allocate here: this runs before the kernel heap is
-                // initialised.  Read the inline NUL-terminated name into a
-                // fixed stack buffer.
-                let mut name_bytes = [0u8; 64];
-                let mut name_len = 0usize;
-                unsafe {
-                    while name_len < 64 {
-                        let b = *name_ptr.add(name_len);
-                        if b == 0 { break; }
-                        name_bytes[name_len] = b;
-                        name_len += 1;
-                    }
+                let start = u64::from(read_u32(payload, 0)?);
+                let end = u64::from(read_u32(payload, 4)?);
+                let name = boot_name(payload.get(8..)?)?;
+                if start == 0 || start >= end || end - start > isize::MAX as u64 ||
+                    name.is_empty() || name.len() >= 64 || boot.modules.len() == boot.modules.entries.len()
+                {
+                    return None;
                 }
-                let name_str = core::str::from_utf8(&name_bytes[..name_len]).unwrap_or("");
-                boot.modules.push(RawModuleInfo::new(mod_start, mod_end, name_str));
-                serial::put_bytes(b"[kernel] parse_boot_info: MODULE start=");
-                serial::put_hex_u64(mod_start);
-                serial::put_bytes(b" end=");
-                serial::put_hex_u64(mod_end);
-                serial::put_bytes(b" name=");
-                serial::put_bytes(name_str.as_bytes());
-                serial::put_bytes(b"\n");
+                let module = RawModuleInfo::new(start, end, name);
+                if boot.modules.entries.iter().flatten().any(|other| module.conflicts_with(other)) {
+                    return None;
+                }
+                boot.modules.push(module);
             }
             tag_type::FRAMEBUFFER => {
-                boot.framebuffer = unsafe { FramebufferConfig::from_tag(tag_ptr, tag_size) };
+                if payload.len() < 24 {
+                    return None;
+                }
+                boot.framebuffer = FramebufferConfig::from_payload(payload);
             }
             tag_type::ACPI_OLD | tag_type::ACPI_NEW => {
-                // Payload is a copy of the RSDP structure itself (20 bytes
-                // for RSDPv1, 36 for RSDPv2) right after the tag header.
-                // This is the only reliable RSDP source under OVMF/UEFI,
-                // where the legacy BIOS scan regions hold nothing.
-                let len = if tag_size > 8 { tag_size - 8 } else { 0 };
-                if len >= 20 {
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        let src = unsafe { tag_ptr.byte_add(8) }.cast::<u8>();
-                        let bytes = unsafe { core::slice::from_raw_parts(src, len) };
-                        crate::smp::store_rsdp_copy(bytes);
-                    }
-                    serial::put_bytes(b"[kernel] parse_boot_info: ACPI RSDP tag len=");
-                    serial::put_hex_u32(len as u32);
-                    serial::put_bytes(b"\n");
+                if payload.len() < 20 {
+                    return None;
                 }
+                #[cfg(target_arch = "x86_64")]
+                crate::smp::store_rsdp_copy(payload);
             }
-            _ => {
-                serial::put_bytes(b"[kernel] parse_boot_info: unknown tag type=");
-                serial::put_hex_u32(tag_type as u32);
-                serial::put_bytes(b"\n");
-            }
+            _ => {}
         }
-
-        offset += aligned_size;
     }
 
-    serial::put_bytes(b"[parse_boot_info] STEP7: copying raw data to BootInfo\n");
-    // (raw regions/modules were written directly into boot.memory_map / boot.modules
-    //  inside the loop, so there is nothing left to copy here.)
-
-    serial::put_bytes(b"[kernel] parse_boot_info: done, regions=");
-    serial::put_hex_u32(boot.memory_map.len() as u32);
-    serial::put_bytes(b" modules=");
-    serial::put_hex_u32(boot.modules.len() as u32);
-    serial::put_bytes(b"\n");
-
+    if !boot.memory_map.iter().any(|entry| entry.is_available() && entry.length > 0) {
+        return None;
+    }
+    // Kernel test media intentionally carry the kernel alone.
+    #[cfg(not(test))]
+    if init_loader::find_init_module(&boot).is_none() {
+        return None;
+    }
     Some(boot)
 }
 
-unsafe fn read_cstring_to(ptr: *const u8, max_len: usize) -> Option<BootString> {
-    if ptr.is_null() { return None; }
-    let mut out = BootString::new();
-    let mut len = 0usize;
-    while len < max_len && len < out.buf.len() {
-        let b = core::ptr::read(ptr.add(len));
-        if b == 0 { break; }
-        out.buf[len] = b;
-        len += 1;
+/// The loader must supply a writable, mapped handoff block. Validate its
+/// declared size before reading any tag; all subsequent reads are bounded.
+unsafe fn load_boot_info(address: u64) -> Option<BootInfo> {
+    let start = usize::try_from(address).ok()?;
+    if start == 0 || start % 8 != 0 {
+        return None;
     }
-    if len >= out.buf.len() && core::ptr::read(ptr.add(len)) != 0 {
-        return None; // truncated, no NUL within capacity
-    }
-    out.len = len as u16;
-    Some(out)
+    start.checked_add(8)?;
+    let ptr = start as *mut u8;
+    let header = core::ptr::read(ptr.cast::<[u8; 8]>());
+    let length = plan9_bootfs::handoff::handoff_size(&header)?;
+    start.checked_add(length)?;
+    parse_boot_info(core::slice::from_raw_parts_mut(ptr, length))
 }
 
 // ============================================================================
@@ -605,7 +499,6 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
     // loader): synthesize a real Multiboot2 info blob from the modules
     // planted in RAM with `-device loader`, then fall through to the
     // common bootinfo path below as if a bootloader had handed it to us.
-    // The fallback branch underneath never runs on this architecture.
     #[cfg(target_arch = "loongarch64")]
     let (magic, info) = if magic != MB2_MAGIC && magic != 0x36D7620A {
         serial::put_bytes(b"[kernel] loongarch64: synthesizing Multiboot2 blob\n");
@@ -614,29 +507,8 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
         (magic, info)
     };
 
-    // Non-x86_64 fallback bring-up: without a valid Multiboot2 info
-    // pointer (e.g. a plain `-kernel` boot, where x0 holds the DTB
-    // pointer) there is no memory map and no modules, so run the
-    // architecture early init + paging bring-up and then park with a
-    // banner.  With a valid loader hand-off we skip this and use the
-    // common bootinfo path below.
-    #[cfg(not(target_arch = "x86_64"))]
     if magic != MB2_MAGIC && magic != 0x36D7620A {
-        // The architecture trait registry stores Box<dyn Arch>; bootstrap
-        // the static heap before early_init() so that allocation succeeds.
-        serial::put_bytes(b"[kernel] non-x86_64: bootstrap heap\n");
-        let static_heap = core::ptr::addr_of_mut!(crate::heap::STATIC_HEAP) as u64;
-        unsafe {
-            heap::heap_init(
-                plan9_common::types::VirtAddr::new(static_heap),
-                plan9_common::types::VirtAddr::new(static_heap + crate::heap::STATIC_HEAP_SIZE as u64),
-            );
-        }
-        serial::put_bytes(b"[kernel] non-x86_64: calling early_init\n");
-        plan9_arch::early_init();
-        serial::put_bytes(b"[kernel] non-x86_64: calling paging_init\n");
-        plan9_arch::paging_init();
-        serial::put_bytes(b"[kernel] non-x86_64: early_init + paging_init done\n");
+        serial::put_bytes(b"[kernel] unrecognized boot handoff magic\n");
         hlt_loop();
     }
 
@@ -662,72 +534,15 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
         serial::put_bytes(b"[kernel] non-x86_64: MMU enabled\n");
     }
 
-    // 2. Validate the Multiboot2 magic. GRUB builds in the wild have been
-    //    observed to hand us 0x36D7620A as well as the documented
-    //    0x36D76289, so accept both forms and continue when info is present.
-    if magic != MB2_MAGIC && magic != 0x36D7620A {
-        serial::put_bytes(b"[kernel] unrecognized Multiboot2 magic (continuing)\n");
-    } else {
-        serial::put_bytes(b"[kernel] Multiboot2 magic verified\n");
-    }
-    if info == 0 {
-        serial::put_bytes(b"[kernel] null Multiboot2 info pointer\n");
+    let Some(boot_info) = (unsafe { load_boot_info(info) }) else {
+        serial::put_bytes(b"[kernel] invalid boot handoff; expected memory map and init module\n");
         hlt_loop();
-    }
-
-    // 3. Validate the Multiboot2 magic.
-    serial::put_bytes(b"[kernel] magic ok (check bypassed: ");
-    serial::put_hex_u64(magic);
-    serial::put_bytes(b")\n");
-
-    // 4. Read framebuffer via the proper parse_boot_info function now that we
-    //    have a working IDT and stack. Then we'll either use BootInfo or
-    //    fall back to manual scanning if it crashes again.
-    serial::put_bytes(b"[kernel] calling parse_boot_info...\n");
-    let boot_info: BootInfo = match parse_boot_info(info) {
-        Some(bi) => bi,
-        None => {
-            serial::put_bytes(b"[kernel] parse_boot_info returned None, manual fallback\n");
-            let mut fb_cfg: Option<crate::entry::FramebufferConfig> = None;
-            if info != 0 {
-                let total_size = unsafe { core::ptr::read_volatile(info as *const u32) } as u64;
-                let mut offset: u64 = 8;
-                let mut safety = 0u32;
-                while offset + 8 <= total_size && safety < 64 {
-                    safety += 1;
-                    let tag_ptr = (info + offset) as *const u32;
-                    let ttype = unsafe { core::ptr::read_volatile(tag_ptr) };
-                    let tsize = unsafe { core::ptr::read_volatile(tag_ptr.add(1)) } as u64;
-                    if ttype == 0 { break; }
-                    if tsize < 8 || tsize > total_size - offset { break; }
-                    if ttype == tag_type::FRAMEBUFFER {
-                        fb_cfg = unsafe { FramebufferConfig::from_tag(tag_ptr.cast(), tsize as usize) };
-                        break;
-                    }
-                    offset += (tsize + 7) & !7;
-                }
-            }
-            BootInfo {
-                cmdline: BootString::new(),
-                bootloader_name: None,
-                mem_lower: 0,
-                mem_upper: 0,
-                boot_device: None,
-                memory_map: BootMemoryMap::new(),
-                framebuffer: fb_cfg,
-                wallclock_ns: None,
-                #[cfg(target_arch = "powerpc64")]
-                pseries_pci: None,
-                #[cfg(target_arch = "sparc64")]
-                sabre_routes: [None; plan9_bootfs::handoff::MAX_SABRE_ROUTES],
-                modules: BootModules::new(),
-            }
-        }
     };
-    serial::put_bytes(b"[kernel] parse_boot_info done\n");
     let cpu_service = boot_info.cmdline.as_str().split_ascii_whitespace()
         .any(|word| word == "service=cpu");
     REBOOT_ON_PANIC.store(cpu_service, Ordering::Relaxed);
+    #[cfg(target_arch = "powerpc64")]
+    PSERIES_REBOOT_TOKEN.store(boot_info.pseries_reboot.unwrap_or(0), Ordering::Relaxed);
     let fb_cfg: Option<crate::entry::FramebufferConfig> = boot_info.framebuffer.clone();
 
     // GOP framebuffer is at physical 0x80000000. `early_paging_init`
@@ -789,23 +604,13 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
         );
     }
 
-    // Step 2 — physical frame allocator. It reserves the kernel image,
-    // GRUB modules, and the main boot heap before frames are handed out.
-    serial::put_bytes(b"[kstart] frame_init_from_bootinfo\n");
-    unsafe { frame_alloc::frame_init_from_bootinfo(&boot_info); }
+    // Reserve the main heap and initialise the frame pools from the handoff.
+    if unsafe { frame_alloc::frame_init_from_bootinfo(&boot_info) }.is_err() {
+        serial::put_bytes(b"[kernel] invalid or insufficient boot memory\n");
+        hlt_loop();
+    }
     #[cfg(target_arch = "riscv64")]
     plan9_arch::hal::register_frame_allocator(|| frame_alloc::frame_alloc().map(|frame| frame.as_u64()));
-
-    // Step 3 — main kernel heap, above the kernel image and inside the
-    // identity-mapped boot window.
-    serial::put_bytes(b"[kstart] boot heap_init\n");
-    let (heap_start, heap_end) = crate::heap::boot_heap_range();
-    unsafe {
-        heap::heap_init(
-            crate::vm::boot_memory_virt(heap_start),
-            crate::vm::boot_memory_virt(heap_end),
-        );
-    }
 
     // Step 4 — PCI scan.  Device drivers consume the kernel's PCI iterator,
     // so the real bus must be published before `dev::init_devs()` runs.
@@ -956,31 +761,21 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
         crate::smp::init_aps();
     }
 
-    serial::put_bytes(b"[kstart] init_loader::load_init\n");
-    let init_image = match init_loader::load_init(&boot_info) {
+    serial::put_bytes(b"[kstart] loading boot init\n");
+    let proc = crate::proc::curproc_mut().expect("missing init process");
+    let Some(program) = init_loader::prepare_init(&boot_info) else {
+        serial::put_bytes(b"[kstart] invalid init module - halting\n");
+        hlt_loop();
+    };
+    let init_image = match program.load(proc) {
         Some(img) => img,
         None => {
-            serial::put_bytes(b"[kstart] no init module - halting\n");
+            serial::put_bytes(b"[kstart] cannot load init - halting\n");
             hlt_loop();
         }
     };
-    // The scheduler's current process (proc0) must know the initial user
-    // address space so fork/exec and syscall resume work after ring-3 entry.
-    if let Some(proc) = crate::proc::curproc_mut() {
-        proc.mmupdb = init_image.pml4;
-        proc.set_text(b"init");
-        proc.exec_image = crate::vfs::open(b"/boot/init", 0).ok();
-        if let Some(group) = &proc.egrp {
-            group.values.set_boot_value("cputype", crate::devenv::CPU_TYPE);
-            group.values.set_boot_value("objtype", crate::devenv::CPU_TYPE);
-            group.values.set_boot_value("service", if cpu_service { b"cpu" } else { b"terminal" });
-        }
-        // Publish the segment layout so /proc/1/mem and status report the
-        // real text/data/stack ranges.
-        for (i, (kind, base, top)) in init_loader::take_user_segments().into_iter().enumerate() {
-            proc.set_segment_info(i, kind, base, top);
-        }
-    }
+    setup_init(proc, cpu_service);
+    crate::sched::scheduler().remove_boot_queue_entry(proc);
 
     serial::put_bytes(b"[kstart] switching to user mode (entry=");
     serial::put_hex_u64(init_image.entry);
@@ -988,9 +783,87 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
     serial::put_hex_u64(init_image.user_sp);
     serial::put_bytes(b")\n");
 
-    switch_to_user(init_image);
+    switch_to_user(init_image, program, cpu_service);
 }
 
+fn setup_init(proc: &mut crate::proc::Proc, cpu_service: bool) {
+    proc.set_text(b"init");
+    proc.exec_image = crate::vfs::open(b"/boot/init", 0).ok();
+    if let Some(group) = &proc.egrp {
+        group.values.set_boot_value("cputype", crate::devenv::CPU_TYPE);
+        group.values.set_boot_value("objtype", crate::devenv::CPU_TYPE);
+        group.values.set_boot_value("service", if cpu_service { b"cpu" } else { b"terminal" });
+    }
+}
+
+struct InitRecovery {
+    program: init_loader::InitProgram,
+    frame: crate::proc::SavedUserFrame,
+    cpu_service: bool,
+    pending: Option<(crate::proc::ProcId, u64)>,
+}
+
+static INIT_RECOVERY: plan9_common::sync::Spinlock<Option<InitRecovery>> =
+    plan9_common::sync::Spinlock::new(None);
+
+const INIT_RETRY_MS: u64 = 500;
+
+pub(crate) fn schedule_init_restart(id: crate::proc::ProcId) {
+    if let Some(init) = INIT_RECOVERY.lock().as_mut() {
+        let now = plan9_arch::hal::timer::ms_since_boot();
+        init.pending = Some((id, now.saturating_add(INIT_RETRY_MS)));
+        serial::put_bytes(b"[init] PID 1 terminated; scheduling recovery\n");
+    }
+}
+
+pub(crate) fn poll_init_restart(now: u64) {
+    let mut recovery = INIT_RECOVERY.lock();
+    let Some(init) = recovery.as_mut() else { return };
+    let Some((old_id, deadline)) = init.pending else { return };
+    if now < deadline {
+        return;
+    }
+    init.pending = Some((old_id, now.saturating_add(INIT_RETRY_MS)));
+    let Some(id) = old_id.next_init_generation() else {
+        init.pending = None;
+        serial::put_bytes(b"[init] PID 1 identity generation exhausted\n");
+        return;
+    };
+    let Ok(mut proc) = crate::proc::Proc::try_boxed(None) else {
+        serial::put_bytes(b"[init] PID 1 recovery lacks process metadata; retrying\n");
+        return;
+    };
+    proc.set_id(id);
+    proc.fork_groups(None, 0);
+    if !crate::proc::with_syscall_proc(&mut proc, |proc| {
+        setup_init(proc, init.cpu_service);
+        crate::sched::setup_console_stdio(proc)
+    }) {
+        serial::put_bytes(b"[init] PID 1 recovery cannot open console; retrying\n");
+        return;
+    }
+    if init.program.load(&mut proc).is_none() {
+        serial::put_bytes(b"[init] PID 1 recovery lacks pages; retrying\n");
+        return;
+    }
+    proc.user_frame = Some(init.frame);
+    proc.state = crate::proc::State::Ready;
+    proc.wtime = now;
+    let table = &mut crate::sched::scheduler().procs;
+    // Keep an existing login shell and its namespace. The new init drains
+    // inherited children before opening a second reader on the console.
+    for child in table.iter_mut().filter(|child| child.parent == Some(old_id)) {
+        if child.state == crate::proc::State::Broken {
+            child.parent = None;
+            continue;
+        }
+        child.parent = Some(id);
+        proc.nchild += 1;
+    }
+    table.add(proc).expect("reserved PID 1 slot");
+    init.pending = None;
+    serial::put_bytes(b"[init] PID 1 recovered from boot image\n");
+}
 /// Load the `rootfs.cpio` module and import it into the RAM root file
 /// system. The root channel is then installed in the VFS.
 fn install_rootfs(boot: &BootInfo) {
@@ -1009,14 +882,16 @@ fn install_rootfs(boot: &BootInfo) {
 
     let rootfs = dev.as_any().downcast_ref::<crate::rootfs::RootFsDev>();
     if let Some(rf) = rootfs {
-        let recovered = crate::rootdisk::recover(rf);
+        let recovered = matches!(crate::rootdisk::recover(rf), crate::rootdisk::Recovery::Checkpoint);
         let mut found = false;
         for i in 0..boot.modules.count as usize {
             if let Some(m) = boot.modules.entries[i].as_ref() {
                 let name = core::str::from_utf8(&m.name[..m.name_len]).unwrap_or("");
                 if name.ends_with("rootfs.cpio") {
                     let size = (m.end - m.start) as usize;
-                    let bytes = unsafe {
+                    // The boot mapping remains available, and frame initialization
+                    // reserves the entire module for the life of the kernel.
+                    let bytes: &'static [u8] = unsafe {
                         core::slice::from_raw_parts(crate::vm::boot_memory_virt(m.start).as_ptr(), size)
                     };
                     let _font_loaded = crate::font::load_font_from_cpio(bytes);
@@ -1059,6 +934,14 @@ fn install_rootfs(boot: &BootInfo) {
     // Seed /etc/passwd, /etc/group and the home directories.  This runs
     // after the archive import so that a shipped /etc is never clobbered.
     crate::upasswd::bootstrap();
+    if crate::rootdisk::rescue_active() {
+        if let Some(root) = crate::dev::devs().get(idx)
+            .and_then(|dev| dev.as_any().downcast_ref::<crate::rootfs::RootFsDev>())
+        {
+            root.seal();
+        }
+        serial::put_bytes(b"[rootdisk] read-only rescue root\n");
+    }
     serial::put_bytes(b"[kstart] user database ready\n");
 }
 
@@ -1167,7 +1050,7 @@ fn init_registered_devices() {
     }
 }
 
-fn switch_to_user(image: crate::init_loader::InitImage) -> ! {
+fn switch_to_user(image: crate::init_loader::InitImage, program: init_loader::InitProgram, cpu_service: bool) -> ! {
     #[cfg(not(target_arch = "riscv64"))]
     #[cfg(not(target_arch = "sparc64"))]
     use plan9_arch::hal::switch_to_user;
@@ -1195,6 +1078,7 @@ fn switch_to_user(image: crate::init_loader::InitImage) -> ! {
         #[cfg(target_arch = "riscv64")]
         { frame.sstatus = crate::userfp::user_sstatus(); }
         proc.user_frame = Some(frame);
+        *INIT_RECOVERY.lock() = Some(InitRecovery { program, frame, cpu_service, pending: None });
         #[cfg(target_arch = "mips64")]
         {
             crate::smp::mips::enter_kernel();
@@ -1226,6 +1110,9 @@ pub(crate) fn hlt_loop() -> ! {
 static PANICKING: AtomicBool = AtomicBool::new(false);
 static REBOOT_ON_PANIC: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_arch = "powerpc64")]
+static PSERIES_REBOOT_TOKEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 #[cfg(feature = "panic-smoke")]
 #[inline(never)]
 fn panic_smoke() {
@@ -1248,6 +1135,14 @@ fn panic_smoke() {
     #[cfg(target_arch = "mips64")]
     unsafe {
         core::arch::asm!(".word 0x00000037", options(noreturn));
+    }
+    #[cfg(target_arch = "powerpc64")]
+    unsafe {
+        core::arch::asm!(".long 0", options(noreturn));
+    }
+    #[cfg(target_arch = "sparc64")]
+    unsafe {
+        core::arch::asm!("unimp 0", options(noreturn));
     }
 }
 
@@ -1445,6 +1340,15 @@ fn panic_backtrace(console: &mut PanicConsole) {
 }
 
 fn reboot_after_panic() {
+    #[cfg(target_arch = "powerpc64")]
+    {
+        let token = PSERIES_REBOOT_TOKEN.load(Ordering::Relaxed);
+        if token != 0 {
+            let mut packet = [token, 0, 1, u32::MAX];
+            // The kernel stack is in identity-mapped real memory.
+            unsafe { plan9_arch::power64::qemu_rtas(packet.as_mut_ptr()); }
+        }
+    }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     plan9_arch::hal::outb(0xcf9, 0x06);
     #[cfg(target_arch = "aarch64")]
@@ -1465,5 +1369,19 @@ fn reboot_after_panic() {
     unsafe {
         let register = plan9_arch::mips64::mmu::mmio_phys_to_virt(0x1008_0010);
         (register as *mut u8).write_volatile(0);
+    }
+    #[cfg(target_arch = "sparc64")]
+    {
+        // QEMU sun4u exposes an i8042 command port on the Sabre EBus.
+        const COMMAND_PORT: u16 = 0x64;
+        const INPUT_BUFFER_FULL: u8 = 1 << 1;
+        const PULSE_RESET: u8 = 0xfe;
+        for _ in 0..1024 {
+            if plan9_arch::sparc64::io::inb(COMMAND_PORT) & INPUT_BUFFER_FULL == 0 {
+                plan9_arch::sparc64::io::outb(COMMAND_PORT, PULSE_RESET);
+                break;
+            }
+            core::hint::spin_loop();
+        }
     }
 }

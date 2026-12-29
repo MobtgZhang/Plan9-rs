@@ -1,6 +1,7 @@
 use core::ffi::CStr;
 use core::ops::Range;
 
+pub const CMDLINE: u32 = 1;
 pub const LOADER_NAME: u32 = 2;
 pub const MODULE: u32 = 3;
 pub const MEMINFO: u32 = 4;
@@ -9,10 +10,64 @@ pub const RTC_UNIX_NS: u32 = 0x504c_0001;
 pub const SABRE_INTX: u32 = 0x504c_0002;
 pub const RNG_SEED: u32 = 0x504c_0003;
 pub const PSERIES_PCI: u32 = 0x504c_0004;
+pub const PSERIES_REBOOT: u32 = 0x504c_0005;
+pub const MAX_BOOT_ARGS: usize = 256;
 pub const RNG_SEED_SIZE: usize = 32;
 pub const USABLE_MEMORY: u32 = 7;
 pub const MAX_REGIONS: usize = 192;
 pub const MAX_SABRE_ROUTES: usize = 64;
+
+/// Upper bound for the native-endian handoff block shared by Plan9-rs loaders.
+pub const MAX_HANDOFF_SIZE: usize = 64 * 1024;
+
+pub fn handoff_size(header: &[u8]) -> Option<usize> {
+    let total = u32::from_ne_bytes(header.get(..4)?.try_into().ok()?) as usize;
+    let reserved = u32::from_ne_bytes(header.get(4..8)?.try_into().ok()?);
+    ((16..=MAX_HANDOFF_SIZE).contains(&total) && total % 8 == 0 && reserved == 0).then_some(total)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HandoffError {
+    Header,
+    Tag,
+}
+
+pub struct Tags<'a> {
+    remaining: Option<&'a mut [u8]>,
+}
+
+impl<'a> Tags<'a> {
+    pub fn new(bytes: &'a mut [u8]) -> Result<Self, HandoffError> {
+        let total = handoff_size(bytes).ok_or(HandoffError::Header)?;
+        if total != bytes.len() {
+            return Err(HandoffError::Header);
+        }
+        Ok(Self { remaining: Some(&mut bytes[8..]) })
+    }
+}
+
+impl<'a> Iterator for Tags<'a> {
+    type Item = Result<(u32, &'a mut [u8]), HandoffError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.remaining.take()?;
+        let tag = (|| {
+            let kind = u32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?);
+            let size = u32::from_ne_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+            let next = size.checked_next_multiple_of(8)?;
+            (size >= 8 && next <= bytes.len()).then_some((kind, size, next))
+        })();
+        match tag {
+            Some((0, 8, 8)) if bytes.len() == 8 => None,
+            Some((kind, size, next)) if kind != 0 => {
+                let (tag, remaining) = bytes.split_at_mut(next);
+                self.remaining = Some(remaining);
+                Some(Ok((kind, &mut tag[8..size])))
+            }
+            _ => Some(Err(HandoffError::Tag)),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PciWindow {
@@ -126,7 +181,8 @@ pub struct MemoryEntry {
 }
 
 const BLOCK_SIZE: usize = 8 + 8 + MAX_REGIONS * size_of::<MemoryEntry>() + 256
-    + MAX_SABRE_ROUTES * SabreRoute::SIZE + 8 + RNG_SEED_SIZE + 8 + PseriesPci::SIZE;
+    + MAX_SABRE_ROUTES * SabreRoute::SIZE + 8 + RNG_SEED_SIZE + 8 + PseriesPci::SIZE
+    + 8 + MAX_BOOT_ARGS + 16;
 
 #[repr(align(8))]
 pub struct Block {
@@ -143,6 +199,8 @@ impl Block {
         sabre_routes: &[u8],
         seed: Option<&[u8; RNG_SEED_SIZE]>,
         pseries_pci: Option<PseriesPci>,
+        pseries_reboot: Option<u32>,
+        cmdline: Option<&CStr>,
     ) -> Option<&[u8]> {
         const MAP_OFFSET: usize = 8;
         const ENTRIES_OFFSET: usize = MAP_OFFSET + 8;
@@ -176,6 +234,16 @@ impl Block {
         }
         if let Some(pci) = pseries_pci {
             end = tag(&mut self.bytes, end, PSERIES_PCI, &[&pci.encode()])?;
+        }
+        if let Some(token) = pseries_reboot {
+            end = tag(&mut self.bytes, end, PSERIES_REBOOT, &[&token.to_ne_bytes()])?;
+        }
+        if let Some(command) = cmdline {
+            let command = command.to_bytes_with_nul();
+            if command.len() > MAX_BOOT_ARGS {
+                return None;
+            }
+            end = tag(&mut self.bytes, end, CMDLINE, &[command])?;
         }
         end = tag(&mut self.bytes, end, 0, &[])?;
         set_u32(&mut self.bytes, 0, end as u32)?;
@@ -224,4 +292,48 @@ fn tag(bytes: &mut [u8], offset: usize, kind: u32, parts: &[&[u8]]) -> Option<us
 fn set_u32(bytes: &mut [u8], offset: usize, value: u32) -> Option<()> {
     bytes.get_mut(offset..offset + 4)?.copy_from_slice(&value.to_ne_bytes());
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verifies_tag_bounds_and_terminal_marker() {
+        let mut block = Block::new();
+        let total = block.generate(
+            c"firmware",
+            |map| map.push(0x10_0000..0x20_0000),
+            [(0x11_0000..0x11_1000, c"init"), (0x12_0000..0x12_1000, c"rootfs.cpio")],
+            &[], None, None, Some(0x1234), Some(c"service=cpu"),
+        ).unwrap().len();
+        let mut good = block.bytes;
+        let mut tags = Tags::new(&mut good[..total]).unwrap();
+        assert_eq!(tags.next().unwrap().unwrap().0, MEMMAP);
+        assert!(tags.by_ref().take(4).all(|tag| tag.is_ok()));
+        let (kind, bytes) = tags.next().unwrap().unwrap();
+        assert_eq!(kind, PSERIES_REBOOT);
+        assert_eq!(bytes, &0x1234u32.to_ne_bytes());
+        let (kind, bytes) = tags.next().unwrap().unwrap();
+        assert_eq!(kind, CMDLINE);
+        assert_eq!(bytes, b"service=cpu\0");
+        assert!(tags.next().is_none());
+
+        let mut bad = good;
+        bad[12..16].copy_from_slice(&7u32.to_ne_bytes());
+        assert!(Tags::new(&mut bad[..total]).unwrap().next().unwrap().is_err());
+
+        let mut bad = good;
+        bad[12..16].copy_from_slice(&u32::MAX.to_ne_bytes());
+        assert!(Tags::new(&mut bad[..total]).unwrap().next().unwrap().is_err());
+
+        let mut bad = good;
+        bad[8..12].copy_from_slice(&0u32.to_ne_bytes());
+        assert!(Tags::new(&mut bad[..total]).unwrap().next().unwrap().is_err());
+
+        let mut bad = good;
+        bad[total - 8..total - 4].copy_from_slice(&123u32.to_ne_bytes());
+        assert_eq!(Tags::new(&mut bad[..total]).unwrap().last().unwrap(), Err(HandoffError::Tag));
+        assert!(Tags::new(&mut good[..total - 8]).is_err());
+    }
 }

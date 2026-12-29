@@ -23,10 +23,6 @@ SECTIONS {
         _bootstack_bottom = .;
         . += 128K;
         _bootstack_top = .;
-        . = ALIGN(4096);
-        _boot_heap_start = .;
-        . += 32M;
-        _boot_heap_end = .;
     } :data
     _kernel_end = ALIGN(4096);
     /DISCARD/ : { *(.eh_frame .eh_frame_hdr .note .note.* .comment) }

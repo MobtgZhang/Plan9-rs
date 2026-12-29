@@ -24,24 +24,6 @@ use crate::plan9_common::sync::Spinlock;
 
 use crate::frame_alloc;
 
-/// Segment metadata collected while mapping the init ELF: a
-/// Segment type, base and top virtual addresses.
-/// The boot path applies this to proc0 so `/proc/N/mem` and `status`
-/// report the real segment layout.
-pub type UserSegInfo = (crate::proc::SegType, u64, u64);
-
-static USER_SEGS: Spinlock<Vec<UserSegInfo>> = Spinlock::new(Vec::new());
-
-/// Drain the collected segment metadata (called once by the boot path).
-pub fn take_user_segments() -> Vec<UserSegInfo> {
-    let mut guard = USER_SEGS.lock();
-    core::mem::take(&mut *guard)
-}
-
-fn record_user_seg(kind: crate::proc::SegType, base: u64, top: u64) {
-    USER_SEGS.lock().push((kind, base, top));
-}
-
 use crate::USER_BASE as USER_LOAD_BASE;
 use crate::USER_ELF_BIAS;
 
@@ -253,12 +235,15 @@ fn is_block_desc(desc: u64) -> bool {
     }
 }
 
-/// Result of loading init: the new PML4, the entry point, and the user
-/// stack pointer.
+/// Entry registers of a newly loaded init image.
 pub struct InitImage {
-    pub pml4:      PhysAddr,
     pub entry:     u64,
     pub user_sp:   u64,
+}
+
+pub(crate) struct InitProgram {
+    data: &'static [u8],
+    image: crate::userelf::Image,
 }
 
 /// Locate the "init" module in the boot info. We use the first module
@@ -279,8 +264,9 @@ pub fn find_init_module<'a>(boot: &'a BootInfo) -> Option<&'a crate::entry::RawM
     boot.modules.first()
 }
 
-/// Build the init process image and load it into RAM.
-pub fn load_init(boot: &BootInfo) -> Option<InitImage> {
+/// Prepare the boot module once. Its pages are reserved by the frame allocator
+/// and stay outside user mappings, including when a checkpoint supplies /boot.
+pub(crate) fn prepare_init(boot: &BootInfo) -> Option<InitProgram> {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     {
         use crate::plan9native::{IMAGE_LIMIT, TEXT_BASE};
@@ -303,66 +289,54 @@ pub fn load_init(boot: &BootInfo) -> Option<InitImage> {
         return None;
     }
     let base = crate::vm::boot_memory_virt(module.start).as_u64() as *mut u8;
-    let data = unsafe { core::slice::from_raw_parts_mut(base, size) };
-    let image = crate::userelf::Image::parse(data, USER_ELF_BIAS, USER_LOAD_BASE..USER_STACK_FLOOR)?;
-    image.relocate_pointers(data);
-
-    crate::serial::put_bytes(b"[init_loader] module start=");
-    crate::serial::put_hex_u64(module.start);
-    crate::serial::put_bytes(b" end=");
-    crate::serial::put_hex_u64(module.end);
-    crate::serial::put_bytes(b"\n");
-
-    // Allocate a fresh PML4 and populate it with copies of the kernel
-    // mappings from the boot PML4 (so the kernel can keep servicing
-    // interrupts and page faults).
-    crate::serial::put_bytes(b"[init_loader] allocating pml4 frame\n");
-    let new_pml4 = alloc_user_root()?;
-    crate::serial::put_bytes(b"[init_loader] pml4=");
-    crate::serial::put_hex_u64(new_pml4.as_u64());
-    crate::serial::put_bytes(b"\n");
-    // Allocate a user stack.
-    let stack_top = USER_STACK_TOP;
-    let stack_base = USER_STACK_BASE;
-    crate::serial::put_bytes(b"[init_loader] stack_base=");
-    crate::serial::put_hex_u64(stack_base);
-    crate::serial::put_bytes(b"\n");
-    let mapped = (|| unsafe {
-        for vaddr in (stack_base..stack_top).step_by(PAGESIZE) {
-            let phys = frame_alloc::frame_alloc_zeroed()?;
-            if map_user_page(new_pml4, vaddr, phys.as_u64(),
-                             PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX).is_none() {
-                let _ = crate::vm::free_frame(phys);
-                return None;
-            }
+    let image = {
+        let data = unsafe { core::slice::from_raw_parts(base, size) };
+        crate::userelf::parse(data, USER_ELF_BIAS, USER_LOAD_BASE..USER_STACK_FLOOR)?
+    };
+    // Unbiased binaries include the Open Firmware init ELF inside the
+    // archive, whose contents can already be borrowed by the RAM root.
+    if USER_ELF_BIAS != 0 {
+        if module.name[..module.name_len].ends_with(b"rootfs.cpio") {
+            return None;
         }
-        map_elf_segments(new_pml4, data, &image)
-    })();
-    if mapped.is_none() {
-        release_user_root(new_pml4);
-        return None;
+        image.relocate_pointers(unsafe { core::slice::from_raw_parts_mut(base, size) });
     }
+    let data = unsafe { core::slice::from_raw_parts(base, size) };
+    Some(InitProgram { data, image })
+}
 
-    record_user_seg(crate::proc::SegType::Stack, stack_base, stack_top);
-    for segment in &image.segments {
-        record_user_seg(segment.segtype(), segment.memory.start, segment.memory.end);
+impl InitProgram {
+    pub(crate) fn load(&self, proc: &mut crate::proc::Proc) -> Option<InitImage> {
+        proc.try_set_segment_info(0, crate::proc::SegType::Stack, USER_STACK_BASE, USER_STACK_TOP).ok()?;
+        for (index, segment) in self.image.segments.iter().enumerate() {
+            proc.try_set_segment_info(index + 1, crate::userelf::segment_type(segment), segment.memory.start, segment.memory.end).ok()?;
+        }
+        let root = alloc_user_root()?;
+        let mapped = (|| unsafe {
+            for vaddr in (USER_STACK_BASE..USER_STACK_TOP).step_by(PAGESIZE) {
+                let phys = frame_alloc::frame_alloc_zeroed()?;
+                if map_user_page(root, vaddr, phys.as_u64(),
+                                 PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX).is_none() {
+                    let _ = crate::vm::free_frame(phys);
+                    return None;
+                }
+            }
+            map_elf_segments(root, self.data, &self.image)
+        })();
+        if mapped.is_none() {
+            release_user_root(root);
+            return None;
+        }
+
+        proc.mmupdb = root;
+        #[cfg(target_arch = "powerpc64")]
+        let user_sp = USER_STACK_TOP - 32;
+        #[cfg(target_arch = "sparc64")]
+        let user_sp = USER_STACK_TOP - 176;
+        #[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
+        let user_sp = USER_STACK_TOP;
+        Some(InitImage { entry: self.image.entry, user_sp })
     }
-    let entry = image.entry;
-    crate::serial::put_bytes(b"[init_loader] entry=");
-    crate::serial::put_hex_u64(entry);
-    crate::serial::put_bytes(b"\n");
-
-    #[cfg(target_arch = "powerpc64")]
-    let user_sp = stack_top - 32;
-    #[cfg(target_arch = "sparc64")]
-    let user_sp = stack_top - 176;
-    #[cfg(not(any(target_arch = "powerpc64", target_arch = "sparc64")))]
-    let user_sp = stack_top;
-    Some(InitImage {
-        pml4:    new_pml4,
-        entry,
-        user_sp,
-    })
 }
 
 // ============================================================================
@@ -370,12 +344,23 @@ pub fn load_init(boot: &BootInfo) -> Option<InitImage> {
 // ============================================================================
 
 /// Roots and owned mappings, indexed by the physical address of the root.
-static ADDRESS_SPACES: Spinlock<alloc::collections::BTreeMap<u64, OwnedMappings>> =
-    Spinlock::new(alloc::collections::BTreeMap::new());
+static ADDRESS_SPACES: Spinlock<Vec<(u64, OwnedMappings)>> = Spinlock::new(Vec::new());
+
+#[cfg(test)]
+static FAIL_MAPPING_RESERVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+fn reserve_mapping<T>(entries: &mut Vec<T>) -> Option<()> {
+    #[cfg(test)]
+    if FAIL_MAPPING_RESERVE.swap(false, core::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    entries.try_reserve(1).ok()
+}
 
 struct OwnedMappings {
     tables: Vec<PhysAddr>,
-    pages: alloc::collections::BTreeMap<(u64, usize), MappedPage>,
+    pages: Vec<((u64, usize), MappedPage)>,
     references: usize,
 }
 
@@ -383,7 +368,7 @@ impl Default for OwnedMappings {
     fn default() -> Self {
         Self {
             tables: Vec::new(),
-            pages: alloc::collections::BTreeMap::new(),
+            pages: Vec::new(),
             references: 1,
         }
     }
@@ -393,7 +378,16 @@ impl Default for OwnedMappings {
 /// even a failure on the first allocation can use the normal release path.
 pub(crate) fn alloc_user_root() -> Option<PhysAddr> {
     let root = frame_alloc::frame_alloc_zeroed()?;
-    ADDRESS_SPACES.lock().insert(root.as_u64(), OwnedMappings::default());
+    let mut spaces = ADDRESS_SPACES.lock();
+    if reserve_mapping(&mut spaces).is_none() {
+        drop(spaces);
+        let _ = crate::vm::free_frame(root);
+        return None;
+    }
+    let index = spaces.binary_search_by_key(&root.as_u64(), |(address, _)| *address)
+        .expect_err("fresh user root");
+    spaces.insert(index, (root.as_u64(), OwnedMappings::default()));
+    drop(spaces);
     if unsafe { copy_kernel_pml4_into(root) }.is_none() {
         release_user_root(root);
         return None;
@@ -424,15 +418,39 @@ impl MappedPage {
 
 unsafe fn alloc_pte_page(root: PhysAddr) -> Option<u64> {
     let page = frame_alloc::frame_alloc_zeroed()?;
-    ADDRESS_SPACES.lock().get_mut(&root.as_u64()).expect("live user root").tables.push(page);
+    let mut spaces = ADDRESS_SPACES.lock();
+    let index = spaces.binary_search_by_key(&root.as_u64(), |(address, _)| *address)
+        .expect("live user root");
+    let tables = &mut spaces[index].1.tables;
+    if reserve_mapping(tables).is_none() {
+        drop(spaces);
+        let _ = crate::vm::free_frame(page);
+        return None;
+    }
+    tables.push(page);
     Some(page.as_u64())
 }
 
-unsafe fn map_owned_page(root: PhysAddr, table: u64, index: usize, vaddr: u64, page: MappedPage, entry: u64) {
+unsafe fn map_owned_page(
+    root: PhysAddr, table: u64, index: usize, vaddr: u64, page: MappedPage, entry: u64,
+) -> Option<()> {
     let address = page.address();
     let old_entry = read_pte(table, index);
-    let previous = ADDRESS_SPACES.lock().get_mut(&root.as_u64()).expect("live user root")
-        .pages.insert((table, index), page);
+    let previous = {
+        let mut spaces = ADDRESS_SPACES.lock();
+        let space = spaces.binary_search_by_key(&root.as_u64(), |(address, _)| *address)
+            .expect("live user root");
+        let pages = &mut spaces[space].1.pages;
+        let slot = (table, index);
+        match pages.binary_search_by_key(&slot, |(slot, _)| *slot) {
+            Ok(index) => Some(core::mem::replace(&mut pages[index].1, page)),
+            Err(index) => {
+                reserve_mapping(pages)?;
+                pages.insert(index, (slot, page));
+                None
+            }
+        }
+    };
     #[cfg(target_arch = "aarch64")]
     if previous.is_some() && old_entry != entry {
         write_pte(table, index, 0);
@@ -446,6 +464,7 @@ unsafe fn map_owned_page(root: PhysAddr, table: u64, index: usize, vaddr: u64, p
     if let Some(previous) = previous.filter(|previous| previous.address() != address) {
         previous.release();
     }
+    Some(())
 }
 
 fn invalidate_user_page(address: u64) {
@@ -489,13 +508,18 @@ unsafe fn owned_user_slot(root: PhysAddr, address: u64) -> Option<(u64, usize)> 
 
 pub(crate) unsafe fn unmap_owned_user_page(root: PhysAddr, address: u64) {
     let Some((table, index)) = owned_user_slot(root, address) else { return };
-    let frame = ADDRESS_SPACES.lock().get_mut(&root.as_u64())
-        .and_then(|mappings| mappings.pages.remove(&(table, index)));
-    if let Some(frame) = frame {
-        write_pte(table, index, 0);
-        invalidate_user_page(address);
-        frame.release();
-    }
+    let frame = {
+        let mut spaces = ADDRESS_SPACES.lock();
+        let Ok(space) = spaces.binary_search_by_key(&root.as_u64(), |(address, _)| *address)
+            else { return };
+        let pages = &mut spaces[space].1.pages;
+        let Ok(slot) = pages.binary_search_by_key(&(table, index), |(slot, _)| *slot)
+            else { return };
+        pages.remove(slot).1
+    };
+    write_pte(table, index, 0);
+    invalidate_user_page(address);
+    frame.release();
 }
 
 pub(crate) fn release_user_root(root: PhysAddr) {
@@ -504,20 +528,20 @@ pub(crate) fn release_user_root(root: PhysAddr) {
     }
     let mappings = {
         let mut spaces = ADDRESS_SPACES.lock();
-        let Some(mappings) = spaces.get_mut(&root.as_u64()) else { return };
+        let Ok(index) = spaces.binary_search_by_key(&root.as_u64(), |(address, _)| *address)
+            else { return };
+        let mappings = &mut spaces[index].1;
         if mappings.references > 1 {
             mappings.references -= 1;
             return;
         }
-        spaces.remove(&root.as_u64())
+        spaces.remove(index).1
     };
-    if let Some(mappings) = mappings {
-        for page in mappings.pages.into_values() {
-            page.release();
-        }
-        for table in mappings.tables {
-            let _ = crate::vm::free_frame(table);
-        }
+    for (_, page) in mappings.pages {
+        page.release();
+    }
+    for table in mappings.tables {
+        let _ = crate::vm::free_frame(table);
     }
     let _ = crate::vm::free_frame(root);
 }
@@ -527,7 +551,9 @@ pub(crate) fn retain_user_root(root: PhysAddr) -> bool {
         return false;
     }
     let mut spaces = ADDRESS_SPACES.lock();
-    let Some(mappings) = spaces.get_mut(&root.as_u64()) else { return false };
+    let Ok(index) = spaces.binary_search_by_key(&root.as_u64(), |(address, _)| *address)
+        else { return false };
+    let mappings = &mut spaces[index].1;
     mappings.references = mappings.references.saturating_add(1);
     true
 }
@@ -536,15 +562,48 @@ pub unsafe fn map_user_page(root: PhysAddr, vaddr: u64, paddr: u64, flags: u64) 
     map_user_frame(root, vaddr, MappedPage::Owned(PhysAddr::new(paddr)), flags)
 }
 
+#[cfg(test)]
+#[test_case]
+fn mapping_metadata_failure_preserves_frames_and_installed_pages() {
+    use core::sync::atomic::Ordering;
+    use crate::syscall::translate_user_paddr;
+
+    let available = crate::vm::free_frames();
+    FAIL_MAPPING_RESERVE.store(true, Ordering::Relaxed);
+    assert!(alloc_user_root().is_none());
+    assert_eq!(crate::vm::free_frames(), available);
+
+    let root = alloc_user_root().unwrap();
+    let mapped = frame_alloc::frame_alloc_zeroed().unwrap();
+    let address = USER_STACK_BASE;
+    let flags = PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX;
+    unsafe { map_user_page(root, address, mapped.as_u64(), flags).unwrap() };
+    let second = frame_alloc::frame_alloc_zeroed().unwrap();
+    FAIL_MAPPING_RESERVE.store(true, Ordering::Relaxed);
+    unsafe {
+        assert!(map_user_page(root, address + PAGESIZE as u64, second.as_u64(), flags).is_none());
+        assert_eq!(translate_user_paddr(root.as_u64(), address), mapped.as_u64());
+        assert_eq!(translate_user_paddr(root.as_u64(), address + PAGESIZE as u64), 0);
+    }
+    let _ = crate::vm::free_frame(second);
+    release_user_root(root);
+    assert_eq!(crate::vm::free_frames(), available);
+}
+
 fn retain_mapped_page(root: PhysAddr, slot: (u64, usize)) -> Option<alloc::sync::Arc<crate::usersegment::Page>> {
     use alloc::sync::Arc;
     use crate::usersegment::Page;
 
     let mut spaces = ADDRESS_SPACES.lock();
-    let mapping = spaces.get_mut(&root.as_u64())?.pages.get_mut(&slot)?;
+    let space = spaces.binary_search_by_key(&root.as_u64(), |(address, _)| *address).ok()?;
+    let pages = &mut spaces[space].1.pages;
+    let index = pages.binary_search_by_key(&slot, |(slot, _)| *slot).ok()?;
+    let mapping = &mut pages[index].1;
     match mapping {
         MappedPage::Owned(address) => {
-            let page = Arc::new(Page { address: *address });
+            let mut page = Arc::<Page>::try_new_uninit().ok()?;
+            Arc::get_mut(&mut page)?.write(Page { address: *address });
+            let page = unsafe { page.assume_init() };
             *mapping = MappedPage::Attached(Arc::clone(&page));
             Some(page)
         }
@@ -672,8 +731,7 @@ unsafe fn map_user_frame(
     };
 
     let leaf_val = page.address().as_u64() | leaf_flags(flags);
-    map_owned_page(pml4, pt_phys, i1, vaddr, page, leaf_val);
-    Some(())
+    map_owned_page(pml4, pt_phys, i1, vaddr, page, leaf_val)
 }
 
 /// Sv39 variant: three table levels (root VA[38:30] → mid VA[29:21] →
@@ -719,8 +777,7 @@ unsafe fn map_user_frame(
     let old = read_pte(leaf_phys, leaf_idx);
     if old & (PTE_PRESENT | SV39_USER) == PTE_PRESENT { return None; }
     let descriptor = ((page.address().as_u64() >> 12) << 10) | leaf_flags(flags);
-    map_owned_page(pml4, leaf_phys, leaf_idx, vaddr, page, descriptor);
-    Some(())
+    map_owned_page(pml4, leaf_phys, leaf_idx, vaddr, page, descriptor)
 }
 
 #[cfg(target_arch = "x86")]
@@ -743,8 +800,7 @@ unsafe fn map_user_frame(root: PhysAddr, vaddr: u64, page: MappedPage, flags: u6
         descriptor & !0xfff
     };
     let index = ((vaddr >> 12) & 0x3ff) as usize;
-    map_owned_page(root, table, index, vaddr, page, paddr | leaf_flags(flags));
-    Some(())
+    map_owned_page(root, table, index, vaddr, page, paddr | leaf_flags(flags))
 }
 
 #[cfg(target_arch = "x86")]

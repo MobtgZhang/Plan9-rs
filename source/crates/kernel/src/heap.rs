@@ -1,6 +1,6 @@
 //! Kernel heap allocator.
 //!
-//! First-fit free-list allocator over a pre-mapped 32 MiB boot region.
+//! First-fit free-list allocator over a region reserved from the boot memory map.
 //! Free blocks are kept in a singly-linked list sorted by address; on
 //! `dealloc` the block is re-inserted in sorted position and coalesced
 //! with its neighbours, so repeated alloc/free churn (glyph caches, cpio
@@ -72,8 +72,10 @@ pub fn stats() -> HeapStats {
 /// (already mapped by the boot page tables) that the allocator can use.
 ///
 /// # Safety
-/// Must be called exactly once after paging is enabled. The region must
-/// be at least one page, page-aligned, and not overlap the kernel image.
+/// Initialize the bootstrap slab after paging is enabled, then replace it
+/// with the main heap before publishing the frame allocator. The main
+/// range must be page-aligned, at least one page and disjoint from live data.
+/// Bootstrap allocations remain readable until their owners drop them.
 pub unsafe fn heap_init(start: VirtAddr, end: VirtAddr) {
     let heap_addr = start.as_u64() as usize;
     let heap_end  = end.as_u64()  as usize;
@@ -95,8 +97,7 @@ pub unsafe fn heap_init(start: VirtAddr, end: VirtAddr) {
     crate::serial::put_bytes(b"[heap_init] DONE\n");
 }
 
-/// Static 64 KiB heap slab placed in .bss. Used as a bootstrap heap while
-/// the frame allocator itself is being initialised.
+/// Static 64 KiB slab used to assemble the initial RAM ranges.
 pub const STATIC_HEAP_SIZE: usize = 0x10000;
 
 /// Page-aligned wrapper so the bootstrap slab starts on a 4 KiB boundary.
@@ -110,39 +111,6 @@ pub struct StaticHeap {
 pub static mut STATIC_HEAP: StaticHeap = StaticHeap {
     bytes: [0; STATIC_HEAP_SIZE],
 };
-
-/// Virtual/physical region reserved for the main boot heap. It lies above
-/// the kernel image, inside the identity-mapped boot window, and is marked
-/// reserved in the frame allocator before any frames are handed out.
-///
-/// On x86_64 QEMU RAM starts at physical 0, so 16 MiB is ordinary RAM.
-/// On aarch64 virt the RAM base is 0x4000_0000 — the low 1 GiB is the
-/// MMIO window and holds no usable memory — so the boot heap lives at
-/// RAM+32 MiB.  On riscv64 virt the RAM base is 0x8000_0000 (everything
-/// below it is MMIO), so the heap is at RAM+32 MiB as well.  The
-/// loongarch64 virt kernel is linked at 0x20_0000 with RAM from address
-/// 0, so 16 MiB is ordinary RAM there.
-#[cfg(target_arch = "aarch64")]
-pub const BOOT_HEAP_START: u64 = 0x4200_0000; // RAM base + 32 MiB
-#[cfg(target_arch = "riscv64")]
-pub const BOOT_HEAP_START: u64 = 0x8200_0000; // RAM base + 32 MiB
-#[cfg(any(target_arch = "mips64", target_arch = "powerpc64", target_arch = "sparc64"))]
-pub const BOOT_HEAP_START: u64 = 0x0400_0000;
-#[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
-pub const BOOT_HEAP_START: u64 = 0x0100_0000; // 16 MiB
-
-#[cfg(target_arch = "x86")]
-extern "C" {
-    static _boot_heap_start: u8;
-    static _boot_heap_end: u8;
-}
-
-pub fn boot_heap_range() -> (u64, u64) {
-    #[cfg(target_arch = "x86")]
-    return ((&raw const _boot_heap_start) as u64, (&raw const _boot_heap_end) as u64);
-    #[cfg(not(target_arch = "x86"))]
-    return (BOOT_HEAP_START, BOOT_HEAP_START + 0x0200_0000);
-}
 
 #[inline]
 unsafe fn read_word(addr: usize) -> usize {
@@ -201,7 +169,9 @@ unsafe impl GlobalAlloc for KernelHeap {
             let hdr = payload - HDR;
             let front = hdr - cur; // 0 or >= HDR (see note below)
             let alloc_span = HDR + size;
-            let alloc_end = hdr + alloc_span;
+            let Some(alloc_end) = hdr.checked_add(alloc_span) else {
+                return core::ptr::null_mut();
+            };
 
             // `front` is a multiple of HDR: `cur` is HDR-aligned, and for
             // `align` a power of two >= 8, align_up(cur + HDR, align) - HDR

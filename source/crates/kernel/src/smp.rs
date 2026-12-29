@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(target_arch = "x86_64")]
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
 #[cfg(target_arch = "x86_64")]
-use crate::{frame_alloc, plan9_arch::hal::{idt, mmu, paging::PAGESIZE}};
+use crate::plan9_arch::hal::{idt, mmu, paging::PAGESIZE};
 
 #[cfg(target_arch = "x86_64")]
 static LAPIC_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -512,9 +512,6 @@ pub fn init_aps() {
             crate::plan9_arch::hal::smp::AP_TRAMPOLINE.len(),
         );
     }
-
-    // Reserve the trampoline page so the frame allocator never hands it out.
-    frame_alloc::reserve_range_pub(AP_TRAMPOLINE, AP_TRAMPOLINE + PAGESIZE as u64);
 
     // BSP LAPIC id (MSR-free: read the LAPIC ID register directly).
     let bsp_id = (lapic_read(0x20) >> 24) as u8;
