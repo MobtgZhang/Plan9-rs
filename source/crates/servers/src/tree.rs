@@ -11,6 +11,9 @@
 
 extern crate alloc;
 
+pub mod snapshot;
+pub mod ext4;
+
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;

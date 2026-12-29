@@ -81,6 +81,39 @@ fn directory_stat_wire_layout_and_remove_on_close() {
     assert!(matches!(walk(&mut connection, 4, &["temp"]), P9Msg::RError { tag: 2, .. }));
 }
 
+#[test]
+fn private_transport_keeps_the_service_identity_across_attaches() {
+    let tree = Tree::new("service", "service", 0o755, None);
+    tree.create(&tree.root(), "owned", "service", 0o600).unwrap();
+    tree.create(&tree.root(), "administrator", "root", 0o600).unwrap();
+    let config = P9ServerConfig { default_user: "service".into(), fixed_user: true,
+        ..P9ServerConfig::default() };
+    for _ in 0..2 {
+        let server = P9ServerImpl::with_tree(config.clone(), tree.clone());
+        let mut connection = P9Connection::with_server(server);
+        assert!(matches!(exchange(&mut connection, P9Msg::TVersion {
+            tag: u16::MAX, msize: 512, version: "9P2000".into(),
+        }), P9Msg::RVersion { .. }));
+        for (index, user) in ["glenda", "service", "root", ""].into_iter().enumerate() {
+            let root = 3 * index as u32 + 1;
+            assert!(matches!(exchange(&mut connection, P9Msg::TAttach {
+                tag: 1, fid: root, afid: u32::MAX, uname: user.into(), aname: "".into(),
+            }), P9Msg::RAttach { .. }));
+            for (name, fid) in [("owned", root + 1), ("administrator", root + 2)] {
+                assert!(matches!(exchange(&mut connection, P9Msg::TWalk {
+                    tag: 2, fid: root, new_fid: fid, names: vec![name.into()],
+                }), P9Msg::RWalk { qids, .. } if qids.len() == 1));
+                let response = exchange(&mut connection, P9Msg::TOpen { tag: 3, fid, mode: 2 });
+                if name == "owned" {
+                    assert!(matches!(response, P9Msg::ROpen { .. }));
+                } else {
+                    assert!(matches!(response, P9Msg::RError { ename, .. } if ename == "permission denied"));
+                }
+            }
+        }
+    }
+}
+
 struct ShortTransport {
     input: Vec<u8>,
     read_offset: usize,

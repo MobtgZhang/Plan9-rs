@@ -616,6 +616,14 @@ pub fn run_server<T: P9Transport>(transport: &mut T, max_msize: u32) -> Result<(
 
 /// Serve a configured connection until the transport reaches EOF.
 pub fn run_connection<T: P9Transport>(transport: &mut T, mut connection: P9Connection) -> Result<(), ServerError> {
+    run_connection_with(transport, &mut connection, P9ServerImpl::handle_message)
+}
+
+pub fn run_connection_with<T: P9Transport>(
+    transport: &mut T,
+    connection: &mut P9Connection,
+    mut handle: impl FnMut(&mut P9ServerImpl, P9Msg) -> Result<P9Msg, ServerError>,
+) -> Result<(), ServerError> {
     loop {
         let mut header = [0; 4];
         let first = transport.read(&mut header)?;
@@ -630,7 +638,7 @@ pub fn run_connection<T: P9Transport>(transport: &mut T, mut connection: P9Conne
         let mut frame = vec![0; size as usize];
         frame[..4].copy_from_slice(&header);
         read_exact(transport, &mut frame[4..])?;
-        let response = connection.handle_data(&frame)?;
+        let response = connection.handle_data_with(&frame, &mut handle)?;
         let mut remaining = response.as_slice();
         while !remaining.is_empty() {
             let count = transport.write(remaining)?;
