@@ -130,7 +130,8 @@ fn bounds(line: &str) -> Result<(u64, u64)> {
 
 fn capture(output: i64, pid: u64) -> Result<()> {
     let status = open_proc(pid, "status").ok_or("cannot open process status")?;
-    let mut scratch = [0; 1024];
+    // POWER64 exposes a 1056-byte floating-point register image.
+    let mut scratch = [0; 2048];
     let state = |status: &[u8]| match status.get(56..67) {
         Some(b"Broken     ") => Ok(true),
         Some(b"Stop       ") => Ok(false),

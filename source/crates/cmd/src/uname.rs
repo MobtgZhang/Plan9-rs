@@ -16,6 +16,8 @@ pub const KERNEL_ARCH: &str = "x86";
 pub const KERNEL_ARCH: &str = "sparc64";
 #[cfg(target_arch = "powerpc64")]
 pub const KERNEL_ARCH: &str = "power64";
+#[cfg(target_arch = "powerpc")]
+pub const KERNEL_ARCH: &str = "ppc32";
 #[cfg(target_arch = "x86_64")]
 pub const KERNEL_ARCH: &str = "x86_64";
 

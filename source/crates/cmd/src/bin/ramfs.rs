@@ -18,6 +18,9 @@ const MAX_FIDS: usize = 48;
 const MAX_NAME: usize = 120;
 const MAX_FILE_SIZE: usize = 32 * 1024;
 const ORCLOSE: u32 = 0x40;
+const MAX_DEPENDENCIES: usize = 8;
+const DEPENDENCY_POLL_MS: u64 = 250;
+const USAGE: &str = "usage: ramfs [-p] [-u account] [-d /srv/dependency] /srv/name mountpoint backing-file | ramfs -s backing-file";
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static SUPERVISED_PIPE: AtomicI32 = AtomicI32::new(-1);
@@ -42,23 +45,68 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
 }
 
 fn run(argc: usize, argv: *const *const u8) -> Result<(), &'static str> {
-    let first = arg(argc, argv, 1);
-    if argc == 3 && first == Some("-s") {
+    if argc == 3 && arg(argc, argv, 1) == Some("-s") {
         let backing = persistent::Backing::open(unsafe { *argv.add(2) })?;
         return serve(&backing);
     }
-    let service_index = if first == Some("-p") { 2 } else { 1 };
-    if argc != service_index + 3 || !arg(argc, argv, service_index).is_some_and(|path| {
-        path.strip_prefix("/srv/")
-            .is_some_and(|name| !name.is_empty() && !name.contains('/'))
-    }) {
-        return Err("usage: ramfs [-p] /srv/name mountpoint backing-file | ramfs -s backing-file");
+    let mut paths = [ptr::null(); MAX_DEPENDENCIES];
+    let mut count = 0;
+    let mut account = None;
+    let mut index = 1;
+    if arg(argc, argv, index) == Some("-p") {
+        index += 1;
     }
-    let (service, target, file) = unsafe {
-        (*argv.add(service_index), *argv.add(service_index + 1), *argv.add(service_index + 2))
-    };
+    while let Some(option @ ("-d" | "-u")) = arg(argc, argv, index) {
+        let value = arg(argc, argv, index + 1).ok_or(USAGE)?;
+        let raw = unsafe { *argv.add(index + 1) };
+        match option {
+            "-d" if count < paths.len() && service_path(value) => {
+                paths[count] = raw;
+                count += 1;
+            }
+            "-u" if account.is_none() && !value.is_empty() => account = Some(raw),
+            _ => return Err(USAGE),
+        }
+        index += 2;
+    }
+    if argc != index + 3 || !arg(argc, argv, index).is_some_and(service_path) {
+        return Err(USAGE);
+    }
+    let (service, target, file) = unsafe { (*argv.add(index), *argv.add(index + 1), *argv.add(index + 2)) };
+    let dependencies = &paths[..count];
+    let service_name = unsafe { core::ffi::CStr::from_ptr(service.cast()) };
+    if dependencies.iter().any(|path| unsafe { core::ffi::CStr::from_ptr(path.cast()) } == service_name) {
+        return Err("a service cannot depend on itself");
+    }
+    if let Some(account) = account {
+        if syscall::login(account, ptr::null()) < 0 {
+            return Err("cannot assume service account");
+        }
+    }
     let backing = persistent::Backing::open(file)?;
-    supervise(service, target, backing)
+    supervise(service, target, backing, dependencies)
+}
+
+fn service_path(path: &str) -> bool {
+    path.strip_prefix("/srv/")
+        .is_some_and(|name| !matches!(name, "" | "." | "..") && !name.contains('/'))
+}
+
+fn service_generation(path: *const u8) -> Option<u64> {
+    let read_generation = || {
+        let mut record = [0; 384];
+        let size = syscall::stat(path, record.as_mut_ptr(), record.len());
+        (size >= 43 && record[2..4] == (b's' as u16).to_le_bytes())
+            .then(|| u64::from_le_bytes(record[13..21].try_into().unwrap()))
+    };
+    let generation = read_generation()?;
+    // A reserved name is listed in /srv before it has a ready transport.
+    let fd = syscall::open(path, syscall::ORDWR);
+    if fd < 0 {
+        return None;
+    }
+    syscall::close(fd);
+    (read_generation()? == generation).then_some(generation)
 }
 
 fn start_server(backing: &persistent::Backing) -> Result<(i64, i64), &'static str> {
@@ -91,50 +139,101 @@ fn start_server(backing: &persistent::Backing) -> Result<(i64, i64), &'static st
 }
 
 extern "C" fn stop_supervisor(_registers: *mut u8, message: *const u8) {
-    if unsafe { core::slice::from_raw_parts(message, 10) } != b"interrupt\0" {
-        syscall::noted(1);
-        return;
-    }
-    STOP.store(true, Ordering::Relaxed);
-    let fd = SUPERVISED_PIPE.load(Ordering::Relaxed);
-    if fd >= 0 {
-        syscall::pipe_shutdown_write(i64::from(fd));
+    let message = unsafe { core::ffi::CStr::from_ptr(message.cast()) };
+    match message.to_bytes() {
+        b"interrupt" => {
+            STOP.store(true, Ordering::Relaxed);
+            let fd = SUPERVISED_PIPE.load(Ordering::Relaxed);
+            if fd >= 0 {
+                syscall::pipe_shutdown_write(i64::from(fd));
+            }
+        }
+        b"alarm" => {}
+        _ => {
+            syscall::noted(1);
+            return;
+        }
     }
     syscall::noted(0);
 }
 
 fn supervise(
-    service: *const u8, target: *const u8, backing: persistent::Backing,
+    service: *const u8, target: *const u8, backing: persistent::Backing, dependencies: &[*const u8],
 ) -> Result<(), &'static str> {
     if syscall::rfork(syscall::RFNOTEG) < 0 || syscall::notify(Some(stop_supervisor)) < 0 {
         return Err("cannot install supervisor note handler");
     }
     let mut retry_ms = 250;
+    let mut generations = [0; MAX_DEPENDENCIES];
     while !STOP.load(Ordering::Relaxed) {
+        let dependencies_ready = dependencies.iter().zip(&mut generations).all(|(&path, generation)| {
+            let Some(current) = service_generation(path) else { return false };
+            *generation = current;
+            true
+        });
+        if !dependencies_ready {
+            syscall::sleep_ms(DEPENDENCY_POLL_MS);
+            continue;
+        }
+        let same_dependencies = || dependencies.iter().zip(&generations)
+            .all(|(&path, &generation)| service_generation(path) == Some(generation));
         let started = syscall::time(1);
         if let Ok((pid, client)) = start_server(&backing) {
             SUPERVISED_PIPE.store(client as i32, Ordering::Relaxed);
-            let publication = syscall::create3(service, syscall::OWRITE | ORCLOSE, 0o600);
+            let mut publication = syscall::create3(service, syscall::OWRITE | syscall::OEXCL | ORCLOSE, 0o600);
             let mut number = [0; 24];
             let text = cmd::itoa(client, &mut number).as_bytes();
-            let ready = !STOP.load(Ordering::Relaxed)
-                && publication >= 0
-                && syscall::write(publication, text.as_ptr(), text.len()) == text.len() as i64
+            let mut source = [0u8; 28];
+            source[..3].copy_from_slice(b"#d/");
+            source[3..3 + text.len()].copy_from_slice(text);
+            // Reserve the name first. An open can obtain the published pipe
+            // only after the worker has completed 9P version and attach.
+            let mounted = publication >= 0 && !STOP.load(Ordering::Relaxed)
                 && syscall::mount(client, -1, target, syscall::MCREATE, ptr::null()) == 0;
+            let ready = mounted && !STOP.load(Ordering::Relaxed) && same_dependencies()
+                && syscall::write(publication, text.as_ptr(), text.len()) == text.len() as i64;
             if ready {
                 cmd::outln(cmd::itoa(pid, &mut number));
             } else {
                 syscall::pipe_shutdown_write(client);
                 syscall::write_all(2, b"ramfs: service generation failed to start\n");
             }
-            while syscall::wait(pid as i32) == syscall::EINTR {}
-            SUPERVISED_PIPE.store(-1, Ordering::Relaxed);
-            if ready {
-                // Match this generation by the published transport's open ID.
-                syscall::unmount(service, target);
+            if ready && !dependencies.is_empty() {
+                loop {
+                    syscall::alarm(DEPENDENCY_POLL_MS);
+                    let status = syscall::wait(pid as i32);
+                    syscall::alarm(0);
+                    if status != syscall::EINTR {
+                        break;
+                    }
+                    if STOP.load(Ordering::Relaxed) || !same_dependencies() {
+                        // Revoke discoverability before draining the worker.
+                        syscall::close(publication);
+                        publication = -1;
+                        syscall::pipe_shutdown_write(client);
+                        while syscall::wait(pid as i32) == syscall::EINTR {}
+                        break;
+                    }
+                }
+            } else {
+                while syscall::wait(pid as i32) == syscall::EINTR {}
             }
+            SUPERVISED_PIPE.store(-1, Ordering::Relaxed);
             if publication >= 0 {
                 syscall::close(publication);
+            }
+            if mounted {
+                // Use the original transport even if the name was removed or
+                // reused, so cleanup cannot detach another worker's mount.
+                loop {
+                    match syscall::unmount(source.as_ptr(), target) {
+                        0 | syscall::ENOENT => break,
+                        syscall::EINTR | syscall::ENOMEM => {
+                            syscall::sleep_ms(DEPENDENCY_POLL_MS);
+                        }
+                        _ => return Err("cannot detach service generation"),
+                    }
+                }
             }
             syscall::close(client);
         } else {

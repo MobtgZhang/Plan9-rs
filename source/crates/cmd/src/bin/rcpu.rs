@@ -7,7 +7,7 @@ use alloc::{format, string::String, vec};
 use cmd::{arg, syscall};
 use core::fmt::Write;
 use core::ptr;
-use core::sync::atomic::{AtomicI64, Ordering};
+use core::sync::atomic::{AtomicI32, Ordering};
 use linked_list_allocator::LockedHeap;
 
 const USAGE: &str = "usage: rcpu [-u user] [-k keypattern] [-P patternfile] [-p] [-t seconds] [-h host] [-c command [args...]]";
@@ -46,7 +46,7 @@ if(! ~ $#noteproc 0)
 #[global_allocator]
 static ALLOCATOR: LockedHeap = LockedHeap::empty();
 static mut HEAP: [u8; 128 * 1024] = [0; 128 * 1024];
-static NOTE_FD: AtomicI64 = AtomicI64::new(-1);
+static NOTE_FD: AtomicI32 = AtomicI32::new(-1);
 
 #[no_mangle]
 pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
@@ -185,7 +185,7 @@ fn client(pattern: Option<&str>) -> Result<String, &'static str> {
     }
     syscall::close(0);
     syscall::close(1);
-    NOTE_FD.store(note, Ordering::Relaxed);
+    NOTE_FD.store(note as i32, Ordering::Relaxed);
     syscall::notify(Some(forward_note));
     let mut status = [0; 256];
     loop {
@@ -209,7 +209,7 @@ extern "C" fn forward_note(_registers: *mut u8, message: *const u8) {
             .enumerate()
             .all(|(index, byte)| unsafe { message.add(index).read() } == *byte)
         {
-            let fd = NOTE_FD.load(Ordering::Relaxed);
+            let fd = i64::from(NOTE_FD.load(Ordering::Relaxed));
             syscall::write(fd, note.as_ptr(), note.len() - 1);
             syscall::noted(0);
             return;

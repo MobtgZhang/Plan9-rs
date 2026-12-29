@@ -229,11 +229,19 @@ pub fn copy_fd(src: i64, dst: i64) -> i64 {
     let mut buf = [0u8; 1024];
     loop {
         let n = syscall::read(src, buf.as_mut_ptr(), buf.len());
-        if n <= 0 {
+        if n < 0 {
+            return -1;
+        }
+        if n == 0 {
             break;
         }
-        if syscall::write(dst, buf.as_ptr(), n as usize) < 0 {
-            return -1;
+        let mut pending = &buf[..n as usize];
+        while !pending.is_empty() {
+            let written = syscall::write(dst, pending.as_ptr(), pending.len());
+            if written <= 0 {
+                return -1;
+            }
+            pending = &pending[written as usize..];
         }
         total += n;
     }
@@ -251,10 +259,9 @@ pub fn copy_path(src: &str, dst: &str) -> bool {
         syscall::close(fd1);
         return false;
     }
-    copy_fd(fd1, fd2);
+    let copied = copy_fd(fd1, fd2) >= 0;
     syscall::close(fd1);
-    syscall::close(fd2);
-    true
+    syscall::close(fd2) >= 0 && copied
 }
 
 /// Directory listing: read the newline-separated name stream into a
