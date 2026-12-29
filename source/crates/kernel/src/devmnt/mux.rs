@@ -3,7 +3,14 @@ use alloc::{collections::{BTreeMap, VecDeque}, vec::Vec};
 use crate::dev::Error;
 use crate::netstack::{self, Protocol};
 
-use super::{NOTAG, RERROR, RFLUSH, TCLUNK, TFLUSH, TREMOVE, TVERSION, Transport, reply_result};
+use super::budget::Charge;
+use super::{MSIZE, NOTAG, RERROR, RFLUSH, TCLUNK, TFLUSH, TREMOVE, TVERSION, Transport, reply_result};
+
+const MAX_REQUESTS: usize = 64;
+const MAX_CLEANUP: usize = 64;
+const MAX_DATA_BYTES: usize = 256 * 1024;
+const CONTROL_BYTES: usize = MAX_CLEANUP * 11 + (MAX_REQUESTS + MAX_CLEANUP) * 9;
+const MAX_QUEUED_BYTES: usize = MAX_DATA_BYTES + CONTROL_BYTES;
 
 pub(super) enum Stream<'a> {
     Tcp(u32),
@@ -37,6 +44,7 @@ fn pipe_result(result: crate::proc::Result<usize>) -> Result<Option<usize>, Erro
 struct Frame {
     bytes: Vec<u8>,
     written: usize,
+    _charge: Option<Charge>,
 }
 
 struct Request {
@@ -46,6 +54,7 @@ struct Request {
     abandoned: bool,
     cleanup_fid: Option<u32>,
     deadline: u64,
+    reply_charge: Option<Charge>,
 }
 
 impl Request {
@@ -61,11 +70,24 @@ pub(super) struct Mux {
     requests: BTreeMap<u16, Request>,
     flushes: BTreeMap<u16, u16>,
     outgoing: VecDeque<Frame>,
+    queued_bytes: usize,
     incoming: Vec<u8>,
     received: usize,
+    transport: Option<Charge>,
 }
 
 impl Mux {
+    pub(super) fn start(&mut self, uid: u32, version: &[u8]) -> Result<(), Error> {
+        // Charge the first negotiator for this open file description for its
+        // lifetime, including operations through inherited or published fds.
+        self.transport = Some(Charge::transport(uid, MSIZE as usize + CONTROL_BYTES)?);
+        if let Err(error) = self.submit(TVERSION, version, MSIZE) {
+            self.transport = None;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn tag(&mut self) -> Result<u16, Error> {
         for _ in 0..NOTAG {
             let tag = self.next_tag;
@@ -77,14 +99,27 @@ impl Mux {
         Err(Error::Enomem)
     }
 
-    fn send(&mut self, kind: u8, tag: u16, body: &[u8]) {
-        let size = (7 + body.len()) as u32;
-        let mut bytes = Vec::with_capacity(size as usize);
-        bytes.extend_from_slice(&size.to_le_bytes());
+    fn send(&mut self, kind: u8, tag: u16, body: &[u8], control: bool) -> Result<(), Error> {
+        let size = 7 + body.len();
+        let limit = if control { MAX_QUEUED_BYTES } else { MAX_DATA_BYTES };
+        if size > limit.saturating_sub(self.queued_bytes) {
+            return Err(Error::Eagain);
+        }
+        // A transport reserves enough space for flush and cleanup traffic
+        // independently of the ordinary traffic allowance.
+        let charge = if control { None } else {
+            Some(self.transport.as_ref().ok_or(Error::Eio)?.frame(size)?)
+        };
+        self.outgoing.try_reserve(1).map_err(|_| Error::Enomem)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_| Error::Enomem)?;
+        bytes.extend_from_slice(&(size as u32).to_le_bytes());
         bytes.push(kind);
         bytes.extend_from_slice(&tag.to_le_bytes());
         bytes.extend_from_slice(body);
-        self.outgoing.push_back(Frame { bytes, written: 0 });
+        self.outgoing.push_back(Frame { bytes, written: 0, _charge: charge });
+        self.queued_bytes += size;
+        Ok(())
     }
 
     pub(super) fn submit(&mut self, kind: u8, body: &[u8], msize: u32) -> Result<u16, Error> {
@@ -95,21 +130,35 @@ impl Mux {
         if self.broken {
             return Err(Error::Eio);
         }
-        if body.len() > msize as usize - 7 {
+        if msize < 7 || body.len() > msize as usize - 7 {
             return Err(Error::Einval);
+        }
+        let limit = if abandoned { MAX_REQUESTS + MAX_CLEANUP } else { MAX_REQUESTS };
+        if self.requests.len() >= limit {
+            return Err(Error::Eagain);
         }
         let tag = if kind == TVERSION { NOTAG } else { self.tag()? };
         if self.requests.contains_key(&tag) {
             return Err(Error::Eagain);
         }
+        let reply_charge = if abandoned { None } else {
+            Some(self.transport.as_ref().ok_or(Error::Eio)?.request(msize as usize)?)
+        };
+        self.send(kind, tag, body, abandoned)?;
         self.requests.insert(tag, Request { kind, result: None, flush: None, abandoned, cleanup_fid: None,
-            deadline: netstack::now().saturating_add(netstack::IO_TIMEOUT) });
-        self.send(kind, tag, body);
+            deadline: netstack::now().saturating_add(netstack::IO_TIMEOUT), reply_charge });
         Ok(tag)
     }
 
     pub(super) fn submit_background(&mut self, kind: u8, body: &[u8], msize: u32) -> bool {
-        self.submit_request(kind, body, msize, true).is_ok()
+        if self.submit_request(kind, body, msize, true).is_ok() {
+            true
+        } else {
+            // A remote fid may still be live. End this session when cleanup
+            // cannot be queued, so later callers cannot use its stale state.
+            self.fail();
+            false
+        }
     }
 
     pub(super) fn has_background(&self) -> bool {
@@ -124,12 +173,15 @@ impl Mux {
             self.fail();
             return;
         };
+        if self.send(TFLUSH, flush, &tag.to_le_bytes(), true).is_err() {
+            self.fail();
+            return;
+        }
         if let Some(request) = self.requests.get_mut(&tag) {
             request.flush = Some(flush);
             request.deadline = netstack::now().saturating_add(netstack::IO_TIMEOUT);
         }
         self.flushes.insert(flush, tag);
-        self.send(TFLUSH, flush, &tag.to_le_bytes());
     }
 
     pub(super) fn abandon(&mut self, tag: u16) {
@@ -151,9 +203,7 @@ impl Mux {
     }
 
     fn clunk(&mut self, fid: u32, msize: u32) {
-        if !self.submit_background(TCLUNK, &fid.to_le_bytes(), msize) {
-            self.fail();
-        }
+        self.submit_background(TCLUNK, &fid.to_le_bytes(), msize);
     }
 
     pub(super) fn detach(&mut self, tag: u16) {
@@ -179,11 +229,14 @@ impl Mux {
     fn fail(&mut self) {
         self.broken = true;
         self.outgoing.clear();
-        self.incoming.clear();
+        self.queued_bytes = 0;
+        self.incoming = Vec::new();
+        self.received = 0;
         self.flushes.clear();
         self.requests.retain(|_, request| {
             if request.result.is_none() {
                 request.result = Some(Err(Error::Eio));
+                request.reply_charge = None;
             }
             request.flush = None;
             !request.abandoned
@@ -219,7 +272,10 @@ impl Mux {
             if request.abandoned && request.flush.is_none() {
                 self.requests.remove(&tag);
             } else {
-                request.result = Some(reply_result(request.kind, kind, body.to_vec()));
+                let mut reply = Vec::new();
+                reply.try_reserve_exact(body.len()).map_err(|_| Error::Enomem)?;
+                reply.extend_from_slice(body);
+                request.result = Some(reply_result(request.kind, kind, reply));
             }
         }
         self.incoming.clear();
@@ -249,11 +305,13 @@ impl Mux {
             }
             frame.written += count;
             if frame.written == frame.bytes.len() {
+                self.queued_bytes -= frame.bytes.len();
                 self.outgoing.pop_front();
             }
         }
         for _ in 0..8 {
             if self.incoming.is_empty() {
+                self.incoming.try_reserve_exact(7).map_err(|_| Error::Enomem)?;
                 self.incoming.resize(7, 0);
             }
             let pending = &mut self.incoming[self.received..];
@@ -270,10 +328,83 @@ impl Mux {
                 if size as usize == self.received {
                     self.receive(msize)?;
                 } else {
+                    self.incoming.try_reserve_exact(size as usize - self.received).map_err(|_| Error::Enomem)?;
                     self.incoming.resize(size as usize, 0);
                 }
             }
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+fn test_mux(uid: u32) -> Mux {
+    let transport = Charge::transport(uid, MSIZE as usize + CONTROL_BYTES).unwrap();
+    Mux { transport: Some(transport), ..Mux::default() }
+}
+
+#[cfg(test)]
+#[test_case]
+fn mux_reserves_cleanup_at_capacity_and_reclaims_on_failure() {
+    let mut mux = test_mux(1000);
+    let first = mux.submit(super::TREAD, &[], super::MSIZE).unwrap();
+    for _ in 1..MAX_REQUESTS {
+        mux.submit(super::TREAD, &[], super::MSIZE).unwrap();
+    }
+    assert!(matches!(mux.submit(super::TREAD, &[], super::MSIZE), Err(Error::Eagain)));
+    assert!(mux.submit_background(TCLUNK, &0u32.to_le_bytes(), super::MSIZE));
+    mux.interrupt(first);
+    assert_eq!(mux.flushes.len(), 1);
+    assert_eq!(mux.queued_bytes, 7 * MAX_REQUESTS + 11 + 9);
+
+    mux.fail();
+    assert!(!mux.has_background());
+    assert!(mux.flushes.is_empty() && mux.outgoing.is_empty());
+    assert_eq!(mux.queued_bytes, 0);
+    assert!(matches!(mux.take(first), Some(Err(Error::Eio))));
+    assert_eq!(mux.requests.len(), MAX_REQUESTS - 1);
+
+    let mut mux = test_mux(1000);
+    assert!(matches!(mux.submit(super::TREAD, &[], 6), Err(Error::Einval)));
+    let body = alloc::vec![0; 8192];
+    for _ in 0..MAX_DATA_BYTES / (body.len() + 7) {
+        mux.submit(super::TWRITE, &body, super::MSIZE).unwrap();
+    }
+    assert!(matches!(mux.submit(super::TWRITE, &body, super::MSIZE), Err(Error::Eagain)));
+}
+
+#[cfg(test)]
+#[test_case]
+fn mux_shares_budget_across_connections_and_reclaims_after_disconnect() {
+    let mut first = test_mux(1000);
+    let mut second = test_mux(1000);
+    let mut other = test_mux(1001);
+    let mut count = 0;
+    while first.submit(super::TREAD, &[], MSIZE).is_ok() {
+        count += 1;
+    }
+    assert_eq!(count, MAX_REQUESTS);
+    while second.submit(super::TREAD, &[], MSIZE).is_ok() {
+        count += 1;
+    }
+    assert!(count > MAX_REQUESTS && count < 2 * MAX_REQUESTS);
+    assert!(matches!(second.submit(super::TREAD, &[], MSIZE), Err(Error::Eagain)));
+    assert!(other.submit(super::TREAD, &[], MSIZE).is_ok());
+    assert!(second.submit_background(TCLUNK, &0u32.to_le_bytes(), MSIZE));
+    first.fail();
+    assert!(second.submit(super::TREAD, &[], MSIZE).is_ok());
+}
+
+#[cfg(test)]
+#[test_case]
+fn mux_limits_open_transports_per_owner() {
+    let mut mounts = Vec::new();
+    for _ in 0..16 {
+        mounts.push(test_mux(1000));
+    }
+    let mut next = Mux::default();
+    assert!(matches!(next.start(1000, &[]), Err(Error::Eagain)));
+    assert!(test_mux(1001).transport.is_some());
+    mounts.pop();
+    assert!(next.start(1000, &[]).is_ok());
 }

@@ -6,6 +6,7 @@ use crate::plan9_common::sync::Spinlock;
 
 mod mux;
 mod cache;
+mod budget;
 
 use cache::{CacheKey, CacheMutation, ReadCache};
 
@@ -70,7 +71,7 @@ impl MountState {
         self.multiplexed.load(Ordering::Acquire)
     }
 
-    fn negotiate_mux(&self, stream: mux::Stream<'_>, offer: VersionOffer<'_>) -> Result<Option<u32>, Error> {
+    fn negotiate_mux(&self, stream: mux::Stream<'_>, offer: VersionOffer<'_>, uid: u32) -> Result<Option<u32>, Error> {
         let mut version = self.version.lock();
         let mut mux = self.mux.lock();
         let offered_size = match &*version {
@@ -78,7 +79,7 @@ impl MountState {
             Version::Failed(error) => return Err(error.clone()),
             Version::Pending(msize) => *msize,
             Version::New => {
-                mux.submit(TVERSION, &offer.request()?, MSIZE)?;
+                mux.start(uid, &offer.request()?)?;
                 self.multiplexed.store(true, Ordering::Release);
                 *version = Version::Pending(offer.msize);
                 offer.msize
@@ -1666,7 +1667,7 @@ impl PendingVersion {
                 return self.finish(proc);
             }
         };
-        if self.state.negotiate_mux(stream, offer)?.is_none() {
+        if self.state.negotiate_mux(stream, offer, proc.uid)?.is_none() {
             return Ok(None);
         }
         self.finish(proc)
@@ -1776,13 +1777,13 @@ impl PendingConnect {
         })))
     }
 
-    fn negotiate(&mut self) -> Result<Option<u32>, Error> {
+    fn negotiate(&mut self, uid: u32) -> Result<Option<u32>, Error> {
         let stream = match self.stream {
             StreamType::Tcp(id) => mux::Stream::Tcp(id),
             StreamType::Pipe => mux::Stream::Pipe(self.file.as_mut().ok_or(Error::Ebadfd)?.as_mut()),
             StreamType::Serial => return Err(Error::Enotsup),
         };
-        self.state.negotiate_mux(stream, VersionOffer::DEFAULT)
+        self.state.negotiate_mux(stream, VersionOffer::DEFAULT, uid)
     }
 
     fn progress(&mut self, proc: &crate::proc::Proc) -> crate::syscall::Result<Option<usize>> {
@@ -1791,7 +1792,7 @@ impl PendingConnect {
             if interrupted {
                 return Err(crate::syscall::Error::Eintr);
             }
-            let Some(msize) = self.negotiate()? else { return Ok(None) };
+            let Some(msize) = self.negotiate(proc.uid)? else { return Ok(None) };
             let session = Arc::new(Session {
                 file: Spinlock::new(self.file.take().ok_or(Error::Ebadfd)?), state: self.state.clone(),
                 msize, open_id: self.open_id, stream: self.stream,

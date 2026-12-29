@@ -23,6 +23,7 @@ use smoltcp::{
 use crate::{dev::Error, esp, netdrv::Link, netmux::Filter, rudp};
 
 const MAX_CONVERSATIONS: usize = 64;
+const MAX_USER_CONVERSATIONS: usize = 16;
 const TCP_BUFFER: usize = 8192;
 const PACKET_BUFFER: usize = 4096;
 const PACKET_SLOTS: usize = 8;
@@ -71,6 +72,7 @@ pub fn init() {
         ethernet,
         local,
         conversations: Vec::new(),
+        conversations_refused: 0,
         next_id: 0,
         next_port: 49152 + (plan9_arch::hal::timer::counter() % 16384) as u16,
         stats: [Traffic::default(); 8],
@@ -525,6 +527,7 @@ pub struct Network {
     ethernet: Vec<Medium>,
     local: Medium,
     conversations: Vec<Conversation>,
+    conversations_refused: u64,
     next_id: u32,
     next_port: u16,
     stats: [Traffic; 8],
@@ -621,7 +624,11 @@ impl Network {
     }
 
     pub fn interface_stats(&self) -> String {
-        format!("Forwarding: {}\nDefaultTTL: 64\nForwDatagrams: {}\n", u8::from(self.forwarding), self.forwarded)
+        format!(
+            "Forwarding: {}\nDefaultTTL: 64\nForwDatagrams: {}\nConversations: {}\nConversationLimit: {}\nUserConversationLimit: {}\nConversationsRefused: {}\n",
+            u8::from(self.forwarding), self.forwarded, self.conversations.len(),
+            MAX_CONVERSATIONS, MAX_USER_CONVERSATIONS, self.conversations_refused,
+        )
     }
 
     fn transit_route(&mut self, address: IpAddress, time: Instant) -> Option<(usize, IpAddress, IpAddress)> {
@@ -909,9 +916,14 @@ impl Network {
     }
 
     pub fn allocate(&mut self, protocol: Protocol) -> Result<(u32, Arc<()>), Error> {
-        if self.conversations.len() >= MAX_CONVERSATIONS {
+        let owner = crate::proc::curproc().map_or(0, |process| process.uid);
+        if self.conversations.len() >= MAX_CONVERSATIONS
+            || (owner != 0 && self.conversations.iter().filter(|conv| conv.owner == owner).count() >= MAX_USER_CONVERSATIONS)
+        {
+            self.conversations_refused = self.conversations_refused.saturating_add(1);
             return Err(Error::Enospace);
         }
+        self.conversations.try_reserve(1).map_err(|_| Error::Enomem)?;
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or(Error::Enospace)?;
         let reference = Arc::new(());
@@ -930,7 +942,7 @@ impl Network {
             packets: VecDeque::new(),
             rudp: None,
             esp: None,
-            owner: crate::proc::curproc().map_or(0, |process| process.uid),
+            owner,
         });
         Ok((id, reference))
     }
