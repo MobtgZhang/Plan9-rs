@@ -108,21 +108,59 @@ Plan 9 environment variables are files in `/env`. `rc` stores lists as NUL-termi
 
 The `#d` device lists a data entry and a `ctl` entry for each open descriptor. Opening a data entry shares the original channel and file offset. Reading a `ctl` entry reports the current descriptor's access mode, device, Qid, I/O unit, offset and path. For example, `cat '#d/7ctl' <[7]/dev/cons` inspects the descriptor created by the redirection. The read-only `/proc/<pid>/fd` file reports the target process's working directory followed by its open descriptors in the same format. Both UEFI and Open Firmware boot tests exercise these interfaces, including reading a process's own report.
 
-### Private user-space filesystem
+### Private user-space EXT4 volumes
 
-Run these commands in `rc` to start a fresh memory filesystem in a private namespace.
+`ramfs` serves a private EXT4 image over 9P. Create a local file with mode `0600` for the volume, then start the supervisor in the namespace that needs the mount.
 
 ```rc
 rfork n
-mkdir /tmp/session
-ramfs /tmp/session
-echo hello > /tmp/session/message
-cat /tmp/session/message
-unmount /tmp/session
-rmdir /tmp/session
+mkdir /tmp/volume
+touch /usr/root/volume.ext4
+chmod 600 /usr/root/volume.ext4
+ramfs /srv/myvolume /tmp/volume /usr/root/volume.ext4 &
 ```
 
-Each instance allows 64 files and directories below the root, 32 KiB per file, 120 bytes per name, and 48 simultaneous 9P fids. The server runs as the launching user and applies that identity to attaches on its private pipe. A supervisor can start `ramfs -s` with standard input and output connected to a private bidirectional transport. Access to the transport grants access under the server identity. The server exits when the last client reference closes, and a new instance starts empty.
+The supervisor prints the worker PID after each successful mount. Reopen files after a worker restarts. One service can own a backing file at a time. Use `ramfs -s backing-file` when a separate supervisor supplies the bidirectional 9P transport on standard input and output. Attaches use the service identity. The previous `ramfs mountpoint` and `ramfs -r` commands have been removed.
+
+An empty backing file becomes a 512 KiB EXT4 image. The service reopens images in this profile, with one block group, no journal, up to 64 files and directories below the root, 120 bytes per name, 32 KiB per file, and 48 simultaneous fids. Append-only mode is supported. Remove-on-close and exclusive file mode are unavailable in these volumes. The service can migrate a valid legacy `P9RAMFS1` file in place if its contents and metadata fit. An unreadable or unsupported backing file is left intact.
+
+A 9P mutation is saved to the backing file before the reply. The backing file lives on the local root. Run `rootsync` on a configured root checkpoint disk to preserve the image across a guest reboot. Standard host tools such as `e2fsck -fn` and `debugfs` can inspect a copy of the volume.
+
+### Standard data disks
+
+Create a new data disk on the host. The default format is EXT4. Use `--format ntfs`, `--format fat32`, `--format ufs1`, or `--format ufs2` to select another format.
+
+```sh
+python3 scripts/disk_image.py data data.img 64
+```
+
+Attach the whole filesystem image as a block device. In the guest, use `ls /dev/sd` to find its unit number, then read the volume directly or bind it into the namespace.
+
+```rc
+rfork n
+mkdir /tmp/data
+bind '#f/sd0' /tmp/data
+ls /tmp/data
+```
+
+`#f/sdN` supports read-only access to EXT2/3/4, NTFS, FAT32, and little- or big-endian BSD UFS1/UFS2 on whole-volume disks. It also recognizes XFS. The EXT reader handles sparse files and extent indexes on supported clean volumes. NTFS support is limited to the reader's MFT scan and supported attributes. For the four standard data formats, `make ARCH=<arch> filesystem-smoke` uses images produced by e2fsprogs, ntfs-3g, dosfstools/mtools and BSD makefs. The boot root still uses the CPIO archive and the optional `P9ROOT1` checkpoint disk.
+
+For writable FAT32 storage, create an image with `python3 scripts/disk_image.py data fat32.img 64 --format fat32` on the host. Attach it as a whole-volume disk and bind its writable view as UID 0. Substitute the unit listed by `ls /dev/sd`.
+
+```rc
+rfork n
+mkdir /tmp/fat
+bind -c '#fsd0,rw' /tmp/fat
+mkdir /tmp/fat/docs
+echo hello > /tmp/fat/docs/message
+cat /tmp/fat/docs/message
+chmod 555 /tmp/fat/docs/message
+unmount /tmp/fat
+```
+
+The FAT32 driver supports byte-offset writes, grow and truncate, directory creation and deletion, same-directory rename via `wstat`, and case-insensitive lookup by long name or 8.3 alias. Each successful mutation flushes the volume. A writable attachment reserves the unit against raw writes for the current boot. After a write error or interrupted commit, stop the guest and check the volume on the host with `fsck.fat` before mounting it writable again.
+
+FAT32 stores the read-only attribute. Plan9-rs projects entries as UID/GID 0 with mode `0755` or `0555`. `chmod 555` sets the attribute and `chmod 755` clears it. Compatible guest executables can run from the volume. Add `,noexec` to either view to disable execution through that attachment, for example `bind '#fsd0,noexec' /tmp/fat`. The driver stages up to 2 MiB of sectors per mutation, including allocation metadata and zero-filled gaps. Use successive writes for larger files.
 
 ## QEMU Smoke Tests
 
@@ -131,7 +169,7 @@ make ARCH=x86_64 kernel-test
 make ARCH=aarch64 kernel-test
 ```
 
-`kernel-test` builds a separate UEFI image with the pinned Rust toolchain and runs the freestanding kernel test cases inside the guest. Missing results, a panic, or a timeout fail the target. The test image and serial log are under `build/<arch>/kernel-test/`. CI runs this target for both architectures.
+`kernel-test` builds a separate boot image with the pinned Rust toolchain and runs freestanding kernel tests inside QEMU. Missing results, a panic, or a timeout fail the target. Each of the eight ports runs the target in CI and stores its serial log in `build/<arch>/kernel-test/serial.log`.
 
 ```bash
 for arch in x86 x86_64 aarch64 riscv64 loongarch64 mips64el; do
@@ -197,6 +235,14 @@ Build the host test agents with `cargo build --locked -p plan9-userspace --bin a
 
 Noninteractive `rc` executes complete commands as it reads them, preserving multiline constructs and here-documents without buffering the entire script. Script input descriptors use `OCEXEC`. The smoke test checks that successful `exec` closes marked descriptors and preserves their unmarked duplicates, ordinary descriptors, and the parent's separate descriptor table. A failed `exec` leaves marked descriptors open.
 
+### C system library
+
+Run `make ARCH=<arch> c-sdk` to build `plan9_sys.h`, `libplan9sys.a` and the versioned ELF `libplan9sys.so.1` under `build/<arch>/c-sdk/`. The `libplan9sys.so` symlink supports link-time lookup with `-lplan9sys`. The library exports the `PLAN9_SYS_1` symbols for process IDs and basic file I/O. It uses the Plan9-rs system calls and returns negative error codes.
+
+Compile C for the chosen port's ELF calling convention. Use `libplan9sys.a` with a freestanding ELF guest executable. The guest loader currently handles static executables. `make ARCH=<arch> mount-smoke` uses Clang to compile a C consumer, links it against the shared library, then runs the statically linked C probe in QEMU. Set `PLAN9_CLANG` to select the Clang executable.
+
+Each QEMU CI job packages the tested SDK as `plan9-c-sdk-<arch>.tar.gz`, including the shared-library symlink. The C probe's [build script](source/tests/elf-abi/build.rs) lists the target triple and calling-convention flags for all eight ports.
+
 ### Authentication and Crash Recovery
 
 Put the authsrv key file in a separate server-owned `0700` directory, and give the file mode `0600`. Authsrv holds an exclusive directory lock while running and rejects password updates based on stale credentials.
@@ -237,7 +283,8 @@ Put the authsrv key file in a separate server-owned `0700` directory, and give t
 - To require 9P authentication for writes, run `target/debug/rust-fossil IMAGE serve-write-auth 127.0.0.1:5640 FACTOTUM_SOCKET WRITER`. Point `FACTOTUM_SOCKET` at a private `rust-factotum --server` endpoint configured with an authsrv and a server key. The listener is loopback-only. It grants owner access to the one authenticated `WRITER` identity and binds each authentication fid to its connection and attach name. A native 9front client with the writer's factotum key can attach with `mount -ck 'user=WRITER' CONNECTION /n/fossil`, where `CONNECTION` is a bidirectional file descriptor such as a connection posted under `/srv`. The authenticated listener provides the same image transactions as the local service. Use `--fossil-write target/debug/rust-fossil target/debug/rust-factotum` with `native-password-smoke.py` to exercise the endpoint.
 - For multiple authenticated users, run `target/debug/rust-fossil IMAGE serve-write-auth 127.0.0.1:5640 FACTOTUM_SOCKET --users FILE`. Use the Fossil users format `id:name:leader:member1,member2`, with one row per user or group. The service loads the file at startup. Use existing on-disk IDs when granting access to an existing image. For example, `adm:alice:alice:bob` maps the formatter's `adm` to the login `alice` and puts `bob` in its group. Add a row such as `bob:bob::` for `bob`. A `write` entry restricts mutations to its members. A `noworld` entry restricts its members' use of other permission bits except for directory traversal. Files created through 9P inherit their parent's group and record the authenticated file owner and last modifier. To provision a group-writable directory on a freshly formatted image, attach as the mapped `adm` user, create the directory, then run `chmod 775` on it. The directory's group governs who can create and remove entries there.
 - Set `PLAN9_TICKET_PORT` to exercise an independent ticket server. Use `authsrv server 127.0.0.1:PORT KEYFILE` with a private key file containing a p9sk1 key for each of `root` and `fossilhost`. `authsrv key` derives each key from a password read on standard input. On a disposable Bell Labs Plan 9 VM, the equivalent setup uses `auth/keyfs -p`, `auth/changeuser -p` and `aux/listen1 -t tcp!*!567 /bin/auth/authsrv -d` with a loopback-only port forward. Provide the two distinct test passwords through `PLAN9_TEST_CLIENT_PASSWORD` and `PLAN9_TEST_SERVER_PASSWORD`. The test first requires the offline mount to fail, then verifies that the independent server returns tickets for the expected identities and reads back a file through the authenticated mount.
-- `make ARCH=<arch> panic-smoke` checks the trap diagnostic, backtrace, halt, CPU-server reboot and the physical memory ELF written to an attached dump disk. `boot-smoke` induces a real user-mode page fault and checks the retained process, note, register state and `ctl kill` cleanup.
+- `make ARCH=<arch> panic-smoke` checks the trap diagnostic, backtrace, halt, physical memory ELF and preservation of an existing dump after reset on all eight ports. All eight ports also check CPU-server reboot. The test directory retains the matching kernel ELF and `panic-images.sha256`. `boot-smoke` induces a real user-mode page fault and checks the retained process, note, register state and `ctl kill` cleanup.
+- `make ARCH=<arch> init-recovery-smoke` terminates PID 1 twice and verifies that the current login survives both restarts and a fresh login starts after the current shell exits.
 - Run `cargo test --locked -p plan9-security` (also with `--features std`) for the independent library and documentation tests. The randomized 2048-bit safe-prime test is opt-in: `cargo test --release --locked -p plan9-security generates_2048_bit_safe_prime -- --ignored`. RSA private exponentiation uses fixed-width Montgomery arithmetic, randomized blinding and public-result verification; use `decrypt_fixed_width` and `sign_fixed_width`, not the legacy length-dependent encodings. These are raw primitives without OAEP/PSS. Named-curve ECDSA and ECDH use RustCrypto for P-256, P-384, P-521 and secp256k1. Legacy arbitrary-precision point arithmetic and key-generation/import paths are not covered by a constant-time guarantee. A separate side-channel audit is still required before production use.
 - `snap -o /tmp/crash.snap <pid>` captures a `Broken` or debugger-stopped process. The Plan 9 container holds status, segments, registers, the executable and readable process memory. Keep the target stopped until capture completes. Named output requires a new path and uses mode `0600`. Omit `-o` to write to stdout. The `/proc` register layouts are architecture-specific. `kregs` exposes diagnostic PC and SP.
 
@@ -263,7 +310,7 @@ The module exposes the captured `p9pc`, `p9sp` and other general-purpose registe
 
 #### Local Root and Panic Disks
 
-Use separate NVMe images for root checkpoints and panic dumps. The example reserves 64 MiB for root checkpoints and 1 GiB for dumps from the default 512 MiB QEMU guest.
+Use separate disk images for root checkpoints and panic dumps. QEMU uses NVMe on the six UEFI ports and POWER64 `pseries`. SPARC64 `sun4u` uses Sabre ATA with 512-byte sectors. The AMD64 example reserves 64 MiB for root checkpoints and 1 GiB for dumps from the default 512 MiB guest.
 
 ```sh
 python3 scripts/disk_image.py create root root.img 64
@@ -271,7 +318,7 @@ python3 scripts/disk_image.py create dump dump.img 1024
 make ARCH=x86_64 run-console QEMU_STORAGE='-drive if=none,id=p9root,file=root.img,format=raw -device nvme,drive=p9root,serial=plan9-root -drive if=none,id=p9dump,file=dump.img,format=raw -device nvme,drive=p9dump,serial=plan9-dump'
 ```
 
-The root runs in RAM. To make its current contents durable, write `rootsync` to the root disk's `/dev/sd/sdN/ctl` as root. Success means the payload and its checkpoint header have each completed an NVMe flush. Boot selects the newest valid generation and can fall back to the previous checkpoint. When no checkpoint can be recovered, the system loads the boot archive. In that case `rootsync` can initialize a marked disk whose slot headers and first payload blocks are all zero. On a disk with evidence of existing checkpoints or an unreadable slot header, `rootsync` fails and preserves the disk for recovery. `make ARCH=x86_64 rootdisk-smoke` checks 512-byte and 4 KiB NVMe I/O, forced QEMU termination, checkpoint corruption, and disk preservation. `make ARCH=x86_64 ahci-smoke` exercises three temporary SATA disks on two virtual AHCI controllers, checking independently persisted writes, non-aligned byte access, and partition boundaries. These tests use disposable QEMU disk images.
+The root runs in RAM. To make its current contents durable, write `rootsync` to the root disk's `/dev/sd/sdN/ctl` as root. Success means the device has confirmed persistence of both the payload and its checkpoint header. Boot selects the newest valid generation and can fall back to the previous checkpoint. When no checkpoint can be recovered, the system loads the boot archive. In that case `rootsync` can initialize a single marked disk whose slot headers and first payload blocks are all zero. Multiple marked disks, damaged checkpoints without a valid fallback, or unreadable slot headers can disable `rootsync` to preserve the disks for recovery. `make ARCH=<arch> rootdisk-smoke` checks checkpoint persistence after forced QEMU termination, corrupt-checkpoint fallback and ambiguous-disk rejection. It exercises 512-byte and 4 KiB NVMe devices and the 512-byte Sabre ATA backend. `make ARCH=x86_64 ahci-smoke` exercises three temporary SATA disks on two virtual AHCI controllers, checking independently persisted writes, non-aligned byte access, and partition boundaries. These tests use disposable QEMU disk images.
 
 The kernel arms a blank dump disk at boot when capacity suffices. A kernel panic saves firmware-described RAM as physical-address ELF load segments before halt or reboot. A `Plan9rs` ELF note records the panic diagnostic and backtrace. Use `python3 scripts/disk_image.py extract dump.img panic.core` on the host after stopping QEMU. A completed dump is preserved across reboots. Use a fresh dump image for the next capture. The core includes guest memory contents and should be handled as sensitive data.
 

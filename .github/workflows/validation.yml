@@ -23,38 +23,38 @@ jobs:
           - arch: x86
             packages: qemu-system-x86
             targets: i686-unknown-uefi
-            checks: boot-smoke native-abi-smoke
+            checks: kernel-test init-recovery-smoke boot-smoke native-abi-smoke rootdisk-smoke filesystem-smoke panic-smoke mount-smoke
           - arch: x86_64
             packages: qemu-system-x86 ovmf
             targets: x86_64-unknown-none x86_64-unknown-uefi
-            checks: kernel-test boot-smoke native-abi-smoke rootdisk-smoke ahci-smoke xhci-smoke password-smoke aan-smoke net-smoke mount-smoke
+            checks: kernel-test init-recovery-smoke boot-smoke native-abi-smoke panic-smoke rootdisk-smoke filesystem-smoke ahci-smoke xhci-smoke password-smoke aan-smoke net-smoke mount-smoke
             nics: e1000e virtio-net-pci,disable-legacy=on
           - arch: aarch64
             packages: gcc-aarch64-linux-gnu qemu-system-arm qemu-efi-aarch64
             targets: aarch64-unknown-none aarch64-unknown-uefi
-            checks: kernel-test boot-smoke native-abi-smoke xhci-smoke password-smoke aan-smoke mount-smoke
+            checks: kernel-test init-recovery-smoke boot-smoke native-abi-smoke panic-smoke rootdisk-smoke filesystem-smoke xhci-smoke password-smoke aan-smoke mount-smoke
             nics: e1000e virtio-net-pci,disable-legacy=on
           - arch: riscv64
             packages: gcc-riscv64-linux-gnu qemu-system-riscv qemu-efi-riscv64
             targets: riscv64imac-unknown-none-elf riscv64gc-unknown-none-elf
-            checks: boot-smoke native-abi-smoke xhci-smoke password-smoke aan-smoke
+            checks: kernel-test init-recovery-smoke boot-smoke native-abi-smoke rootdisk-smoke filesystem-smoke xhci-smoke password-smoke aan-smoke panic-smoke mount-smoke
             nics: e1000e virtio-net-pci,disable-legacy=on
           - arch: loongarch64
             packages: gcc-loongarch64-linux-gnu qemu-system-misc qemu-efi-loongarch64
             targets: loongarch64-unknown-none
-            checks: boot-smoke xhci-smoke password-smoke aan-smoke
+            checks: kernel-test init-recovery-smoke boot-smoke rootdisk-smoke filesystem-smoke xhci-smoke password-smoke aan-smoke panic-smoke mount-smoke
             nics: e1000e virtio-net-pci,disable-legacy=on
           - arch: mips64el
             packages: binutils-mips64el-linux-gnuabi64 qemu-system-mips
-            checks: boot-smoke native-abi-smoke xhci-smoke password-smoke aan-smoke
+            checks: kernel-test init-recovery-smoke boot-smoke native-abi-smoke rootdisk-smoke filesystem-smoke xhci-smoke password-smoke aan-smoke panic-smoke mount-smoke
             nics: e1000e,romfile= virtio-net-pci,romfile=
           - arch: sparc64
             packages: binutils-sparc64-linux-gnu qemu-system-sparc
-            checks: ofboot-smoke native-abi-smoke xhci-smoke password-smoke aan-smoke
+            checks: kernel-test init-recovery-smoke ofboot-smoke native-abi-smoke rootdisk-smoke filesystem-smoke xhci-smoke password-smoke aan-smoke panic-smoke mount-smoke
             nics: e1000 virtio-net-pci,disable-legacy=on
           - arch: power64
             packages: binutils-powerpc64-linux-gnu qemu-system-ppc
-            checks: ofboot-smoke native-abi-smoke xhci-smoke password-smoke aan-smoke
+            checks: kernel-test init-recovery-smoke ofboot-smoke native-abi-smoke rootdisk-smoke filesystem-smoke xhci-smoke password-smoke aan-smoke panic-smoke mount-smoke
             nics: e1000e virtio-net-pci,disable-legacy=on
     steps:
       - name: Install host and emulator dependencies
@@ -63,7 +63,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential ca-certificates git curl python3 \
-            cpio xorriso dosfstools mtools bzip2 openssl ipxe-qemu seabios $ARCH_PACKAGES
+            clang cpio xorriso dosfstools mtools e2fsprogs ntfs-3g makefs bzip2 openssl ipxe-qemu seabios $ARCH_PACKAGES
           curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
@@ -81,11 +81,26 @@ jobs:
           PLAN9_CHECKS: ${{ matrix.checks }}
         run: |
           for check in $PLAN9_CHECKS; do
-            make ARCH="$PLAN9_ARCH" "$check"
+            case "$check:$PLAN9_ARCH" in
+              *:mips64el) memory=512 ;;
+              kernel-test:*|init-recovery-smoke:power64) memory=256 ;;
+              init-recovery-smoke:*) memory=128 ;;
+              *) memory=512 ;;
+            esac
+            make ARCH="$PLAN9_ARCH" MEM="$memory" "$check"
             if [ "$check" = ofboot-smoke ]; then
               cp "build/$PLAN9_ARCH/ofboot-serial.log" "build/$PLAN9_ARCH/ofboot-baseline.log"
             fi
           done
+      - name: Package the C system SDK
+        env:
+          PLAN9_ARCH: ${{ matrix.arch }}
+        run: tar -C "build/$PLAN9_ARCH" -czf "build/$PLAN9_ARCH/plan9-c-sdk-$PLAN9_ARCH.tar.gz" c-sdk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plan9-c-sdk-${{ matrix.arch }}
+          path: build/${{ matrix.arch }}/plan9-c-sdk-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
       - name: SPARC64 login with PCI VirtIO entropy
         if: matrix.arch == 'sparc64'
         run: |
@@ -138,9 +153,12 @@ jobs:
           path: |
             build/${{ matrix.arch }}/*.log
             build/${{ matrix.arch }}/kernel-test/serial.log
+            build/${{ matrix.arch }}/panic-smoke/*.log
+            build/${{ matrix.arch }}/panic-smoke/panic-images.sha256
+            build/${{ matrix.arch }}/panic-smoke/kernel/plan9_kernel.elf
 
   host:
-    name: Host tests and network fuzzing
+    name: Host tests and parser fuzzing
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -148,7 +166,7 @@ jobs:
       - name: Host tests
         run: |
           cargo test --locked -p plan9-net -p plan9-common -p plan9_drivers -p plan9-ipc
-          cargo test --locked -p plan9-servers -p plan9-fs --features plan9-fs/std
+          cargo test --locked -p plan9-bootfs -p plan9-elf-abi -p plan9-servers -p plan9-fs --features plan9-fs/std
           cargo test --locked -p plan9-security
           cargo test --locked -p plan9-userspace --bin authsrv --bin rust-factotum
           cargo build --locked -p plan9-userspace --bin authsrv --bin passwd --bin rust-factotum --bin rust-pop3
@@ -159,12 +177,14 @@ jobs:
             --fossil-write target/debug/rust-fossil target/debug/rust-factotum
           cd source
           cargo install cargo-fuzz --locked --version 0.13.2
-      - name: Network parser fuzzing
+      - name: Network and boot parser fuzzing
         working-directory: source
         env:
           FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '600' || '45' }}
         run: |
           cargo fuzz run wire_parsers -- -max_total_time="$FUZZ_SECONDS" -max_len=4096 -timeout=5
+          cargo fuzz run boot_inputs -- -max_total_time="$FUZZ_SECONDS" -max_len=65536 -timeout=5
+          cargo fuzz run elf_image -- -max_total_time="$FUZZ_SECONDS" -max_len=65536 -timeout=5
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -175,32 +195,53 @@ jobs:
           if-no-files-found: ignore
 
   alpha:
-    name: Rebuild and boot Alpha ISO
+    name: Rebuild and boot Alpha ISO (${{ matrix.arch }})
     runs-on: ubuntu-24.04
     container: ubuntu:26.04
     timeout-minutes: 45
     if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     needs: [boot, host]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            packages: qemu-system-x86 ovmf
+            directory: build/alpha
+            asset: plan9-rs-amd64-alpha
+            info: BUILD-INFO.txt
+          - arch: aarch64
+            packages: gcc-aarch64-linux-gnu qemu-system-arm qemu-efi-aarch64
+            directory: build/alpha/aarch64
+            asset: plan9-rs-arm64-alpha
+            info: BUILD-INFO-arm64.txt
     steps:
       - name: Install build and emulator dependencies
+        env:
+          ARCH_PACKAGES: ${{ matrix.packages }}
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential ca-certificates git curl python3 \
-            cpio xorriso dosfstools mtools qemu-system-x86 ovmf ipxe-qemu seabios
+            cpio xorriso dosfstools mtools ipxe-qemu seabios $ARCH_PACKAGES
           curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
       - name: Compare builds
+        env:
+          PLAN9_ARCH: ${{ matrix.arch }}
+          ALPHA_IMAGE: ${{ matrix.directory }}/${{ matrix.asset }}.iso
         run: |
-          (cd source && rustup show active-toolchain && rustup target add x86_64-unknown-none x86_64-unknown-uefi)
-          make alpha
-          make ARCH=x86_64 ISO_FILE="$PWD/build/alpha/plan9-rs-amd64-alpha.iso" boot-smoke
+          (cd source && rustup show active-toolchain && rustup target add "$PLAN9_ARCH-unknown-none" "$PLAN9_ARCH-unknown-uefi")
+          make ARCH="$PLAN9_ARCH" alpha
+          make -o iso ARCH="$PLAN9_ARCH" ISO_FILE="$PWD/$ALPHA_IMAGE" boot-smoke
       - uses: actions/upload-artifact@v4
         with:
-          name: plan9-rs-amd64-alpha
+          name: ${{ matrix.asset }}
           path: |
-            build/alpha/plan9-rs-amd64-alpha.iso
-            build/alpha/SHA256SUMS
+            ${{ matrix.directory }}/${{ matrix.asset }}.iso
+            ${{ matrix.directory }}/${{ matrix.asset }}-kernel.elf
+            ${{ matrix.directory }}/${{ matrix.info }}
+            ${{ matrix.directory }}/SHA256SUMS
           if-no-files-found: error
 
   publish:
@@ -214,12 +255,20 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: plan9-rs-amd64-alpha
+          path: amd64
+      - uses: actions/download-artifact@v4
+        with:
+          name: plan9-rs-arm64-alpha
+          path: arm64
       - name: Verify and publish
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           PLAN9_TAG: ${{ github.ref_name }}
         run: |
-          sha256sum -c SHA256SUMS
+          (cd amd64 && sha256sum -c SHA256SUMS)
+          (cd arm64 && sha256sum -c SHA256SUMS)
+          cat amd64/SHA256SUMS arm64/SHA256SUMS > SHA256SUMS
           gh release create "$PLAN9_TAG" --verify-tag --prerelease --generate-notes \
-            plan9-rs-amd64-alpha.iso SHA256SUMS
+            amd64/*.iso amd64/*.elf amd64/BUILD-INFO.txt \
+            arm64/*.iso arm64/*.elf arm64/BUILD-INFO-arm64.txt SHA256SUMS
