@@ -36,11 +36,10 @@
 //! assert_eq!(packet.header.next_header(), 59);
 //! ```
 
-
 extern crate alloc;
 
-use alloc::vec::Vec;
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 use crate::common::sync::Spinlock;
 
@@ -397,7 +396,7 @@ impl Ipv6Hdr {
 
         Some(Self {
             vcf: [bytes[0], bytes[1], bytes[2], bytes[3]],
-            payload_len: u16::from_be_bytes([bytes[4], bytes[5]]),
+            payload_len: u16::from_ne_bytes([bytes[4], bytes[5]]),
             next_header: bytes[6],
             hop_limit: bytes[7],
             src: bytes[8..24].try_into().unwrap(),
@@ -412,7 +411,7 @@ impl Ipv6Hdr {
         }
 
         bytes[0..4].copy_from_slice(&self.vcf);
-        bytes[4..6].copy_from_slice(&self.payload_len.to_be_bytes());
+        bytes[4..6].copy_from_slice(&self.payload_len.to_ne_bytes());
         bytes[6] = self.next_header;
         bytes[7] = self.hop_limit;
         bytes[8..24].copy_from_slice(&self.src);
@@ -706,7 +705,7 @@ impl FragmentEntry {
     pub fn add_fragment(&mut self, offset: usize, more: bool, data: Vec<u8>) {
         // Save length before moving data
         let data_len = data.len();
-        
+
         // Check if we already have this fragment
         for frag in &mut self.fragments {
             if frag.offset == offset {
@@ -930,9 +929,10 @@ impl Ipv6Packet {
     /// Parse from bytes
     pub fn parse(bytes: &[u8]) -> Option<Self> {
         let header = Ipv6Hdr::from_bytes(bytes)?;
+        let bytes = bytes.get(IPV6_HEADER_LEN..header.total_len())?;
 
         let mut ext_headers = Vec::new();
-        let mut offset = IPV6_HEADER_LEN;
+        let mut offset = 0;
         let mut current_next_header = header.next_header;
 
         // Parse extension headers
@@ -940,49 +940,30 @@ impl Ipv6Packet {
             current_next_header,
             proto::HOPOPTS | proto::DESTOPTS | proto::ROUTING | proto::FRAGMENT | 51 | 52 | 135
         ) {
-            if bytes.len() < offset + 8 {
-                break;
-            }
-
+            let prefix = bytes.get(offset..offset + 8)?;
             let ext_type = current_next_header;
-            current_next_header = bytes[offset];
+            current_next_header = prefix[0];
 
             match ext_type {
                 proto::HOPOPTS | proto::DESTOPTS => {
-                    // Parse options header
-                    let opt_len = ((bytes[offset + 1] as usize) + 1) * 8;
+                    let opt_len = (usize::from(prefix[1]) + 1) * 8;
+                    let mut remaining = bytes.get(offset + 2..offset + opt_len)?;
                     let mut options = Vec::new();
-                    let mut opt_offset = offset + 2;
-
-                    while opt_offset < offset + opt_len && opt_offset + 2 <= bytes.len() {
-                        let opt_type = bytes[opt_offset];
-                        let opt_len_byte = bytes[opt_offset + 1];
-
-                        if opt_type == 0 {
-                            // Pad1 option
-                            opt_offset += 1;
+                    while let Some((&option_type, rest)) = remaining.split_first() {
+                        remaining = rest;
+                        if option_type == 0 {
                             continue;
                         }
-
-                        if opt_len_byte == 0 {
-                            // PadN option
-                            opt_offset += 2;
-                            continue;
+                        let (&length, data) = remaining.split_first()?;
+                        let (data, rest) = data.split_at_checked(usize::from(length))?;
+                        remaining = rest;
+                        if option_type != 1 {
+                            options.push(OptionTlv {
+                                option_type,
+                                length,
+                                data: data.to_vec(),
+                            });
                         }
-
-                        let opt_data = if opt_len_byte as usize <= bytes.len() - opt_offset - 2 {
-                            bytes[opt_offset + 2..opt_offset + 2 + opt_len_byte as usize].to_vec()
-                        } else {
-                            break;
-                        };
-
-                        options.push(OptionTlv {
-                            option_type: opt_type,
-                            length: opt_len_byte,
-                            data: opt_data,
-                        });
-
-                        opt_offset += 2 + opt_len_byte as usize;
                     }
 
                     if ext_type == proto::HOPOPTS {
@@ -995,27 +976,21 @@ impl Ipv6Packet {
                     offset += opt_len;
                 }
                 proto::ROUTING => {
-                    let routing_len = ((bytes[offset + 1] as usize) + 1) * 8;
+                    let routing_len = (usize::from(prefix[1]) + 1) * 8;
                     ext_headers.push(ExtensionHeader::Routing(RoutingHeader {
-                        routing_type: bytes[offset + 2],
-                        segments_left: bytes[offset + 3],
-                        data: bytes[offset + 4..offset + routing_len].to_vec(),
+                        routing_type: prefix[2],
+                        segments_left: prefix[3],
+                        data: bytes.get(offset + 4..offset + routing_len)?.to_vec(),
                     }));
                     offset += routing_len;
                 }
                 proto::FRAGMENT => {
-                    if bytes.len() < offset + 8 {
-                        break;
-                    }
                     let frag_hdr = FragmentHeader {
-                        next_header: bytes[offset],
-                        reserved: bytes[offset + 1],
-                        offset_m: u16::from_be_bytes([bytes[offset + 2], bytes[offset + 3]]),
+                        next_header: prefix[0],
+                        reserved: prefix[1],
+                        offset_m: u16::from_be_bytes([prefix[2], prefix[3]]),
                         identification: u32::from_be_bytes([
-                            bytes[offset + 4],
-                            bytes[offset + 5],
-                            bytes[offset + 6],
-                            bytes[offset + 7],
+                            prefix[4], prefix[5], prefix[6], prefix[7],
                         ]),
                     };
                     ext_headers.push(ExtensionHeader::Fragment(frag_hdr));
@@ -1040,17 +1015,10 @@ impl Ipv6Packet {
             }
         }
 
-        // Get payload
-        let payload = if bytes.len() > offset {
-            bytes[offset..].to_vec()
-        } else {
-            Vec::new()
-        };
-
         Some(Self {
             header,
             extension_headers: ext_headers,
-            payload,
+            payload: bytes[offset..].to_vec(),
         })
     }
 
@@ -1335,5 +1303,42 @@ impl Ipv6RoutingTable {
 impl Default for Ipv6RoutingTable {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn payload_length_round_trips_in_network_order() {
+        let mut packet = Ipv6Packet::new(&[0; 16], &[0; 16], proto::UDP);
+        packet.set_payload(vec![0; 0x0102]);
+        let mut bytes = packet.to_bytes();
+        assert_eq!(&bytes[4..6], &[1, 2]);
+        bytes.push(0xff);
+        assert_eq!(Ipv6Packet::parse(&bytes).unwrap().payload.len(), 0x0102);
+        bytes.truncate(IPV6_HEADER_LEN + 0x0101);
+        assert!(Ipv6Packet::parse(&bytes).is_none());
+    }
+
+    #[test]
+    fn extension_headers_stay_within_declared_boundaries() {
+        let mut packet = Ipv6Packet::new(&[0; 16], &[0; 16], proto::ROUTING);
+        packet.set_payload(vec![proto::UDP, 0, 0, 0, 0, 0, 0, 0]);
+        let mut bytes = packet.to_bytes();
+        assert!(Ipv6Packet::parse(&bytes).is_some());
+        bytes[IPV6_HEADER_LEN + 1] = 1;
+        assert!(Ipv6Packet::parse(&bytes).is_none());
+
+        for header in [proto::HOPOPTS, proto::DESTOPTS] {
+            let mut packet = Ipv6Packet::new(&[0; 16], &[0; 16], header);
+            packet.set_payload(vec![proto::UDP, 0, 2, 4, 0, 0, 0, 0, 0]);
+            let mut bytes = packet.to_bytes();
+            assert_eq!(Ipv6Packet::parse(&bytes).unwrap().payload, [0]);
+            bytes[IPV6_HEADER_LEN + 3] = 5;
+            assert!(Ipv6Packet::parse(&bytes).is_none());
+        }
     }
 }
