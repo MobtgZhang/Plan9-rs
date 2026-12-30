@@ -74,15 +74,30 @@ struct State {
     ids: BTreeMap<Slot, u64>,
     entries: BTreeMap<u64, Entry>,
     directories: BTreeMap<u64, DirectoryIndex>,
+    mappings: Vec<MappedNode>,
     indexed: bool,
     next_id: u64,
     free_hint: u32,
     failed: bool,
 }
 
+struct MappedNode {
+    id: u64,
+    references: usize,
+    unlinked: bool,
+}
+
 impl State {
     fn entry(&self, id: u64) -> Result<&Entry> {
         self.entries.get(&id).ok_or(Error::Enoent)
+    }
+
+    fn mapping_index(&self, id: u64) -> core::result::Result<usize, usize> {
+        self.mappings.binary_search_by_key(&id, |node| node.id)
+    }
+
+    fn is_unlinked(&self, id: u64) -> bool {
+        self.mapping_index(id).is_ok_and(|index| self.mappings[index].unlinked)
     }
 
     fn next_id(&self) -> Result<u64> {
@@ -143,6 +158,7 @@ impl FatImage {
                 ids: BTreeMap::new(),
                 entries: BTreeMap::new(),
                 directories: BTreeMap::new(),
+                mappings: Vec::new(),
                 next_id: ROOT + 1,
                 free_hint: 2,
                 failed: false,
@@ -157,6 +173,43 @@ impl FatImage {
 
     pub fn fat_type(&self) -> FatType {
         FatType::Fat32
+    }
+
+    pub fn retain_mapping(&self, id: u64) -> Result<()> {
+        let mut state = self.state.lock();
+        if state.entry(id)?.raw.is_directory() {
+            return Err(Error::Eisdir);
+        }
+        match state.mapping_index(id) {
+            Ok(index) => {
+                let node = &mut state.mappings[index];
+                node.references = node.references.checked_add(1).ok_or(Error::Enomem)?;
+            }
+            Err(index) => {
+                state.mappings.try_reserve(1).map_err(|_| Error::Enomem)?;
+                state.mappings.insert(index, MappedNode { id, references: 1, unlinked: false });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn release_mapping(&self, id: u64) -> Result<()> {
+        let mut state = self.state.lock();
+        let index = state.mapping_index(id).map_err(|_| Error::Enoent)?;
+        let node = &mut state.mappings[index];
+        if node.references > 1 {
+            node.references -= 1;
+            return Ok(());
+        }
+        if node.unlinked {
+            let mut edits = self.mutation(&state)?;
+            let chain = edits.chain(state.entry(id)?.raw.first_cluster())?;
+            edits.free(&chain)?;
+            state.commit(edits)?;
+            state.entries.remove(&id);
+        }
+        state.mappings.remove(index);
+        Ok(())
     }
 
     pub fn check_writable(&self) -> Result<()> {
@@ -525,7 +578,9 @@ impl FatImage {
             self.resize(&mut edits, &mut entry.raw, size, Some((offset, data)))?;
         (entry.raw.last_write_time, entry.raw.last_write_date) = unix_to_fat_time(now);
         entry.raw.attr |= 0x20;
-        update_entry(&mut edits, &entry)?;
+        if !state.is_unlinked(id) {
+            update_entry(&mut edits, &entry)?;
+        }
         if let Some(last) = last {
             edits.set_link(last, EOC)?;
         }
@@ -537,6 +592,9 @@ impl FatImage {
 
     pub fn remove(&self, id: u64) -> Result<()> {
         let mut state = self.state.lock();
+        if state.is_unlinked(id) {
+            return Err(Error::Enoent);
+        }
         let entry = state.entry(id)?.clone();
         Self::check_parent(&state, entry.parent)?;
         if entry.raw.is_readonly() {
@@ -547,12 +605,21 @@ impl FatImage {
         {
             return Err(Error::Enotempty);
         }
-        let chain = edits.chain(entry.raw.first_cluster())?;
+        let mapped = state.mapping_index(id).ok();
         delete_entry(&mut edits, &entry)?;
-        edits.free(&chain)?;
+        if mapped.is_none() {
+            let chain = edits.chain(entry.raw.first_cluster())?;
+            edits.free(&chain)?;
+        }
         state.commit(edits)?;
         state.ids.remove(&entry.slot);
-        state.entries.remove(&id);
+        if let Some(index) = mapped {
+            // The directory slot can be reused now. The old ID and its data
+            // chain stay live until the last mapping releases them.
+            state.mappings[index].unlinked = true;
+        } else {
+            state.entries.remove(&id);
+        }
         state.directories.remove(&id);
         state.directories.remove(&entry.parent);
         Ok(())
@@ -564,6 +631,9 @@ impl FatImage {
             return Err(Error::Eperm);
         }
         let mut state = self.state.lock();
+        if state.is_unlinked(id) {
+            return Err(Error::Enoent);
+        }
         let entry = state.entry(id)?.clone();
         Self::check_parent(&state, entry.parent)?;
         Self::check_parent(&state, parent)?;
@@ -662,7 +732,11 @@ impl FatImage {
         let mut entry = state.entry(id)?.clone();
         let old_slot = entry.slot;
         let rename = name != entry.name;
+        let unlinked = state.is_unlinked(id);
         if rename {
+            if unlinked {
+                return Err(Error::Enoent);
+            }
             validate_name(name)?;
             Self::check_parent(&state, entry.parent)?;
             if entry.raw.is_readonly() {
@@ -702,7 +776,7 @@ impl FatImage {
         if rename {
             delete_entry(&mut edits, &entry)?;
             entry = self.insert(&state, &mut edits, entry.parent, name, entry.raw)?;
-        } else {
+        } else if !unlinked {
             update_entry(&mut edits, &entry)?;
         }
         if let Some(last) = last {
@@ -1107,6 +1181,12 @@ mod tests {
             (FatCodePage::Cp866, 0x8f, "П.TXT", "п.txt"),
             (FatCodePage::Cp869, 0x9d, "Έ.TXT", "έ.txt"),
             (FatCodePage::Cp874, 0xa1, "ก.TXT", "ก.txt"),
+            (FatCodePage::Cp771, 0xf2, "Ė.TXT", "ė.txt"),
+            (FatCodePage::Cp774, 0xd5, "Š.TXT", "š.txt"),
+            (FatCodePage::Cp856, 0x80, "א.TXT", "א.txt"),
+            (FatCodePage::Cp868, 0x9d, "ﺟ.TXT", "ﺟ.txt"),
+            (FatCodePage::Cp1125, 0xf2, "Ґ.TXT", "ґ.txt"),
+            (FatCodePage::Cp1133, 0xa1, "ກ.TXT", "ກ.txt"),
         ];
         for (code_page, byte, uppercase, lowercase) in fixtures {
             let (disk, default) = disk();
@@ -1129,6 +1209,19 @@ mod tests {
             assert_eq!(reopened.lookup(ROOT, uppercase.as_bytes()), Err(Error::Enoent));
             assert!(reopened.lookup(ROOT, "新文件.txt".as_bytes()).is_ok());
         }
+    }
+
+    #[test]
+    fn undefined_single_byte_oem_names_keep_distinct_bytes() {
+        let (disk, default) = disk();
+        let mut sector = [0; 512];
+        sector[..11].copy_from_slice(b"\xa0       TXT");
+        sector[32..43].copy_from_slice(b"\xa1       TXT");
+        disk.sectors.lock().insert(default.volume.cluster_sector(2).unwrap(), sector);
+        let image = FatImage::with_code_page(Box::new(Device(disk)), FatCodePage::Cp856).unwrap();
+        let first = image.lookup(ROOT, "\u{f00a0}.TXT".as_bytes()).unwrap();
+        let second = image.lookup(ROOT, "\u{f00a1}.TXT".as_bytes()).unwrap();
+        assert_ne!(first, second);
     }
 
     #[test]
