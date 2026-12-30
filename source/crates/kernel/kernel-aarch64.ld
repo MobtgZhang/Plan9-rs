@@ -84,7 +84,6 @@ SECTIONS
     {
         *(.note .note.*)
         *(.comment)
-        *(.symtab .strtab)
         *(.debug_*)
     }
 }

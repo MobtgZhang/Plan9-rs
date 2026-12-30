@@ -99,6 +99,10 @@ fn main() {
     println!("cargo:rustc-link-arg=-znoexecstack");
     println!("cargo:rustc-link-arg=--build-id=none");
     println!("cargo:rustc-link-arg=--no-dynamic-linker");
+    if arch_name == "loongarch64" {
+        // Keep function symbols without the temporary labels generated for relaxation.
+        println!("cargo:rustc-link-arg=--discard-locals");
+    }
     // Force ELF type ET_EXEC (no PIE) so the loaders (GRUB, OpenSBI, QEMU)
     // can place the image without relocations.
     println!("cargo:rustc-link-arg=-no-pie");

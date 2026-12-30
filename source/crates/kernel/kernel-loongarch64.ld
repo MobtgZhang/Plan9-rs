@@ -80,7 +80,6 @@ SECTIONS
         *(.note .note.*)
         *(.comment)
         *(.llvm_addrsig)
-        *(.symtab .strtab)
         *(.debug_*)
     }
 }

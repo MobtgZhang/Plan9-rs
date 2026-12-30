@@ -1,0 +1,12 @@
+# need hostname
+if(~ $1 start) {
+    if(test -f $2) . $2
+    if(! ~ $#ssh_listen 0) /usr/sbin/sshd -b -l $ssh_listen $ssh_options
+    if not /usr/sbin/sshd -b $ssh_options
+    exit $status
+}
+if(~ $1 stop) {
+    /usr/sbin/sshd --stop
+    exit $status
+}
+exit 'invalid sshd action'

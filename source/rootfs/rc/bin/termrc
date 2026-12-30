@@ -1,1 +1,3 @@
-sysname=plan9
+if(test -f '#ec/sysname') sysname=`{cat '#ec/sysname'}
+if not if(test -f /etc/conf.d/hostname) . /etc/conf.d/hostname
+if(~ $#sysname 0) sysname=plan9

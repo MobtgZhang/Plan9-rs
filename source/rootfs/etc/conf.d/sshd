@@ -1,0 +1,3 @@
+# OpenRC service arguments. SSH defaults are in /etc/ssh/sshd_config.
+# Optional Plan 9 address override: ssh_listen='*!22'
+# Optional command-line overrides: ssh_options=(-f /etc/ssh/custom_config)

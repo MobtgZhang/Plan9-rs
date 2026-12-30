@@ -47,6 +47,9 @@ fn main() -> ! {
         }
     }
 
+    run_openrc("boot");
+    run_openrc("default");
+
     const FIRST_RETRY_MS: u64 = 250;
     const MAX_RETRY_MS: u64 = 8_000;
     const HEALTHY_RUN_MS: i64 = 10_000;
@@ -89,6 +92,30 @@ fn main() -> ! {
             sleep_ms(retry_ms);
             retry_ms = (retry_ms * 2).min(MAX_RETRY_MS);
         }
+    }
+}
+
+fn run_openrc(level: &str) {
+    let pid = fork();
+    if pid == 0 {
+        let (_, path) = cstr("/bin/openrc");
+        let (_, level) = cstr(level);
+        let argv = [path.as_ptr(), level.as_ptr(), core::ptr::null()];
+        exec(path.as_ptr(), argv.as_ptr(), 2);
+        exit(127);
+    }
+    let status = if pid > 0 {
+        loop {
+            let status = wait(pid as i32);
+            if status != EINTR { break status; }
+        }
+    } else {
+        pid
+    };
+    if status != 0 {
+        print("[init] openrc ");
+        print(level);
+        print(" failed\n");
     }
 }
 

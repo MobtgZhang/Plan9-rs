@@ -9,11 +9,3 @@ plan9-libsys = { path = "../libsys" }
 [[bin]]
 name = "plan9_init"
 path = "src/main.rs"
-
-[[bin]]
-name = "bash"
-path = "src/bash.rs"
-
-[[bin]]
-name = "ssh"
-path = "src/ssh.rs"

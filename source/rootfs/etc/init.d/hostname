@@ -1,0 +1,8 @@
+# Start and stop hooks use native rc. The second argument is the conf.d file.
+if(~ $1 start) {
+    if(test -f $2) . $2
+    if(~ $#sysname 0) sysname=plan9
+    printf %s $sysname > '#ec/sysname'
+    exit $status
+}
+exit 0

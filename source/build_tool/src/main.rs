@@ -19,12 +19,14 @@ use std::process::Command;
 mod wrap;
 
 const IP_COMMANDS: &[&str] = &["ping", "ipconfig", "traceroute"];
+const OPENRC_ALIASES: &[&str] = &["rc-service", "rc-status", "rc-update", "shutdown", "reboot", "poweroff"];
 const NDB_COMMANDS: &[&str] = &["csquery", "dnsquery"];
 const OPEN_FIRMWARE_COMMANDS: &[&str] = &[
     "cat", "echo", "grep", "head", "mkdir", "pwd", "seq", "sleep", "test", "touch", "uname", "wc", "whoami",
     "chmod", "chown", "ls", "printf", "rm", "true", "netcat", "snoopy",
     "group", "passwd", "su", "useradd", "usermod", "newns", "login", "rconnect", "rcpu", "aan",
     "mount", "bind", "unmount", "cmp", "cp", "env", "ln", "mv", "ps", "rmdir", "snap",
+    "bash", "hostname", "openrc",
 ];
 
 /// Build command options (applied globally)
@@ -262,7 +264,7 @@ impl Builder {
 
     /// Architectures with a ported ring-3 user space (init + plan9-cmd
     /// built for the bare-metal kernel triple with a `svc`/`int 0x80`
-    /// syscall gate).  Bash and SSH ports remain x86_64-only.
+    /// syscall gate).
     fn has_user_space(&self) -> bool {
         self.is_x86_64()
             || self.arch == "x86"
@@ -297,11 +299,11 @@ impl Builder {
             .arg("--manifest-path")
             .arg(self.source_dir.join("Cargo.toml"))
             .env("CARGO_PROFILE_RELEASE_STRIP", "debuginfo")
-            .args(["-p", "plan9-cmd", "--release", "--features", "tls,exportfs,ramfs",
-                "--bin", "tlsclient", "--bin", "tlssrv", "--bin", "exportfs", "--bin", "ramfs"])
+            .args(["-p", "plan9-cmd", "--release", "--features", "tls,exportfs,ramfs,ssh",
+                "--bin", "tlsclient", "--bin", "tlssrv", "--bin", "exportfs", "--bin", "ramfs", "--bin", "ssh", "--bin", "sshd", "--bin", "ssh-tools"])
             .status()
-            .context("Failed to build TLS and file service commands")?;
-        anyhow::ensure!(status.success(), "TLS and file service command build failed");
+            .context("Failed to build SSH, TLS and file service commands")?;
+        anyhow::ensure!(status.success(), "SSH, TLS and file service command build failed");
         println!("[BUILD] plan9-cmd commands built");
         Ok(())
     }
@@ -322,7 +324,7 @@ impl Builder {
             .join(self.kernel_triple())
             .join("release");
         for name in [
-            "rc", "echo", "pwd", "ls", "cat", "date", "sleep", "wc", "head", "tail",
+            "rc", "bash", "openrc", "echo", "pwd", "ls", "cat", "date", "sleep", "wc", "head", "tail",
             "grep", "sort", "uniq", "cp", "mv", "rm", "mkdir", "touch", "ps", "kill",
             "seq", "du", "tee", "tr", "cut", "stat", "time", "test",
             // Identity and permission management.
@@ -333,13 +335,18 @@ impl Builder {
             "nl", "more", "rmdir", "ln", "uptime", "who", "expr", "fortune",
             "units", "dc", "ed", "yes", "tty", "uname", "printf",
             "ping", "netcat", "ipconfig", "snoopy", "traceroute", "bind", "mount", "unmount", "snap", "plumb", "newns",
-            "tlssrv", "tlsclient", "rconnect", "rcpu", "aan", "exportfs", "ramfs",
+            "tlssrv", "tlsclient", "rconnect", "rcpu", "aan", "exportfs", "ramfs", "ssh", "sshd",
         ] {
             let src = release.join(name);
             if !src.exists() {
                 anyhow::bail!("command binary not found: {}", src.display());
             }
             std::fs::copy(&src, bin_dir.join(name))?;
+            installed.push(name.to_string());
+        }
+        self.install_ssh_commands(&release)?;
+        for name in OPENRC_ALIASES {
+            std::fs::copy(release.join("openrc"), bin_dir.join(name))?;
             installed.push(name.to_string());
         }
         let ip_bin_dir = bin_dir.join("ip");
@@ -459,8 +466,8 @@ impl Builder {
                 ("kernel", vec!["-p", "plan9-kernel"]),
                 ("init", init),
                 ("commands", commands),
-                ("TLS and file services", vec!["-p", "plan9-cmd", "--features", "tls,exportfs,ramfs",
-                    "--bin", "tlsclient", "--bin", "tlssrv", "--bin", "exportfs", "--bin", "ramfs"]),
+                ("SSH, TLS and file services", vec!["-p", "plan9-cmd", "--features", "tls,exportfs,ramfs,ssh",
+                    "--bin", "tlsclient", "--bin", "tlssrv", "--bin", "exportfs", "--bin", "ramfs", "--bin", "ssh", "--bin", "sshd", "--bin", "ssh-tools"]),
             ] {
                 println!("[CHECK] {triple} ({name})");
                 let directory = if name == "kernel" && !open_firmware {
@@ -541,20 +548,6 @@ impl Builder {
         self.rootfs_dir().join("boot").join("init")
     }
 
-    fn bash_elf_source(&self) -> PathBuf {
-        self.target_dir
-            .join(self.kernel_triple())
-            .join("release")
-            .join("bash")
-    }
-
-    fn ssh_elf_source(&self) -> PathBuf {
-        self.target_dir
-            .join(self.kernel_triple())
-            .join("release")
-            .join("ssh")
-    }
-
     fn rootfs_cpio(&self) -> PathBuf {
         self.build_dir.join("rootfs.cpio")
     }
@@ -608,7 +601,8 @@ impl Builder {
             "tmp", "usr", "adm", "env", "fd", "mnt", "mnt/term", "mnt/cpunote", "n", "net", "rc", "rc/bin", "rc/lib",
             "srv", "lib", "lib/modules", "lib/modules/dev",
             "lib/modules/fs", "lib/modules/ipc", "lib/modules/net",
-            "usr/glenda/lib", "usr/root/lib",
+            "usr/glenda/lib", "usr/root/lib", "run/openrc", "etc/profile.d", "etc/ssh/authorized_keys",
+            "etc/runlevels/boot", "etc/runlevels/default",
         ];
 
         for dir in &plan9_dirs {
@@ -617,11 +611,7 @@ impl Builder {
         }
         std::fs::create_dir_all(self.rootfs_dir().join("lib").join("fonts"))?;
 
-        let rootfs_source = self.source_dir.join("rootfs");
-        for path in ["lib/namespace", "rc/lib/rcmain", "rc/lib/login", "rc/bin/termrc", "rc/bin/cpurc",
-                     "usr/root/lib/profile", "usr/glenda/lib/profile"] {
-            std::fs::copy(rootfs_source.join(path), self.rootfs_dir().join(path))?;
-        }
+        copy_root_tree(&self.source_dir.join("rootfs"), &self.rootfs_dir())?;
 
         // Touch stamp file
         std::fs::write(self.stamp_file("rootfs-stamp"), "")?;
@@ -658,13 +648,6 @@ impl Builder {
                 self.init_elf_source().display()
             );
         }
-        if !self.bash_elf_source().exists() {
-            anyhow::bail!("bash binary not found at {}", self.bash_elf_source().display());
-        }
-        if !self.ssh_elf_source().exists() {
-            anyhow::bail!("ssh binary not found at {}", self.ssh_elf_source().display());
-        }
-        
         println!("[BUILD] User-space init binaries built successfully");
         Ok(())
     }
@@ -688,10 +671,11 @@ impl Builder {
         
         // Build kernel with the bare-metal target and release profile.
         let ia32_to_amd64 = self.arch == "x86-compat";
-        let mut cmd = self.cargo(self.kernel_triple(), if ia32_to_amd64 { "rustc" } else { "build" });
+        let mut cmd = self.cargo(self.kernel_triple(), "rustc");
         cmd.current_dir(self.source_dir.join("crates/kernel"))
            .arg("-p")
            .arg("plan9-kernel")
+           .args(["--bin", "plan9_kernel"])
            .arg("--manifest-path")
            .arg(self.source_dir.join("Cargo.toml"))
            .arg("--release");
@@ -702,9 +686,12 @@ impl Builder {
             cmd.args(["--features", "init-recovery-heap-fault"]);
         }
         if ia32_to_amd64 {
-            cmd.args(["--bin", "plan9_kernel", "--target-dir"])
-                .arg(self.target_dir.join("ia32-uefi"))
-                .args(["--", "-C", "link-arg=--defsym=KERNEL_PHYS_BASE=0x04000000"]);
+            cmd.arg("--target-dir").arg(self.target_dir.join("ia32-uefi"));
+        }
+        // Keep function symbols for the host panic-dump reader.
+        cmd.args(["--", "-C", "strip=debuginfo"]);
+        if ia32_to_amd64 {
+            cmd.args(["-C", "link-arg=--defsym=KERNEL_PHYS_BASE=0x04000000"]);
         }
         let status = cmd.status().context("Failed to build kernel")?;
         if !status.success() {
@@ -814,6 +801,7 @@ impl Builder {
         linker.args(["-flavor", "gnu", "-shared", "--no-undefined", "-z", "text", "--gc-sections",
                    "-soname", "libplan9sys.so.1", "--version-script"])
             .arg(library.join("exports.map"));
+        linker.arg(if self.arch == "mips64el" { "--hash-style=sysv" } else { "--hash-style=gnu" });
         if self.arch == "ppc32" {
             linker.arg("-T").arg(library.join("shared-ppc32.ld"));
         }
@@ -866,6 +854,9 @@ impl Builder {
         for name in OPEN_FIRMWARE_COMMANDS.iter().chain(IP_COMMANDS) {
             self.build_freestanding(triple, "plan9-cmd", name, &bin_dir.join(name))?;
         }
+        for alias in OPENRC_ALIASES {
+            std::fs::copy(bin_dir.join("openrc"), bin_dir.join(alias))?;
+        }
         for (directory, aliases) in [("ip", IP_COMMANDS), ("auth", &["newns", "login"][..])] {
             let alias_dir = bin_dir.join(directory);
             std::fs::create_dir_all(&alias_dir)?;
@@ -878,9 +869,11 @@ impl Builder {
         for name in NDB_COMMANDS {
             self.build_freestanding(triple, "plan9-cmd", name, &ndb_bin_dir.join(name))?;
         }
-        for name in ["tlsclient", "tlssrv", "exportfs", "ramfs"] {
+        for name in ["tlsclient", "tlssrv", "exportfs", "ramfs", "ssh", "sshd", "ssh-tools"] {
             self.build_freestanding(triple, "plan9-cmd", name, &bin_dir.join(name))?;
         }
+        self.install_ssh_commands(&bin_dir)?;
+        std::fs::remove_file(bin_dir.join("ssh-tools"))?;
         let output = self.rootfs_dir().join("bin/aux/procsmoke");
         std::fs::create_dir_all(output.parent().unwrap())?;
         self.build_freestanding(triple, "plan9-cmd", "procsmoke", &output)?;
@@ -904,6 +897,9 @@ impl Builder {
             .arg(&target_dir);
         if package == "plan9-cmd" && matches!(binary, "tlsclient" | "tlssrv") {
             command.args(["--features", "tls"]);
+        }
+        if package == "plan9-cmd" && matches!(binary, "ssh" | "sshd" | "ssh-tools") {
+            command.args(["--features", "ssh"]);
         }
         if package == "plan9-cmd" && matches!(binary, "exportfs" | "ramfs") {
             command.args(["--features", binary]);
@@ -929,6 +925,26 @@ impl Builder {
         anyhow::ensure!(status.success(), "{package} build failed for {triple}");
         std::fs::copy(target_dir.join(triple).join("release").join(binary), image)
             .with_context(|| format!("Failed to install {}", image.display()))?;
+        Ok(())
+    }
+
+    fn install_ssh_commands(&self, release: &Path) -> Result<()> {
+        let root = self.rootfs_dir();
+        for (path, binary) in [
+            ("usr/sbin/sshd", "sshd"),
+            ("usr/bin/ssh", "ssh"),
+            ("usr/bin/scp", "ssh-tools"),
+            ("usr/bin/sftp", "ssh-tools"),
+            ("usr/bin/ssh-keygen", "ssh-tools"),
+            ("usr/bin/ssh-copy-id", "ssh-tools"),
+            ("usr/bin/ssh-agent", "ssh-tools"),
+            ("usr/bin/ssh-add", "ssh-tools"),
+            ("usr/libexec/sftp-server", "ssh-tools"),
+        ] {
+            let output = root.join(path);
+            std::fs::create_dir_all(output.parent().unwrap())?;
+            std::fs::copy(release.join(binary), output)?;
+        }
         Ok(())
     }
 
@@ -1011,15 +1027,6 @@ impl Builder {
                 .join("SarasaTermSC-Regular.ttf"))?;
         }
 
-        // Install the Bash and SSH ports into /bin (x86_64-only).
-        // NOTE: /rc/bin/rc is installed by install_cmds() from the real
-        // plan9-cmd shell; do not overwrite it with the (broken) bash ELF.
-        if self.is_x86_64() {
-            std::fs::create_dir_all(self.rootfs_dir().join("bin"))?;
-            std::fs::copy(&self.bash_elf_source(), self.rootfs_dir().join("bin").join("bash"))?;
-            std::fs::copy(&self.ssh_elf_source(), self.rootfs_dir().join("bin").join("ssh"))?;
-        }
-        
         // Make them executable
         #[cfg(unix)]
         {
@@ -1034,17 +1041,6 @@ impl Builder {
                 std::fs::set_permissions(&self.init_boot_elf(), perms)?;
             }
 
-            if self.is_x86_64() {
-                for p in [
-                    self.rootfs_dir().join("bin").join("bash"),
-                    self.rootfs_dir().join("bin").join("ssh"),
-                    self.rootfs_dir().join("rc").join("bin").join("rc"),
-                ] {
-                    let mut perms = std::fs::metadata(&p)?.permissions();
-                    perms.set_mode(0o755);
-                    std::fs::set_permissions(&p, perms)?;
-                }
-            }
         }
 
         if self.has_user_space() {
@@ -1234,5 +1230,19 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     
+    Ok(())
+}
+
+fn copy_root_tree(source: &Path, destination: &Path) -> Result<()> {
+    std::fs::create_dir_all(destination)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let target = destination.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_root_tree(&entry.path(), &target)?;
+        } else if entry.file_type()?.is_file() {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
     Ok(())
 }
