@@ -7,10 +7,10 @@
 //! filesystem node ID. Cloning a channel preserves its identity and flags.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::fmt::Write;
 
 use crate::dev::{devtype, qidtype, Chan, Dev, DirEntry, Error as DevError, Qid};
 use crate::plan9_common::sync::Mutex;
@@ -117,14 +117,39 @@ impl FatDevice for SdBlock {
 
 pub struct FsDev {
     units: Mutex<Vec<Option<Arc<dyn Filesystem>>>>,
-    names: Mutex<BTreeMap<u64, Vec<u8>>>,
+    names: Mutex<Vec<(u64, Vec<u8>)>>,
 }
 
 impl FsDev {
     pub fn new() -> Self {
         Self {
             units: Mutex::new(Vec::new()),
-            names: Mutex::new(BTreeMap::new()),
+            names: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn cache_name(&self, path: u64, name: &[u8]) -> Result<(), DevError> {
+        let mut names = self.names.lock();
+        match names.binary_search_by_key(&path, |(id, _)| *id) {
+            Ok(index) if names[index].1 == name => Ok(()),
+            Ok(index) => {
+                names[index].1 = copy_name(name)?;
+                Ok(())
+            }
+            Err(index) => {
+                let name = copy_name(name)?;
+                names.try_reserve(1).map_err(|_| DevError::Enomem)?;
+                names.insert(index, (path, name));
+                Ok(())
+            }
+        }
+    }
+
+    fn cached_name(&self, path: u64) -> Result<Vec<u8>, DevError> {
+        let names = self.names.lock();
+        match names.binary_search_by_key(&path, |(id, _)| *id) {
+            Ok(index) => copy_name(&names[index].1),
+            Err(_) => Ok(Vec::new()),
         }
     }
 
@@ -151,14 +176,14 @@ impl FsDev {
             return Err(Error::Eio);
         }
 
-        let source: Arc<dyn FsBlockReader> = Arc::new(SdBlock { unit });
+        let source: Arc<dyn FsBlockReader> = Arc::try_new(SdBlock { unit }).map_err(|_| Error::Enomem)?;
         let mut boot = [0; 512];
         read_exact(source.as_ref(), 0, &mut boot)?;
         if &boot[3..11] == b"NTFS    " {
-            return Ok(Arc::new(NtfsFilesystem::new(source)?));
+            return Ok(Arc::try_new(NtfsFilesystem::new(source)?).map_err(|_| Error::Enomem)?);
         }
         if be32(&boot, 0) == 0x5846_5342 {
-            return Ok(Arc::new(XfsFilesystem::new(source)?));
+            return Ok(Arc::try_new(XfsFilesystem::new(source)?).map_err(|_| Error::Enomem)?);
         }
 
         // EXT and UFS volumes may contain a boot signature in their
@@ -167,17 +192,16 @@ impl FsDev {
             let mut magic = [0; 2];
             read_exact(source.as_ref(), 1080, &mut magic)?;
             if le16(&magic, 0) == 0xEF53 {
-                return Ok(Arc::new(ExtFilesystem::new(source)?));
+                return Ok(Arc::try_new(ExtFilesystem::new(source)?).map_err(|_| Error::Enomem)?);
             }
         }
         if let Some(fs) = UfsFilesystem::probe(source)? {
-            return Ok(Arc::new(fs));
+            return Ok(Arc::try_new(fs).map_err(|_| Error::Enomem)?);
         }
         if boot[510..] == [0x55, 0xAA] {
-            return Ok(Arc::new(FatImage::with_code_page(
-                Box::new(SdBlock { unit }),
-                code_page,
-            )?));
+            let device = Box::try_new(SdBlock { unit }).map_err(|_| Error::Enomem)?;
+            return Ok(Arc::try_new(FatImage::with_code_page(device, code_page)?)
+                .map_err(|_| Error::Enomem)?);
         }
         Err(Error::Einval)
     }
@@ -197,8 +221,10 @@ impl FsDev {
         let fs = Self::detect(unit, code_page.unwrap_or_default())?;
         Self::check_code_page(fs.as_ref(), code_page)?;
         let mut units = self.units.lock();
-        while units.len() <= unit {
-            units.push(None);
+        if unit >= units.len() {
+            let extra = unit + 1 - units.len();
+            units.try_reserve(extra).map_err(|_| plan9_common::error::Error::Enomem)?;
+            units.resize_with(unit + 1, || None);
         }
         let fs = units[unit].get_or_insert(fs);
         Self::check_code_page(fs.as_ref(), code_page)?;
@@ -224,9 +250,71 @@ impl FsDev {
             return Err(DevError::Erofs);
         }
         let (unit, node) = decode(ch.qid.path);
-        let fs = self.get_or_create(unit, None).map_err(|_| DevError::Enoent)?;
+        let fs = self.get_or_create(unit, None).map_err(walk_error)?;
         Ok((unit, node, fs))
     }
+}
+
+fn copy_name(name: &[u8]) -> Result<Vec<u8>, DevError> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(name.len()).map_err(|_| DevError::Enomem)?;
+    copy.extend_from_slice(name);
+    Ok(copy)
+}
+
+fn walk_error(error: plan9_common::error::Error) -> DevError {
+    match error {
+        plan9_common::error::Error::Enomem => DevError::Enomem,
+        _ => DevError::Enoent,
+    }
+}
+
+fn read_error(error: plan9_common::error::Error) -> DevError {
+    match error {
+        plan9_common::error::Error::Enomem => DevError::Enomem,
+        _ => DevError::Eio,
+    }
+}
+
+fn read_slice(text: &[u8], buf: &mut [u8], offset: u64) -> usize {
+    let start = offset.min(text.len() as u64) as usize;
+    let count = buf.len().min(text.len() - start);
+    buf[..count].copy_from_slice(&text[start..start + count]);
+    count
+}
+
+fn directory_text(entries: Vec<plan9_fs::FsNode>) -> Result<String, DevError> {
+    let mut names = Vec::new();
+    names.try_reserve_exact(entries.len()).map_err(|_| DevError::Enomem)?;
+    let mut length = 0usize;
+    for entry in entries {
+        let name = match String::from_utf8(entry.name) {
+            Ok(name) => name,
+            Err(error) => {
+                let bytes = error.as_bytes();
+                let capacity = bytes.len().checked_mul(3).ok_or(DevError::Enomem)?;
+                let mut name = String::new();
+                name.try_reserve_exact(capacity).map_err(|_| DevError::Enomem)?;
+                for chunk in bytes.utf8_chunks() {
+                    name.push_str(chunk.valid());
+                    if !chunk.invalid().is_empty() {
+                        name.push('\u{fffd}');
+                    }
+                }
+                name
+            }
+        };
+        length = length.checked_add(name.len() + 1).ok_or(DevError::Enomem)?;
+        names.push(name);
+    }
+    names.sort_unstable();
+    let mut text = String::new();
+    text.try_reserve_exact(length).map_err(|_| DevError::Enomem)?;
+    for name in names {
+        text.push_str(&name);
+        text.push('\n');
+    }
+    Ok(text)
 }
 
 fn disk_error(error: plan9_common::error::Error) -> DevError {
@@ -362,6 +450,7 @@ impl Dev for FsDev {
         }
         let fs = self.get_or_create(unit, code_page).map_err(disk_error)?;
         let mut qid = self.root_qid(unit, &fs);
+        qid.path |= view;
         if writable {
             let fat = fs.fat32().ok_or(DevError::Erofs)?;
             let disk = crate::devsd::SdDev::get_global()
@@ -374,9 +463,9 @@ impl Dev for FsDev {
                 }
                 return Err(disk_error(error));
             }
+        } else if fs.fat32().is_none() {
+            self.cache_name(qid.path, b"fs")?;
         }
-        qid.path |= view;
-        self.names.lock().insert(qid.path, b"fs".to_vec());
         Ok(Chan::new(devtype::FS, qid, 0))
     }
 
@@ -386,7 +475,7 @@ impl Dev for FsDev {
                 return Ok(Some(ch.qid));
             }
             let unit = Self::parse_sd_spec(name).ok_or(DevError::Enoent)?;
-            let fs = self.get_or_create(unit, None).map_err(|_| DevError::Enoent)?;
+            let fs = self.get_or_create(unit, None).map_err(walk_error)?;
             ch.qid = self.root_qid(unit, &fs);
             return Ok(Some(ch.qid));
         }
@@ -413,6 +502,9 @@ impl Dev for FsDev {
         let id = fs.lookup(node, name.as_bytes()).map_err(disk_error)?;
         let info = fs.node_info(id).map_err(disk_error)?;
         let path = encode(unit, id) | (ch.qid.path & VIEW_MASK);
+        if fs.fat32().is_none() {
+            self.cache_name(path, name.as_bytes())?;
+        }
         ch.qid = Qid::new(
             path,
             0,
@@ -422,9 +514,6 @@ impl Dev for FsDev {
                 qidtype::FILE
             },
         );
-        if fs.fat32().is_none() {
-            self.names.lock().insert(path, name.as_bytes().to_vec());
-        }
         Ok(Some(ch.qid))
     }
 
@@ -475,49 +564,24 @@ impl Dev for FsDev {
         if ch.qid.path == FS_TOP {
             let sd = crate::devsd::SdDev::get_global();
             let mut text = String::new();
+            let line_capacity = 3 + crate::devsd::SD_MAX_UNITS.ilog10() as usize + 1;
+            text.try_reserve_exact(crate::devsd::SD_MAX_UNITS * line_capacity)
+                .map_err(|_| DevError::Enomem)?;
             for unit in 0..crate::devsd::SD_MAX_UNITS {
                 if let Some(u) = sd.get_unit(unit) {
                     if u.online.load(core::sync::atomic::Ordering::SeqCst) {
-                        text.push_str("sd");
-                        text.push_str(&unit.to_string());
-                        text.push('\n');
+                        writeln!(text, "sd{unit}").map_err(|_| DevError::Eio)?;
                     }
                 }
             }
-            let start = offset as usize;
-            if start >= text.len() {
-                return Ok(0);
-            }
-            let bytes = text.as_bytes();
-            let end = core::cmp::min(start + buf.len(), bytes.len());
-            let n = end - start;
-            buf[..n].copy_from_slice(&bytes[start..end]);
-            return Ok(n);
+            return Ok(read_slice(text.as_bytes(), buf, offset));
         }
 
         let (_, node, fs) = self.node_of(ch)?;
-        let info = fs.node_info(node).map_err(|_| DevError::Eio)?;
+        let info = fs.node_info(node).map_err(read_error)?;
         if info.is_dir {
-            let entries = fs.list_dir(node).map_err(|_| DevError::Eio)?;
-            let mut names: Vec<String> = entries
-                .iter()
-                .map(|e| String::from_utf8_lossy(&e.name).into_owned())
-                .collect();
-            names.sort();
-            let mut text = String::new();
-            for n in names {
-                text.push_str(&n);
-                text.push('\n');
-            }
-            let start = offset as usize;
-            if start >= text.len() {
-                return Ok(0);
-            }
-            let bytes = text.as_bytes();
-            let end = core::cmp::min(start + buf.len(), bytes.len());
-            let n = end - start;
-            buf[..n].copy_from_slice(&bytes[start..end]);
-            return Ok(n);
+            let entries = fs.list_dir(node).map_err(read_error)?;
+            return Ok(read_slice(directory_text(entries)?.as_bytes(), buf, offset));
         }
 
         crate::filemapping::sync_io(
@@ -525,7 +589,7 @@ impl Dev for FsDev {
             offset..offset.saturating_add(buf.len() as u64),
             false,
         )?;
-        fs.read_file(node, offset, buf).map_err(|_| DevError::Eio)
+        fs.read_file(node, offset, buf).map_err(read_error)
     }
 
     fn stat(&mut self, ch: &mut Chan) -> Result<DirEntry, DevError> {
@@ -537,27 +601,13 @@ impl Dev for FsDev {
                 atime: 0,
                 mtime: 0,
                 length: 0,
-                name: b"fs".to_vec(),
+                name: copy_name(b"fs")?,
                 uid: 0,
                 gid: 0,
             });
         }
         let (_, node, fs) = self.node_of(ch)?;
-        let info = fs.node_info(node).map_err(|_| DevError::Eio)?;
-        let (name, atime, mtime) = if let Some(fat) = fs.fat32() {
-            let (atime, mtime) = fat.times(node).map_err(disk_error)?;
-            (info.name.clone(), atime, mtime)
-        } else {
-            (
-                self.names
-                    .lock()
-                    .get(&ch.qid.path)
-                    .cloned()
-                    .unwrap_or_default(),
-                0,
-                0,
-            )
-        };
+        let info = fs.node_info(node).map_err(read_error)?;
         let mut mode = plan9_mode(&info);
         if !info.is_dir && ch.qid.path & NOEXEC_VIEW != 0 {
             mode &= !0o111;
@@ -565,6 +615,12 @@ impl Dev for FsDev {
         if fs.fat32().is_some() && ch.qid.path & WRITE_VIEW == 0 {
             mode &= !0o222;
         }
+        let (name, atime, mtime) = if let Some(fat) = fs.fat32() {
+            let (atime, mtime) = fat.times(node).map_err(disk_error)?;
+            (info.name, atime, mtime)
+        } else {
+            (self.cached_name(ch.qid.path)?, 0, 0)
+        };
         Ok(DirEntry {
             dev: devtype::FS,
             qid: ch.qid,
@@ -667,5 +723,89 @@ impl Dev for FsDev {
 
     fn name(&self) -> &'static str {
         "fs"
+    }
+}
+
+#[cfg(test)]
+#[test_case]
+fn name_cache_allocation_failure_preserves_entries() {
+    let fs = FsDev::new();
+    let insert = crate::heap::fail_allocation_on(2, || fs.cache_name(42, b"old"));
+    assert!(matches!(insert, Err(DevError::Enomem)));
+    assert!(fs.cached_name(42).unwrap().is_empty());
+
+    fs.cache_name(42, b"old").unwrap();
+    let rename = crate::heap::fail_allocation_on(1, || fs.cache_name(42, b"new"));
+    assert!(matches!(rename, Err(DevError::Enomem)));
+    assert_eq!(fs.cached_name(42).unwrap(), b"old");
+    fs.cache_name(42, b"new").unwrap();
+    assert_eq!(fs.cached_name(42).unwrap(), b"new");
+}
+
+#[cfg(test)]
+#[test_case]
+fn fat_lookup_recovers_from_each_allocation_failure() {
+    use plan9_common::error::{Error, Result};
+    use plan9_fs::fat::lfn_checksum;
+
+    struct TestDisk;
+    impl FatDevice for TestDisk {
+        fn sector_size(&self) -> usize { 512 }
+        fn total_sectors(&self) -> u64 { 70_000 }
+        fn write_sector(&self, _: u32, _: &[u8]) -> Result<()> { Err(Error::Erofs) }
+        fn flush(&self) -> Result<()> { Ok(()) }
+
+        fn read_sector(&self, sector: u32, buf: &mut [u8]) -> Result<()> {
+            buf.fill(0);
+            match sector {
+                0 => {
+                    buf[..3].copy_from_slice(&[0xeb, 0x58, 0x90]);
+                    buf[11..13].copy_from_slice(&512u16.to_le_bytes());
+                    buf[13] = 1;
+                    buf[14..16].copy_from_slice(&32u16.to_le_bytes());
+                    buf[16] = 1;
+                    buf[32..36].copy_from_slice(&70_000u32.to_le_bytes());
+                    buf[36..40].copy_from_slice(&600u32.to_le_bytes());
+                    buf[44..48].copy_from_slice(&2u32.to_le_bytes());
+                    buf[510..512].copy_from_slice(&[0x55, 0xaa]);
+                }
+                32 => {
+                    buf[4..8].copy_from_slice(&0x0fff_ffffu32.to_le_bytes());
+                    buf[8..12].copy_from_slice(&0x0fff_ffffu32.to_le_bytes());
+                }
+                632 => {
+                    let alias = b"LONGFI~1TXT";
+                    buf[0] = 0x41;
+                    buf[11] = 0x0f;
+                    buf[13] = lfn_checksum(alias);
+                    for (c, offset) in "Long file.txt".encode_utf16()
+                        .zip([1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30])
+                    {
+                        buf[offset..offset + 2].copy_from_slice(&c.to_le_bytes());
+                    }
+                    buf[32..43].copy_from_slice(alias);
+                    buf[64..75].copy_from_slice(b"SECOND  TXT");
+                }
+                _ => return Err(Error::Eio),
+            }
+            Ok(())
+        }
+    }
+
+    for allocation in 1.. {
+        let image = FatImage::new(Box::new(TestDisk)).unwrap();
+        image.check_writable().unwrap();
+        let root = image.root_id();
+        let (result, failed) = crate::heap::with_allocation_failure(allocation, || {
+            image.lookup(root, b"long file.txt")
+        });
+        if !failed {
+            assert_eq!(result, Ok(2));
+            return;
+        }
+        assert_eq!(result, Err(Error::Enomem));
+        assert_eq!(image.lookup(root, b"long file.txt"), Ok(2));
+        assert_eq!(image.lookup(root, b"LONGFI~1.TXT"), Ok(2));
+        assert_eq!(image.lookup(root, b"second.txt"), Ok(3));
     }
 }

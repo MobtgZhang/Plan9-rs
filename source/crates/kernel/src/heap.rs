@@ -146,14 +146,21 @@ static FAIL_ALLOCATION_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// Fail the nth allocation on the caller's CPU in a nonblocking test scope.
 #[cfg(any(test, feature = "init-recovery-heap-fault"))]
 pub(crate) fn fail_allocation_on<T>(nth: usize, operation: impl FnOnce() -> T) -> T {
+    let (result, failed) = with_allocation_failure(nth, operation);
+    assert!(failed);
+    result
+}
+
+#[cfg(any(test, feature = "init-recovery-heap-fault"))]
+pub(crate) fn with_allocation_failure<T>(nth: usize, operation: impl FnOnce() -> T) -> (T, bool) {
     assert!(nth != 0);
     let cpu = crate::smp::current_cpu();
     assert_eq!(FAIL_ALLOCATION_CPU.swap(cpu, Ordering::Relaxed), usize::MAX);
     assert_eq!(FAIL_ALLOCATION_AFTER.swap(nth, Ordering::Relaxed), 0);
     let result = operation();
-    assert_eq!(FAIL_ALLOCATION_AFTER.swap(0, Ordering::Relaxed), 0);
+    let failed = FAIL_ALLOCATION_AFTER.swap(0, Ordering::Relaxed) == 0;
     FAIL_ALLOCATION_CPU.store(usize::MAX, Ordering::Relaxed);
-    result
+    (result, failed)
 }
 
 unsafe impl GlobalAlloc for KernelHeap {
