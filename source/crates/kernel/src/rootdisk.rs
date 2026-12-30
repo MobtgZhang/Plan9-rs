@@ -9,7 +9,7 @@ use crate::rootfs::{AclEntry, RamNode, RootFsDev};
 const BLOCK: usize = 4096;
 const DISK_MAGIC: &[u8; 8] = b"P9ROOT1\0";
 const SLOT_MAGIC: &[u8; 8] = b"P9SLOT1\0";
-const MAX_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_NODES: u64 = 16_384;
 const HASH_SEED: u64 = 0xcbf29ce484222325;
 const NODE_HEADER_BYTES: u64 = 11 * 8;
