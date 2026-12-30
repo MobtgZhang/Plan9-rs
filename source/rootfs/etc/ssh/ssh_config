@@ -1,0 +1,7 @@
+Include /etc/ssh/ssh_config.d/*.conf
+
+# Confirm unfamiliar host fingerprints on the local console and save them in ~/.ssh/known_hosts.
+Host *
+    StrictHostKeyChecking ask
+    PubkeyAuthentication yes
+    PasswordAuthentication yes

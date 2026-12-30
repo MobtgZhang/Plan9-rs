@@ -1,6 +1,9 @@
 # Workspace-level .cargo/config.toml
 # These settings apply to all workspace members unless overridden.
 
+[target.'cfg(target_os = "none")']
+rustflags = ["--cfg", "getrandom_backend=\"custom\""]
+
 [target.x86_64-unknown-none]
 runner = "none"
 rustflags = ["--cfg", "aes_force_soft"]

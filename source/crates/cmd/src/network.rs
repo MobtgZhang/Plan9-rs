@@ -660,7 +660,45 @@ pub fn netcat(argc: usize, argv: *const *const u8) -> i32 {
     )
 }
 
+pub struct TcpListener {
+    control: File,
+    id: u32,
+}
+
+impl TcpListener {
+    pub fn bind(address: &str) -> Result<Self, &'static str> {
+        let (control, id) = tcp_control(address, "announce")?;
+        Ok(Self { control, id })
+    }
+
+    pub fn accept(&self) -> Result<i64, &'static str> {
+        let accepted = File::open(format_args!("/net/tcp/{}/listen", self.id), syscall::OREAD | syscall::OCEXEC)
+            .map_err(|_| "cannot accept TCP connection")?;
+        tcp_data(accepted.id()?)
+    }
+
+    pub fn descriptor(&self) -> i64 {
+        self.control.0
+    }
+}
+
 pub fn open_tcp(address: &str, listen: bool) -> Result<i64, &'static str> {
+    if listen {
+        return TcpListener::bind(address)?.accept();
+    }
+    let (_ctl, id) = tcp_control(address, "connect")?;
+    tcp_data(id)
+}
+
+fn tcp_data(id: u32) -> Result<i64, &'static str> {
+    let data = File::open(format_args!("/net/tcp/{id}/data"), syscall::ORDWR | syscall::OCEXEC)
+        .map_err(|_| "cannot open TCP data channel")?;
+    let fd = data.0;
+    core::mem::forget(data);
+    Ok(fd)
+}
+
+fn tcp_control(address: &str, action: &str) -> Result<(File, u32), &'static str> {
     let address = address.strip_prefix("net!").unwrap_or(address);
     let address = address.strip_prefix("tcp!").unwrap_or(address);
     let (host, service) = address.split_once('!').ok_or("expected host!service")?;
@@ -678,23 +716,9 @@ pub fn open_tcp(address: &str, listen: bool) -> Result<i64, &'static str> {
         let ctl = File::open(format_args!("{clone}"), syscall::ORDWR | syscall::OCEXEC)
             .map_err(|_| "cannot open TCP clone")?;
         let conversation = ctl.id()?;
-        let action = if listen { "announce" } else { "connect" };
-        if ctl.write(Text::new(format_args!("{action} {destination}"))?.as_bytes()).is_err() {
-            continue;
+        if ctl.write(Text::new(format_args!("{action} {destination}"))?.as_bytes()).is_ok() {
+            return Ok((ctl, conversation));
         }
-        let accepted;
-        let data_id = if listen {
-            accepted = File::open(format_args!("/net/tcp/{conversation}/listen"), syscall::OREAD | syscall::OCEXEC)
-                .map_err(|_| "cannot accept TCP connection")?;
-            accepted.id()?
-        } else {
-            conversation
-        };
-        let data = File::open(format_args!("/net/tcp/{data_id}/data"), syscall::ORDWR | syscall::OCEXEC)
-            .map_err(|_| "cannot open TCP data channel")?;
-        let fd = data.0;
-        core::mem::forget(data);
-        return Ok(fd);
     }
 }
 

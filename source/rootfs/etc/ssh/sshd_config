@@ -1,0 +1,12 @@
+Include /etc/ssh/sshd_config.d/*.conf
+
+# Uncommented directives are read in order. The first value of each wins.
+# Port 22
+# ListenAddress *
+# HostKey /etc/ssh/ssh_host_ed25519_key
+# PasswordAuthentication no
+# PubkeyAuthentication yes
+PermitRootLogin no
+# StrictModes yes
+# AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/authorized_keys/%u
+Subsystem sftp /usr/libexec/sftp-server

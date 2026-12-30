@@ -13,11 +13,18 @@ plan9-security = { path = "../security", optional = true }
 plan9-servers = { path = "../servers", default-features = false, optional = true }
 plan9_libregexp = { path = "../libregexp", optional = true }
 zeroize = { version = "1.9.0", default-features = false }
+getrandom = { version = "0.4", optional = true }
+base64ct = { version = "1.8", default-features = false, optional = true }
+hmac = { version = "0.12", default-features = false, optional = true }
+sha1 = { version = "0.10", default-features = false, optional = true }
+# This revision includes SSH channel half-close and server exit status support.
+sunset = { git = "https://github.com/mkj/sunset", rev = "bf8dd1f0691a7ad489532121f7dec6150a1313ef", features = ["alloc", "openssh-key"], optional = true }
 
 [features]
 tls = ["dep:plan9-security"]
 exportfs = ["dep:plan9-servers", "dep:plan9_libregexp"]
 ramfs = ["dep:plan9-servers"]
+ssh = ["dep:base64ct", "dep:getrandom", "dep:hmac", "dep:sha1", "dep:sunset"]
 
 [lib]
 name = "cmd"
@@ -289,3 +296,18 @@ required-features = ["exportfs"]
 name = "ramfs"
 path = "src/bin/ramfs.rs"
 required-features = ["ramfs"]
+
+[[bin]]
+name = "ssh"
+path = "src/bin/ssh.rs"
+required-features = ["ssh"]
+
+[[bin]]
+name = "sshd"
+path = "src/bin/sshd.rs"
+required-features = ["ssh"]
+
+[[bin]]
+name = "ssh-tools"
+path = "src/bin/ssh-tools.rs"
+required-features = ["ssh"]
