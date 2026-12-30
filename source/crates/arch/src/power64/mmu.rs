@@ -11,13 +11,33 @@ const H_ENTER: u64 = 8;
 const H_READ: u64 = 12;
 const H_AVPN: u64 = 1 << 31;
 const VSID_BASE: u64 = 0xa400_0000;
+const VSID_CPU_SHIFT: u32 = 20;
 const SEGMENT_SHIFT: u32 = 28;
 const PAGE_MASK: u64 = !(paging::PAGESIZE as u64 - 1);
-const CACHE_ENTRIES: usize = 1024;
+const CACHE_SETS: usize = 256;
+const CACHE_WAYS: usize = 4;
 
-static ROOT: AtomicU64 = AtomicU64::new(0);
+static ROOTS: [AtomicU64; cpu::MAX_CPUS] = [const { AtomicU64::new(0) }; cpu::MAX_CPUS];
+static REMOTE_INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
 static GROUP_MASK: AtomicU64 = AtomicU64::new(0);
-static CACHE: Spinlock<[Translation; CACHE_ENTRIES]> = Spinlock::new([Translation::EMPTY; CACHE_ENTRIES]);
+static CACHES: [Spinlock<[TranslationSet; CACHE_SETS]>; cpu::MAX_CPUS] =
+    [const { Spinlock::new([TranslationSet::EMPTY; CACHE_SETS]) }; cpu::MAX_CPUS];
+
+#[derive(Clone, Copy)]
+struct TranslationSet {
+    entries: [Translation; CACHE_WAYS],
+    next: usize,
+}
+
+impl TranslationSet {
+    const EMPTY: Self = Self { entries: [Translation::EMPTY; CACHE_WAYS], next: 0 };
+
+    fn replacement(&mut self) -> &mut Translation {
+        let slot = self.entries.iter().position(|entry| entry.page == u64::MAX).unwrap_or(self.next);
+        self.next = (slot + 1) % CACHE_WAYS;
+        &mut self.entries[slot]
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Translation {
@@ -47,10 +67,14 @@ pub fn init() {
     unsafe { asm!("slbia", "isync", options(nostack)); }
 }
 
-pub fn cr3_read() -> PhysAddr { PhysAddr::new(ROOT.load(Ordering::Relaxed)) }
+pub fn cr3_read() -> PhysAddr { PhysAddr::new(ROOTS[cpu::cpu_id()].load(Ordering::Relaxed)) }
 
 pub fn cr3_write(root: PhysAddr) {
-    if ROOT.swap(root.as_u64(), Ordering::Relaxed) != root.as_u64() { flush_tlb(); }
+    let current = &ROOTS[cpu::cpu_id()];
+    if current.load(Ordering::Relaxed) != root.as_u64() {
+        flush_tlb();
+        current.store(root.as_u64(), Ordering::Relaxed);
+    }
 }
 
 pub use cr3_write as switch_page_table;
@@ -59,19 +83,43 @@ pub use cr3_write as switch_page_table_safe;
 pub fn cr2_read() -> u64 { cpu::read_spr::<19>() }
 
 pub fn flush_tlb() {
-    for entry in CACHE.lock().iter_mut() { entry.remove(); }
+    for set in CACHES[cpu::cpu_id()].lock().iter_mut() {
+        for entry in &mut set.entries {
+            entry.remove();
+        }
+    }
     unsafe { asm!("slbia", "isync", options(nostack)); }
 }
 
 pub fn invlpg(virt: VirtAddr) {
-    let page = virt.as_u64() & PAGE_MASK;
-    let index = cache_index(page);
-    let mut cache = CACHE.lock();
-    if cache[index].page == page { cache[index].remove(); }
+    invalidate_root_page(cr3_read(), virt);
 }
 
+/// The scheduler lock keeps the address space installed while its HPTEs
+/// are removed. H_REMOVE invalidates cached translations of each HPTE.
+pub fn invalidate_root_page(root: PhysAddr, virt: VirtAddr) {
+    if root.is_null() {
+        return;
+    }
+    let page = virt.as_u64() & PAGE_MASK;
+    let index = cache_index(page);
+    for (id, (active, cache)) in ROOTS.iter().zip(&CACHES).enumerate() {
+        if active.load(Ordering::Relaxed) == root.as_u64() {
+            let mut cache = cache.lock();
+            if let Some(entry) = cache[index].entries.iter_mut().find(|entry| entry.page == page) {
+                entry.remove();
+                if id != cpu::cpu_id() {
+                    REMOTE_INVALIDATIONS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
+pub fn remote_invalidations() -> u64 { REMOTE_INVALIDATIONS.load(Ordering::Relaxed) }
+
 fn cache_index(page: u64) -> usize {
-    ((page >> 12) ^ (page >> 22) ^ (page >> 32)) as usize % CACHE_ENTRIES
+    ((page >> 12) ^ (page >> 22) ^ (page >> 32)) as usize % CACHE_SETS
 }
 
 pub fn refill(address: u64, write: bool, execute: bool, segment_miss: bool) -> bool {
@@ -87,7 +135,11 @@ pub fn refill(address: u64, write: bool, execute: bool, segment_miss: bool) -> b
 
     let segment = address >> SEGMENT_SHIFT;
     let offset = address & ((1 << SEGMENT_SHIFT) - 1);
-    let vsid = VSID_BASE | segment;
+    let cpu = cpu::cpu_id();
+    // The PTEG mask can discard the high CPU bits. Mix the CPU into the low
+    // bits too so that the same page on many CPUs does not fill one PTEG pair.
+    let cpu_bits = cpu as u64;
+    let vsid = (VSID_BASE + (cpu_bits << VSID_CPU_SHIFT)) | (segment ^ (cpu_bits * 0x101));
     if segment_miss {
         let key = (vsid << 12) | 0x400;
         let effective = (segment << SEGMENT_SHIFT) | (1 << 27) | (segment % 31 + 1);
@@ -96,9 +148,12 @@ pub fn refill(address: u64, write: bool, execute: bool, segment_miss: bool) -> b
     }
 
     let page = address & PAGE_MASK;
-    let mut cache = CACHE.lock();
-    let entry = &mut cache[cache_index(page)];
-    if entry.page == page { return segment_miss; }
+    let mut cache = CACHES[cpu].lock();
+    let set = &mut cache[cache_index(page)];
+    if set.entries.iter().any(|entry| entry.page == page) { return segment_miss; }
+    // Keep colliding instruction and data translations installed together so
+    // a retried memory instruction can make progress.
+    let entry = set.replacement();
     entry.remove();
 
     let hash = vsid ^ (offset >> 12);

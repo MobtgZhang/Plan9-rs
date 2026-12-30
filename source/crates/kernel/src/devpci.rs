@@ -29,7 +29,7 @@ pub(crate) fn virtio_mmio(bars: &[PciBarResource; 6], base: u64, length: u32) ->
     #[cfg(target_arch = "powerpc64")]
     return crate::power64::pci::memory_address(base, length);
     #[cfg(target_arch = "powerpc")]
-    return pci::uni_north_memory_address(base, length);
+    return plan9_arch::power32::pci::memory_address(base, length);
     #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
     {
         let address = unsafe { crate::vm::map_phys_range(base, length) };
@@ -52,6 +52,8 @@ fn path(bus: u8, device: u8, function: u8) -> u64 {
 
 pub(crate) fn record_bars(device: &PciDevice) {
     let bars = device.probe_bars();
+    #[cfg(target_arch = "powerpc")]
+    let bars = crate::power32::pci::assign_booke_bars(device, bars);
     BARS.lock().insert(path(device.bus, device.dev, device.func), bars);
 }
 

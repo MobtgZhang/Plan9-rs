@@ -262,6 +262,10 @@ fn prepare_handoff(
     let pseries_pci = pseries::pci(firmware);
     #[cfg(target_arch = "powerpc64")]
     let pseries_power = pseries::power_tokens(firmware);
+    #[cfg(target_arch = "powerpc64")]
+    let pseries_cpus = pseries::cpus(firmware);
+    #[cfg(not(target_arch = "powerpc64"))]
+    let pseries_cpus: Option<handoff::PseriesCpus> = None;
     #[cfg(not(target_arch = "powerpc64"))]
     let pseries_power = handoff::PseriesPower::default();
     #[cfg(not(target_arch = "powerpc64"))]
@@ -289,7 +293,7 @@ fn prepare_handoff(
             map.push_loaded_kernel(kernel)?;
         }
         Some(())
-    }, modules, routes, have_seed.then_some(&seed), pseries_pci, pseries_power, cmdline, uni_north_pci);
+    }, modules, routes, have_seed.then_some(&seed), pseries_pci, pseries_power, pseries_cpus.as_ref(), cmdline, uni_north_pci);
     for byte in &mut seed {
         unsafe { core::ptr::write_volatile(byte, 0) };
     }

@@ -35,6 +35,26 @@
     .section .text._start, "ax"
     .global _start
 _start:
+    bl      .Lsetup_cpu
+    la.pcrel $sp, _bootstack_top
+    bl      kstart
+1:  b       1b
+
+    .global loongarch_secondary_start
+loongarch_secondary_start:
+    bl      .Lsetup_cpu
+    /* EDK2 clears the CPU mailboxes before handing off. Derive the stack
+     * from CPUID, using the layout in smp/virt.rs. */
+    csrrd   $t0, 0x20                   /* CSR.CPUID */
+    andi    $t0, $t0, 0x3ff
+    addi.d  $t0, $t0, 1
+    slli.d  $t0, $t0, 17                /* 128 KiB per CPU */
+    la.pcrel $sp, VIRT_CPU_STACKS
+    add.d   $sp, $sp, $t0
+    addi.d  $sp, $sp, -544              /* Trap frame and FP state */
+    bl      virt_secondary_main
+
+.Lsetup_cpu:
     /* DMW0: VSEG 0, MAT=1 (coherent cached), PLV0.  Keep the low kernel
      * image, boot stack and low data pointers mapped. */
     li.d    $t0, 0x0000000000000011
@@ -71,10 +91,8 @@ _start:
     la.pcrel $t0, _user_trap_refill
     csrwr   $t0, 0x88                    /* CSR.TLBRENTRY */
 
-    /* KS0 (saved-data register 0) = user trap frame base.  The trap
-     * entries swap it with the user $sp, mirroring RISC-V's sscratch. */
-    la.pcrel $t0, _user_trap_frame
-    csrwr   $t0, 0x30                    /* CSR.KS0 */
+    /* User entry installs this CPU's trap frame in KS0. */
+    csrwr   $zero, 0x30
 
     /* Enable paged translation: PLV=0, IE=0, PG=1. */
     li.w    $t0, 0xb0
@@ -82,23 +100,10 @@ _start:
     dbar    0
     ibar    0
 
-    /* Boot stack (from the linker script, in .bss). */
-    la.pcrel $sp, _bootstack_top
-
-    /* kstart(magic, info) — the UEFI loader passes the Multiboot2 magic
-     * in $a0 and the info pointer in $a1; forward them unchanged.  With
-     * no loader both are zero, which fails the magic check inside
-     * kstart and selects the architecture bring-up fallback path. */
-    bl      kstart
-
-1:  b       1b                          /* kstart never returns. */
+    jr      $ra
 
 /* ----------------------------------------------------------------------------
- * User trap frame area.
- *
- * 64 KiB in .bss: the top 34 u64 slots (272 bytes, 16-byte aligned at the
- * top) are the trap frame; everything below it is the scratch stack the
- * Rust handler runs on.
+ * Each CPU has a separate trap frame and handler stack.
  *
  * Trap frame layout (u64 slots — mirrors the aarch64/riscv64 frames):
  *   [i]      $r(i+1)   for i = 0..30  ($r1..$r31; sp = $r3 is [2];
@@ -107,21 +112,6 @@ _start:
  *   [32]     PRMD (offset 256, as trapped)
  *   [33]     padding
  * -------------------------------------------------------------------------- */
-
-    .section .bss.user_trap, "aw", @nobits
-    .balign 4096
-    .global _user_trap_area
-_user_trap_area:
-    .space  65536 - 34*8
-    .global _user_trap_frame
-_user_trap_frame:
-    .space  34*8
-    .global _user_trap_end
-_user_trap_end:
-    .balign 16
-    .global _user_fpregs
-_user_fpregs:
-    .space 272
 
 /* ----------------------------------------------------------------------------
  * User-mode trap entries.
@@ -132,8 +122,8 @@ _user_fpregs:
  * instruction. The separate, stackless TLB refill vector can also run
  * while the kernel is handling a syscall on this stack.
  *
- * Interrupts are off everywhere (kernel policy), so only exceptions
- * reach these entries:
+ * Interrupts are masked while running the kernel. From PLV3 these entries
+ * also handle the per-CPU timer and TLB shootdown IPI.
  *   * ECODE 11    — `syscall`: the Plan 9 gate (number in $a7 = $r11,
  *     arguments in $a0..$a5 = $r4..$r9, result returned in $a0 = $r4).
  *     The syscall instruction does not advance ERA itself, so the
@@ -190,7 +180,7 @@ _user_trap:
     csrrd   $t0, 0x1                   /* PRMD, as trapped */
     st.d    $t0,  $sp, 256
 
-    la.pcrel $t4, _user_fpregs
+    addi.d  $t4, $sp, 272
     .irp reg, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     fst.d   $f\reg, $t4, (8 * \reg)
     .endr
@@ -203,6 +193,7 @@ _user_trap:
     movgr2fcsr $fcsr0, $zero
     or      $a0, $sp, $r0
     bl      loongarch64_user_trap_handler
+    addi.d  $t4, $sp, 272
     bl      _restore_user_fp
     /* a0 = frame pointer (the syscall result sits in the $r4 slot). */
 
@@ -256,11 +247,11 @@ _user_trap:
     /* User sp (possibly rewritten by the handler) — the very last load
      * relative to the frame; after it $sp is user state. */
     ld.d    $r3,  $sp, 16
+    ibar    0
     ertn
 
     .global _restore_user_fp
 _restore_user_fp:
-    la.pcrel $t4, _user_fpregs
     .irp reg, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     fld.d   $f\reg, $t4, (8 * \reg)
     .endr

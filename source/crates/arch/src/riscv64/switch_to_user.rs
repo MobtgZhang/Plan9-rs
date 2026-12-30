@@ -56,21 +56,22 @@ pub unsafe fn switch_to_user_trampoline(pml4_phys: u64, frame_ptr: u64) -> ! {
         "csrw sstatus, {ss}",
         "csrw sscratch, {trap_frame}",
         "mv sp, {sp}",
+        "fence.i",
         "sret",
         pc = in(reg) entry,
         ss = in(reg) sstatus,
-        trap_frame = in(reg) core::ptr::addr_of!(_user_trap_frame),
+        trap_frame = in(reg) virt_trap_frame(),
         sp = in(reg) user_sp,
         options(noreturn, nostack)
     );
 }
 
-// boot.S keeps the supervisor trap frame here; `sscratch` must point at it
+// The kernel supplies this CPU's trap frame; `sscratch` must point at it
 // whenever user code runs, because the trap entry swaps sp <-> sscratch as
 // its very first instruction.  Every path that resumes user mode through
 // this function bypasses boot.S's exit restore, so it is redone here.
 extern "C" {
-    static _user_trap_frame: u8;
+    fn virt_trap_frame() -> usize;
 }
 
 /// Resume a user process after a kernel-mode syscall/trap.
@@ -87,8 +88,7 @@ extern "C" {
 ///
 /// # Safety
 /// Never returns.
-pub unsafe fn kernel_resume_user(frame_ptr: u64, pml4_phys: u64) -> ! {
-    super::mmu::cr3_write(plan9_common::types::PhysAddr::new(pml4_phys));
+pub unsafe fn resume_installed_user(frame_ptr: u64, trap_frame: usize) -> ! {
     core::arch::asm!(
         "csrw sscratch, a1",
         "mv t0, a0",
@@ -132,9 +132,10 @@ pub unsafe fn kernel_resume_user(frame_ptr: u64, pml4_phys: u64) -> ! {
         // x1 (ra) and finally x5 (t0, the frame base itself).
         "ld ra, 8(t0)",
         "ld t0, 40(t0)",
+        "fence.i",
         "sret",
         in("a0") frame_ptr,
-        in("a1") core::ptr::addr_of!(_user_trap_frame),
+        in("a1") trap_frame,
         options(noreturn, nostack)
     );
 }

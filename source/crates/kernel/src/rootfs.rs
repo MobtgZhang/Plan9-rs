@@ -58,6 +58,7 @@ pub struct RamNode {
     pub acl: Vec<AclEntry>,
     /// File contents.
     pub data: Cow<'static, [u8]>,
+    pub(super) mappings: usize,
 }
 
 impl RamNode {
@@ -172,6 +173,42 @@ pub struct RootFsDev {
 }
 
 impl RootFsDev {
+    pub(crate) fn retain_mapping(&self, id: u64) -> Result<(), DevError> {
+        let mut nodes = self.nodes.lock();
+        let node = nodes.iter_mut().find(|node| node.id == id).ok_or(DevError::Enoent)?;
+        node.mappings += 1;
+        Ok(())
+    }
+
+    pub(crate) fn release_mapping(&self, id: u64) {
+        let mut nodes = self.nodes.lock();
+        if let Some(index) = nodes.iter().position(|node| node.id == id) {
+            let node = &mut nodes[index];
+            node.mappings -= 1;
+            if node.mappings == 0 && node.parent.is_none() {
+                nodes.remove(index);
+            }
+        }
+    }
+
+    pub(crate) fn mapped_read(&self, id: u64, buf: &mut [u8], offset: u64) -> Result<usize, DevError> {
+        let nodes = self.nodes.lock();
+        let node = Self::node(&nodes, id).ok_or(DevError::Enoent)?;
+        Ok(crate::dev::read_bytes(&node.data, buf, offset))
+    }
+
+    pub(crate) fn mapped_write(&self, id: u64, buf: &[u8], offset: u64) -> Result<(), DevError> {
+        self.require_writable()?;
+        let mut nodes = self.nodes.lock();
+        let node = nodes.iter_mut().find(|node| node.id == id).ok_or(DevError::Enoent)?;
+        let start = (offset.min(node.data.len() as u64)) as usize;
+        let count = buf.len().min(node.data.len() - start);
+        if count != 0 {
+            node.writable_data(start + count)?[start..start + count].copy_from_slice(&buf[..count]);
+        }
+        Ok(())
+    }
+
     pub fn new() -> Self {
         let mut nodes = Vec::new();
         // Node 0 is `/`.
@@ -188,6 +225,7 @@ impl RootFsDev {
             mtime: 0,
             acl: Vec::new(),
             data: Cow::Borrowed(&[]),
+            mappings: 0,
         });
 
         let dev = Self {
@@ -400,6 +438,7 @@ impl RootFsDev {
             mtime: 0,
             acl: Vec::new(),
             data: data.into(),
+            mappings: 0,
         }
     }
 
@@ -484,7 +523,11 @@ impl RootFsDev {
         if nodes.iter().any(|node| node.parent == Some(id)) {
             return Err(DevError::Enotdir);
         }
-        nodes.remove(index);
+        if nodes[index].mappings == 0 {
+            nodes.remove(index);
+        } else {
+            nodes[index].parent = None;
+        }
         Ok(())
     }
 
@@ -685,7 +728,7 @@ impl Dev for RootFsDev {
             self.require_writable()?;
         }
         let who = Caller::current();
-        let mut nodes = self.nodes.lock();
+        let nodes = self.nodes.lock();
         let index = nodes.iter().position(|node| node.id == ch.qid.path).ok_or(DevError::Enoent)?;
         let node = &nodes[index];
         // Plan 9 omode: 0 = OREAD, 1 = OWRITE, 2 = ORDWR, 3 = OEXEC.
@@ -715,7 +758,11 @@ impl Dev for RootFsDev {
             return Err(DevError::Eperm);
         }
         if truncate {
-            nodes[index].resize_data(0)?;
+            drop(nodes);
+            crate::filemapping::sync_io((ch.dev, ch.qid.path), 0..u64::MAX, true)?;
+            let mut nodes = self.nodes.lock();
+            let node = nodes.iter_mut().find(|node| node.id == ch.qid.path).ok_or(DevError::Enoent)?;
+            node.resize_data(0)?;
         }
         Ok(())
     }
@@ -790,14 +837,16 @@ impl Dev for RootFsDev {
             return Ok(crate::dev::read_bytes(text.as_bytes(), buf, offset));
         }
 
-        Ok(crate::dev::read_bytes(&node.data, buf, offset))
+        drop(nodes);
+        crate::filemapping::sync_io((ch.dev, ch.qid.path), offset..offset.saturating_add(buf.len() as u64), false)?;
+        self.mapped_read(ch.qid.path, buf, offset)
     }
 
     fn write(&mut self, ch: &mut Chan, buf: &[u8], offset: u64) -> Result<usize, DevError> {
         self.require_writable()?;
         let who = Caller::current();
-        let mut nodes = self.nodes.lock();
-        let node = nodes.iter_mut().find(|n| n.id == ch.qid.path).ok_or(DevError::Enoent)?;
+        let nodes = self.nodes.lock();
+        let node = Self::node(&nodes, ch.qid.path).ok_or(DevError::Enoent)?;
         if node.is_dir {
             return Err(DevError::Eisdir);
         }
@@ -809,6 +858,11 @@ impl Dev for RootFsDev {
         }
         let start = usize::try_from(offset).map_err(|_| DevError::Einval)?;
         let end = start.checked_add(buf.len()).ok_or(DevError::Einval)?;
+        let changed = offset.min(node.data.len() as u64)..end as u64;
+        drop(nodes);
+        crate::filemapping::sync_io((ch.dev, ch.qid.path), changed, true)?;
+        let mut nodes = self.nodes.lock();
+        let node = nodes.iter_mut().find(|n| n.id == ch.qid.path).ok_or(DevError::Enoent)?;
         node.writable_data(end)?[start..end].copy_from_slice(buf);
         Ok(buf.len())
     }
@@ -822,21 +876,26 @@ impl Dev for RootFsDev {
     fn truncate(&mut self, ch: &mut Chan) -> Result<(), DevError> {
         self.require_writable()?;
         let who = Caller::current();
-        let mut nodes = self.nodes.lock();
-        let node = nodes.iter_mut().find(|n| n.id == ch.qid.path).ok_or(DevError::Enoent)?;
+        let nodes = self.nodes.lock();
+        let index = nodes.iter().position(|n| n.id == ch.qid.path).ok_or(DevError::Enoent)?;
+        let node = &nodes[index];
         if node.is_dir {
             return Err(DevError::Eisdir);
         }
         if !permitted(node, &who, want::WRITE) {
             return Err(DevError::Eperm);
         }
+        drop(nodes);
+        crate::filemapping::sync_io((ch.dev, ch.qid.path), 0..u64::MAX, true)?;
+        let mut nodes = self.nodes.lock();
+        let node = nodes.iter_mut().find(|node| node.id == ch.qid.path).ok_or(DevError::Enoent)?;
         node.resize_data(0)
     }
 
     fn wstat(&mut self, ch: &mut Chan, dir: &DirEntry) -> Result<(), DevError> {
         self.require_writable()?;
         let who = Caller::current();
-        let mut nodes = self.nodes.lock();
+        let nodes = self.nodes.lock();
         let index = nodes.iter().position(|n| n.id == ch.qid.path).ok_or(DevError::Enoent)?;
         let node = &nodes[index];
 
@@ -874,7 +933,14 @@ impl Dev for RootFsDev {
             }
         }
 
-        let n = &mut nodes[index];
+        let previous_length = node.data.len();
+        drop(nodes);
+        if length != previous_length {
+            let start = length.min(previous_length) as u64;
+            crate::filemapping::sync_io((ch.dev, ch.qid.path), start..u64::MAX, true)?;
+        }
+        let mut nodes = self.nodes.lock();
+        let n = nodes.iter_mut().find(|node| node.id == ch.qid.path).ok_or(DevError::Enoent)?;
         n.resize_data(length)?;
         if rename {
             n.name = name.to_string();

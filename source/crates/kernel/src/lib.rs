@@ -15,44 +15,42 @@ extern crate alloc;
 #[cfg(target_arch = "x86")]
 core::arch::global_asm!(include_str!("arch/x86/boot.S"));
 #[cfg(target_arch = "x86")]
-#[path = "arch/x86/mod.rs"]
-mod ia32;
+use arch::ia32;
 #[cfg(target_arch = "mips64")]
 core::arch::global_asm!(include_str!("arch/mips64/boot.S"));
 #[cfg(target_arch = "powerpc")]
 core::arch::global_asm!(include_str!("arch/power32/boot.S"));
 #[cfg(target_arch = "powerpc")]
-#[path = "arch/power32/mod.rs"]
-mod power32;
+use arch::power32;
 #[cfg(target_arch = "powerpc64")]
 core::arch::global_asm!(include_str!("arch/power64/boot.S"));
 #[cfg(target_arch = "powerpc64")]
-#[path = "arch/power64/mod.rs"]
-mod power64;
+use arch::power64;
 #[cfg(target_arch = "sparc64")]
-core::arch::global_asm!(include_str!("arch/sparc64/boot.S"));
+core::arch::global_asm!(include_str!("arch/sparc64/boot.S"), include_str!("arch/sparc64/sun4v.S"));
 #[cfg(target_arch = "sparc64")]
-#[path = "arch/sparc64/mod.rs"]
-mod sparc64;
+use arch::sparc64;
 extern crate plan9_common;
 extern crate plan9_arch;
 extern crate plan9_drivers;
+
+mod arch;
 
 // Kernel entry point (called by GRUB2/Multiboot2)
 pub mod entry;
 /// LoongArch64 direct-boot Multiboot2 synthesis (no firmware loader).
 #[cfg(target_arch = "loongarch64")]
-pub mod directboot;
+pub use arch::directboot;
 
 // Process management
 pub mod proc;
 mod useredf;
-mod userfp;
 pub mod sched;
 
 // Hardware
 pub mod trap;
 pub mod vm;
+#[path = "arch/x86/lapic.rs"]
 pub mod lapic;
 pub mod user_regs;
 pub mod console;
@@ -71,6 +69,7 @@ pub mod syscall;
 // Memory management
 pub mod segment;
 mod usersegment;
+mod filemapping;
 pub mod fault;
 pub mod swap;
 pub mod frame_alloc;

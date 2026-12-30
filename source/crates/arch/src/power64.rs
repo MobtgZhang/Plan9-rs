@@ -32,11 +32,14 @@ impl ContextArch for Power64 {
 
 impl Arch for Power64 {
     fn name(&self) -> &'static str { "power64" }
-    fn cpu_id(&self) -> usize { 0 }
+    fn cpu_id(&self) -> usize { cpu::cpu_id() }
 }
 
 pub fn early_init() {
-    unsafe { arch_trait::set_arch(0, alloc::boxed::Box::new(Power64)); }
+    unsafe {
+        plan9_common::sync::set_cpu_id_provider(cpu::cpu_id);
+        arch_trait::set_arch(0, alloc::boxed::Box::new(Power64));
+    }
 }
 
 pub fn paging_init() {

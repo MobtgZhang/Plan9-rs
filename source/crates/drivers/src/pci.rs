@@ -299,6 +299,9 @@ fn sabre_config_addr(addr: PciConfigAddr) -> u64 {
 
 #[cfg(target_arch = "sparc64")]
 pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
+    if plan9_arch::sparc64::sun4v::active() {
+        return u32::MAX;
+    }
     let value: u64;
     unsafe {
         core::arch::asm!("lduwa [{addr}] 0x1d, {value}",
@@ -310,6 +313,9 @@ pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
 
 #[cfg(target_arch = "sparc64")]
 pub fn pci_config_write(addr: PciConfigAddr, val: u32) {
+    if plan9_arch::sparc64::sun4v::active() {
+        return;
+    }
     unsafe {
         core::arch::asm!("stwa {value}, [{addr}] 0x1d",
             addr = in(reg) sabre_config_addr(addr), value = in(reg) u64::from(val),
@@ -363,67 +369,17 @@ pub fn pci_config_write(addr: PciConfigAddr, val: u32) {
 }
 
 #[cfg(target_arch = "powerpc")]
-mod uni_north {
-    use super::PciConfigAddr;
-    use plan9_arch::power32::cpu::sync;
-    use plan9_common::sync::Spinlock;
-
-    struct RootBus {
-        registers: u32,
-        bus_start: u64,
-        host_start: u64,
-        length: u64,
-    }
-
-    static HOST: Spinlock<Option<RootBus>> = Spinlock::new(None);
-
-    pub fn configure(registers: u32, bus_start: u32, host_start: u32, length: u32) {
-        *HOST.lock() = Some(RootBus {
-            registers, bus_start: bus_start.into(), host_start: host_start.into(), length: length.into(),
-        });
-    }
-
-    pub fn memory_address(base: u64, length: u64) -> Option<u64> {
-        let host = HOST.lock();
-        let host = host.as_ref()?;
-        let offset = base.checked_sub(host.bus_start)?;
-        (length != 0 && offset.checked_add(length)? <= host.length).then(|| host.host_start + offset)
-    }
-
-    pub(super) fn access<T>(address: PciConfigAddr, offset: u8, operation: impl FnOnce(usize) -> T) -> Option<T> {
-        let bus = (address.0 >> 16) as u8;
-        let device = (address.0 >> 11) & 31;
-        if bus != 0 || device < 11 {
-            return None;
-        }
-        let host = HOST.lock();
-        let base = host.as_ref()?.registers as usize;
-        let selection = (1 << device) | (address.0 & 0x7f8);
-        // UniNorth uses an eight-byte configuration data aperture.
-        let offset = (address.0 & 4) as usize + usize::from(offset);
-        // SAFETY: firmware selected a UniNorth root bus and handed off
-        // its physical register range. The lock covers both MMIO cycles.
-        unsafe { ((base + 0x80_0000) as *mut u32).write_volatile(selection.to_le()) };
-        sync();
-        let result = operation(base + 0xc0_0000 + offset);
-        sync();
-        drop(host);
-        Some(result)
-    }
-}
-
-#[cfg(target_arch = "powerpc")]
-pub use uni_north::{configure as configure_uni_north, memory_address as uni_north_memory_address};
+use plan9_arch::power32::pci::config_access as power32_config_access;
 
 #[cfg(target_arch = "powerpc")]
 pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
-    uni_north::access(addr, 0, |ptr| u32::from_le(unsafe { (ptr as *const u32).read_volatile() }))
+    power32_config_access(addr.0, 0, |ptr| u32::from_le(unsafe { (ptr as *const u32).read_volatile() }))
         .unwrap_or(u32::MAX)
 }
 
 #[cfg(target_arch = "powerpc")]
 pub fn pci_config_write(addr: PciConfigAddr, val: u32) {
-    uni_north::access(addr, 0, |ptr| unsafe { (ptr as *mut u32).write_volatile(val.to_le()) });
+    power32_config_access(addr.0, 0, |ptr| unsafe { (ptr as *mut u32).write_volatile(val.to_le()) });
 }
 
 /// Read PCI vendor/device ID
@@ -447,6 +403,9 @@ macro_rules! config_access {
             unsafe { core::ptr::read_volatile((ecam_config_addr(address) + u64::from(offset)) as *const $width) }
             #[cfg(target_arch = "sparc64")]
             {
+                if plan9_arch::sparc64::sun4v::active() {
+                    return <$width>::MAX;
+                }
                 let value: u64;
                 unsafe {
                     core::arch::asm!($load, addr = in(reg) sabre_config_addr(address) + u64::from(offset),
@@ -456,7 +415,7 @@ macro_rules! config_access {
             }
             #[cfg(target_arch = "powerpc")]
             {
-                uni_north::access(address, offset, |ptr| <$width>::from_le(unsafe { (ptr as *const $width).read_volatile() }))
+                power32_config_access(address.0, offset, |ptr| <$width>::from_le(unsafe { (ptr as *const $width).read_volatile() }))
                     .unwrap_or(<$width>::MAX)
             }
             #[cfg(target_arch = "powerpc64")]
@@ -476,11 +435,14 @@ macro_rules! config_access {
             unsafe { core::ptr::write_volatile((ecam_config_addr(address) + u64::from(offset)) as *mut $width, value) };
             #[cfg(target_arch = "sparc64")]
             unsafe {
+                if plan9_arch::sparc64::sun4v::active() {
+                    return;
+                }
                 core::arch::asm!($store, addr = in(reg) sabre_config_addr(address) + u64::from(offset),
                     value = in(reg) u64::from(value), options(nostack, preserves_flags));
             }
             #[cfg(target_arch = "powerpc")]
-            { uni_north::access(address, offset, |ptr| unsafe { (ptr as *mut $width).write_volatile(value.to_le()) }); }
+            { power32_config_access(address.0, offset, |ptr| unsafe { (ptr as *mut $width).write_volatile(value.to_le()) }); }
             #[cfg(target_arch = "powerpc64")]
             { pseries_config(address, offset, size_of::<$width>() as u32, Some(u32::from(value))); }
         }

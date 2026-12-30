@@ -21,8 +21,8 @@ ENTRY(_start)
 
 KERNEL_PHYS_BASE = 0x81000000;
 
-/* Stack size — 64 KiB for early boot. */
-KERNEL_STACK_SIZE = 64K;
+/* Early device discovery keeps large temporary controller tables on this stack. */
+KERNEL_STACK_SIZE = 256K;
 
 PHDRS {
     text     PT_LOAD FLAGS(5);    /* R+X */
@@ -67,7 +67,7 @@ SECTIONS
         *(COMMON)
         _bss_end = .;
 
-        /* Kernel static stack — 64 KiB, grows downward. */
+        /* Boot stack, grows downward. */
         . = ALIGN(16);
         _bootstack_bottom = .;
         . += KERNEL_STACK_SIZE;

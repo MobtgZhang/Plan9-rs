@@ -14,6 +14,9 @@ fn read(register: u64) -> u8 {
 }
 
 pub fn try_putc(byte: u8) -> bool {
+    if super::sun4v::active() {
+        return super::sun4v::putchar(byte);
+    }
     if read(5) & 0x20 == 0 { return false; }
     unsafe {
         asm!("stba {byte}, [{port}] 0x15", port = in(reg) COM1,
@@ -29,7 +32,12 @@ pub fn putc(byte: u8) {
     }
 }
 
-pub fn getc() -> Option<u8> { (read(5) & 1 != 0).then(|| read(0)) }
+pub fn getc() -> Option<u8> {
+    if super::sun4v::active() {
+        return super::sun4v::getchar();
+    }
+    (read(5) & 1 != 0).then(|| read(0))
+}
 
 pub fn puts(text: &str) {
     for byte in text.bytes() {

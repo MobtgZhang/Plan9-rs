@@ -1009,14 +1009,26 @@ impl DevChanAdapter {
         Self { chan, directory_records: None, remove_on_publish: false }
     }
 
+    fn defer_remove_on_close(&mut self) {
+        // The device checked ORCLOSE permissions during open. Activate it
+        // when userspace receives the descriptor.
+        self.remove_on_publish = self.chan.flag & crate::chan::chanflag::CRCLOSE != 0;
+        self.chan.flag &= !crate::chan::chanflag::CRCLOSE;
+    }
+
+    fn install(mut self, fd: crate::proc::PreparedDeviceFd, close_on_exec: bool) -> crate::syscall::Result<i32> {
+        if let Some(id) = crate::procfs::fd_target(&self.chan) {
+            return fd.install_other(crate::devfd::FdReport::process(self.chan, id)?, close_on_exec);
+        }
+        self.defer_remove_on_close();
+        Ok(fd.install(self, close_on_exec))
+    }
+
     fn into_file(mut self) -> crate::syscall::Result<alloc::boxed::Box<dyn crate::proc::Chan>> {
         if let Some(id) = crate::procfs::fd_target(&self.chan) {
             crate::devfd::FdReport::process(self.chan, id)
         } else {
-            // The device checked ORCLOSE permissions during open. Delay
-            // removal until the caller can actually close the descriptor.
-            self.remove_on_publish = self.chan.flag & crate::chan::chanflag::CRCLOSE != 0;
-            self.chan.flag &= !crate::chan::chanflag::CRCLOSE;
+            self.defer_remove_on_close();
             let storage = match alloc::boxed::Box::<Self>::try_new_uninit() {
                 Ok(storage) => storage,
                 Err(_) => {
@@ -1381,6 +1393,7 @@ pub(crate) struct PendingPath {
     opening: Option<DirectoryOpens>,
     io: Option<crate::devmnt::PendingIo>,
     listing: Option<ListNames>,
+    descriptor: Option<crate::proc::PreparedDeviceFd>,
 }
 
 impl PendingPath {
@@ -1396,7 +1409,7 @@ impl PendingPath {
             lookup.creating(perm)?;
         }
         Ok(Self { operation, lookup: Some(lookup), resolved: None, bind_mounts: None, mutation: None,
-            opening: None, io: None, listing: None })
+            opening: None, io: None, listing: None, descriptor: None })
     }
 
     pub(crate) fn progress(&mut self, proc: &mut crate::proc::Proc) -> crate::syscall::Result<Option<usize>> {
@@ -1430,14 +1443,18 @@ impl PendingPath {
                         let remote_mode = if directory { wire_mode } else { wire_mode | OTRUNC };
                         FidOperation::Open(remote_mode as u8)
                     };
+                    let descriptor = prepare_device_fd(proc, *destination)?;
                     match PendingOpen::start_operation(chan, operation) {
-                        Ok(pending) => self.mutation = Some(pending),
+                        Ok(pending) => {
+                            self.descriptor = Some(descriptor);
+                            self.mutation = Some(pending);
+                        }
                         Err(mut local) => {
                             mark_remove_on_close(&mut local, clean_mode, native);
                             if let Some(name) = &missing_name {
                                 create_on(&mut local, name, clean_mode, *perm)?;
                             }
-                            return finish_local_create(proc, local, clean_mode, directory, close_on_exec, *destination)
+                            return finish_local_create(proc, local, clean_mode, directory, close_on_exec, descriptor)
                                 .map(|fd| Some(fd as usize));
                         }
                     }
@@ -1545,8 +1562,12 @@ impl PendingPath {
                     if let Some(fd) = open_special(proc, &chan, clean_mode, close_on_exec, *destination)? {
                         return Ok(Some(fd as usize));
                     }
-                    self.opening = Some(DirectoryOpens::new(chan, clean_mode as u8,
-                        mounts.filter(|_| clean_mode == 0), native)?);
+                    let opening = DirectoryOpens::new(chan, clean_mode as u8,
+                        mounts.filter(|_| clean_mode == 0), native)?;
+                    if !opening.union {
+                        self.descriptor = Some(prepare_device_fd(proc, *destination)?);
+                    }
+                    self.opening = Some(opening);
                 }
                 PathOperation::List { .. } => {
                     if chan.qid.type_ & dev::qidtype::DIR == 0 {
@@ -1590,9 +1611,9 @@ impl PendingPath {
         if let Some(mutation) = &mut self.mutation {
             let Some(chan) = mutation.open_channel(proc.has_pending_signals())? else { return Ok(None) };
             return match self.operation {
-                PathOperation::Create { mode, destination, .. } => {
-                    let file = DevChanAdapter::new(chan).into_file()?;
-                    Ok(Some(install_open_channel(proc, file, mode & OCEXEC != 0, destination)? as usize))
+                PathOperation::Create { mode, .. } => {
+                    let descriptor = self.descriptor.take().ok_or(Error::Eio)?;
+                    DevChanAdapter::new(chan).install(descriptor, mode & OCEXEC != 0).map(|fd| Some(fd as usize))
                 }
                 PathOperation::Remove => Ok(Some(0)),
                 _ => Err(Error::Eio),
@@ -1606,11 +1627,12 @@ impl PendingPath {
             let union = opening.union;
             self.opening = None;
             if let PathOperation::Open { mode, destination } = self.operation {
-                let channel: alloc::boxed::Box<dyn crate::proc::Chan> = if union {
-                    alloc::boxed::Box::try_new(UnionDirectory::try_new(opened)?).map_err(|_| Error::Enomem)?
-                } else {
-                    opened.pop().ok_or(Error::Eio)?.into_file()?
-                };
+                if !union {
+                    let descriptor = self.descriptor.take().ok_or(Error::Eio)?;
+                    let file = opened.pop().ok_or(Error::Eio)?;
+                    return file.install(descriptor, mode & OCEXEC != 0).map(|fd| Some(fd as usize));
+                }
+                let channel = alloc::boxed::Box::try_new(UnionDirectory::try_new(opened)?).map_err(|_| Error::Enomem)?;
                 return Ok(Some(install_open_channel(proc, channel, mode & OCEXEC != 0, destination)? as usize));
             }
             self.listing = Some(ListNames { directories: opened.into_iter(), pending: None, copied: 0 });
@@ -1701,6 +1723,24 @@ fn proc_text_open_heap_failure_keeps_the_image_and_destination() {
 
 #[cfg(test)]
 #[test_case]
+fn device_fd_preparation_failure_releases_allocations_and_keeps_slots() {
+    let group = crate::proc::Fgrp::try_new().unwrap();
+    let before = crate::heap::stats().live_bytes;
+    for allocation in 1..=3 {
+        let result = crate::heap::fail_allocation_on(allocation, || group.prepare_device_fd(None));
+        assert!(matches!(result, Err(crate::proc::Error::Enomem)));
+        assert_eq!(crate::heap::stats().live_bytes, before);
+    }
+    let pending = group.prepare_device_fd(None).unwrap();
+    let second = group.prepare_device_fd(None).unwrap();
+    drop(pending);
+    let chan = Chan::new(0, Qid::new(11, 0, dev::qidtype::FILE), 0);
+    assert_eq!(group.prepare_device_fd(None).unwrap().install(DevChanAdapter::new(chan), false), 0);
+    drop(second);
+}
+
+#[cfg(test)]
+#[test_case]
 fn local_remove_on_close_requires_a_published_descriptor() {
     use crate::proc::Proc;
     use crate::syscall::Error;
@@ -1740,6 +1780,15 @@ fn install_open_channel(proc: &crate::proc::Proc, chan: Box<dyn crate::proc::Cha
         }
         None => alloc_channel(proc, chan, close_on_exec),
     }
+}
+
+fn prepare_device_fd(proc: &crate::proc::Proc, destination: Option<i32>) -> crate::syscall::Result<crate::proc::PreparedDeviceFd> {
+    use crate::{proc::Error as ProcError, syscall::Error};
+    let group = proc.fgrp.as_deref().ok_or(Error::Ebadfd)?;
+    group.prepare_device_fd(destination).map_err(|error| match error {
+        ProcError::Enofd if !proc.native_plan9 => Error::Enomem,
+        error => Error::from(error),
+    })
 }
 
 struct DirectoryOpens {
@@ -2053,14 +2102,14 @@ impl crate::proc::Chan for UnionDirectory {
     }
 }
 
-fn finish_local_create(proc: &crate::proc::Proc, mut chan: Chan, mode: u32, directory: bool, close_on_exec: bool, destination: Option<i32>) -> crate::syscall::Result<i32> {
+fn finish_local_create(proc: &crate::proc::Proc, mut chan: Chan, mode: u32, directory: bool,
+    close_on_exec: bool, descriptor: crate::proc::PreparedDeviceFd) -> crate::syscall::Result<i32> {
     if !directory && crate::devfd::is_descriptor(&chan) {
         let file = crate::devfd::reopen(&chan, mode, proc.native_plan9)?;
-        return install_open_channel(proc, file, close_on_exec, destination);
+        return descriptor.install_other(file, close_on_exec);
     }
     if chan.flag & dev::CREATED_OPEN != 0 {
-        let file = DevChanAdapter::new(chan).into_file()?;
-        return install_open_channel(proc, file, close_on_exec, destination);
+        return DevChanAdapter::new(chan).install(descriptor, close_on_exec);
     }
     chan.open(mode as u8)?;
     // Plan 9 `create` truncates an existing *file*.  Opening an existing
@@ -2071,8 +2120,7 @@ fn finish_local_create(proc: &crate::proc::Proc, mut chan: Chan, mode: u32, dire
     if !directory {
         crate::dev::dev_truncate(&mut chan).map_err(VfsError::from_dev_error)?;
     }
-    let file = DevChanAdapter::new(chan).into_file()?;
-    install_open_channel(proc, file, close_on_exec, destination)
+    DevChanAdapter::new(chan).install(descriptor, close_on_exec)
 }
 
 pub fn sys_read(fd: i32, buf: &mut [u8]) -> Result<usize, VfsError> {

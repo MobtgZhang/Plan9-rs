@@ -6,6 +6,32 @@ use alloc::boxed::Box;
 use crate::proc::{Proc, ProcId, ProcTable, State, Waitq};
 
 #[test_case]
+fn cpu_affinity_covers_all_slots() {
+    use crate::proc::{CpuMask, WiredInfo, NCPU};
+
+    let last = NCPU - 1;
+    let mut affinity = WiredInfo::new();
+    assert_eq!(affinity.cpu_mask.count(), NCPU);
+    assert!(affinity.can_run_on(last));
+    assert!(!affinity.can_run_on(NCPU));
+
+    let mut mask = CpuMask::single(last);
+    mask.set(NCPU);
+    affinity.wire_to_mask(mask);
+    assert!(affinity.wired);
+    assert_eq!(mask.count(), 1);
+    assert_eq!(mask.first(), Some(last));
+    assert!(affinity.can_run_on(last));
+    if last > 0 {
+        assert!(!affinity.can_run_on(0));
+    }
+    mask.clear(last);
+    assert_eq!(mask.first(), None);
+    affinity.unwire();
+    assert_eq!(affinity.cpu_mask.count(), NCPU);
+}
+
+#[test_case]
 fn fork_group_allocation_failure_preserves_parent_and_releases_partial_copy() {
     use crate::{dev, heap, proc, vfs};
 

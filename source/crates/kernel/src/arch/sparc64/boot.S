@@ -5,16 +5,21 @@
 .equ SPARC_TSTATE, 272
 .equ SPARC_TT, 280
 .equ SPARC_Y, 288
-.equ SPARC_WINDOW_ADDRESS, 296
+.equ SPARC_FAULT_ADDRESS, 296
+.equ SPARC_FAULT_STATUS, 304
 .equ SPARC_WINDOW_WRITE, 0x200
 .equ SPARC_WINDOW_READ, 0x201
 .equ SPARC_KERNEL_CONTEXT, 1
 .equ SPARC_USER_CONTEXT, 2
 .equ SABRE_REGISTERS, 0x01fe00000000
 
-.macro reset_windows
-    rdpr %ver, %g1
-    and %g1, 31, %g1
+.macro reset_windows sun4v=0
+    .if \sun4v
+        mov 7, %g1
+    .else
+        rdpr %ver, %g1
+        and %g1, 31, %g1
+    .endif
     wrpr %g1, 0, %cleanwin
     sub %g1, 1, %g1
     wrpr %g1, 0, %cansave
@@ -246,10 +251,10 @@ sparc_clear_receive:
 refill sparc_imiss, 0x50, 0x54, 1
 refill sparc_dmiss, 0x58, 0x5c, 0
 
-.macro spill name, user
+.macro spill name, user, asi=0x10
 \name:
     .if \user
-        wr %g0, 0x10, %asi
+        wr %g0, \asi, %asi
     .endif
     .set window_slot, SPARC_BIAS
     .irp reg,l0,l1,l2,l3,l4,l5,l6,l7,i0,i1,i2,i3,i4,i5,i6,i7
@@ -263,10 +268,10 @@ refill sparc_dmiss, 0x58, 0x5c, 0
     saved
     retry
 .endm
-.macro fill name, user
+.macro fill name, user, asi=0x10
 \name:
     .if \user
-        wr %g0, 0x10, %asi
+        wr %g0, \asi, %asi
     .endif
     .set window_slot, SPARC_BIAS
     .irp reg,l0,l1,l2,l3,l4,l5,l6,l7,i0,i1,i2,i3,i4,i5,i6,i7
@@ -303,9 +308,40 @@ sparc_trap_entry:
     btst 0x400, %g2
     bnz,pn %xcc, sparc_trap_fatal
      nop
-    flushw
+    ! Save the MMU fault registers before a window spill or kernel DTLB miss.
     rdpr %tt, %g3
     clr %g4
+    clr %g5
+    cmp %g3, 0x68
+    bne,pn %xcc, 1f
+     mov 0x30, %g1
+    ldxa [%g1] 0x58, %g4
+    srlx %g4, 13, %g4
+    ba 3f
+     sllx %g4, 13, %g4
+1:
+    cmp %g3, 0x6c
+    be,pn %xcc, 2f
+     cmp %g3, 0x30
+    be,pn %xcc, 2f
+     cmp %g3, 0x32
+    bne,pt %xcc, 3f
+     nop
+2:
+    mov 0x20, %g1
+    ldxa [%g1] 0x58, %g4
+    mov 0x18, %g1
+    ldxa [%g1] 0x58, %g5
+    stxa %g0, [%g1] 0x58
+    membar #Sync
+3:
+    set sparc_trapped_frame + SPARC_FAULT_ADDRESS, %g1
+    stxa %g4, [%g1] 0x14
+    add %g1, 8, %g1
+    stxa %g5, [%g1] 0x14
+    membar #Sync
+    flushw
+    rdpr %tt, %g3
     ba sparc_save_trap
      nop
 
@@ -328,11 +364,21 @@ sparc_nested_trap:
     bnz,pn %xcc, sparc_trap_fatal
      and %g2, 31, %g2
     wrpr %g2, 0, %cwp
+    set sparc_trapped_frame + SPARC_FAULT_ADDRESS, %g1
+    stxa %g4, [%g1] 0x14
+    add %g1, 8, %g1
+    stxa %g0, [%g1] 0x14
+    membar #Sync
 
-sparc_save_trap:
-    set sparc_trapped_frame, %g1
+.macro save_trap name, sun4v=0
+\name:
+    .if \sun4v
+        mov 24, %g1
+        ldxa [%g1] 0x20, %g1
+    .else
+        set sparc_trapped_frame, %g1
+    .endif
     stx %g3, [%g1 + SPARC_TT]
-    stx %g4, [%g1 + SPARC_WINDOW_ADDRESS]
     .set disp, 64
     .irp reg,o0,o1,o2,o3,o4,o5,o6,o7,l0,l1,l2,l3,l4,l5,l6,l7,i0,i1,i2,i3,i4,i5,i6,i7
         stx %\reg, [%g1 + disp]
@@ -347,6 +393,9 @@ sparc_save_trap:
     rd %y, %g2
     stx %g2, [%g1 + SPARC_Y]
     mov %g1, %l0
+    .if \sun4v
+        wrpr %g0, 0, %gl
+    .endif
     wrpr %g0, SPARC_PRIV, %pstate
     .set disp, 8
     .irp reg,g1,g2,g3,g4,g5,g6,g7
@@ -356,18 +405,26 @@ sparc_save_trap:
     mov %l0, %g2
     wrpr %g0, 0, %wstate
     wrpr %g0, 0, %cwp
-    reset_windows
+    reset_windows \sun4v
     mov 8, %g1
-    mov SPARC_KERNEL_CONTEXT, %g3
-    stxa %g3, [%g1] 0x58
+    .if \sun4v
+        stxa %g0, [%g1] 0x21
+        mov 48, %g1
+        ldxa [%g1] 0x20, %sp
+    .else
+        mov SPARC_KERNEL_CONTEXT, %g3
+        stxa %g3, [%g1] 0x58
+        set _sparc_trap_top, %sp
+    .endif
     membar #Sync
     wrpr %g0, 0, %tl
-    set _sparc_trap_top, %sp
     sub %sp, SPARC_BIAS + 176, %sp
     mov %g2, %o0
     call sparc_trap
      nop
     unimp 0
+.endm
+save_trap sparc_save_trap
 
 sparc_trap_fatal:
     rdpr %tt, %o0
@@ -384,17 +441,22 @@ sparc_trap_fatal:
      nop
     unimp 0
 
-.globl sparc_return_user
-.type sparc_return_user,@function
-sparc_return_user:
+.macro return_user name, sun4v=0
+.globl \name
+.type \name,@function
+\name:
     mov %o0, %g2
     wrpr %g0, 0, %cwp
-    reset_windows
+    reset_windows \sun4v
     wrpr %g0, 1, %wstate
     wrpr %g0, 1, %tl
     mov 8, %g1
     mov SPARC_USER_CONTEXT, %g3
-    stxa %g3, [%g1] 0x58
+    .if \sun4v
+        stxa %g3, [%g1] 0x21
+    .else
+        stxa %g3, [%g1] 0x58
+    .endif
     membar #Sync
     ldx [%g2 + SPARC_TPC], %g1
     wrpr %g1, 0, %tpc
@@ -423,7 +485,10 @@ sparc_return_user:
     ldx [%g2 + 56], %g7
     ldx [%g2 + 16], %g2
     retry
-.size sparc_return_user, .-sparc_return_user
+.size \name, .-\name
+.endm
+return_user sparc_return_user
+return_user sparc_sun4v_return_user, 1
 
 .globl sparc_save_context
 .type sparc_save_context,@function
@@ -446,7 +511,19 @@ sparc_save_context:
 sparc_goto_context:
     mov %o0, %g2
     wrpr %g0, 0, %cwp
+    set sparc_sun4v_ram_end, %g1
+    ldx [%g1], %g1
+    brnz,pn %g1, 1f
+     nop
+    ba 2f
+     nop
+1:
+    reset_windows 1
+    ba 3f
+     nop
+2:
     reset_windows
+3:
     ldx [%g2], %sp
     ldx [%g2 + 8], %g1
     .set disp, 16
@@ -498,4 +575,4 @@ sparc_ram_end:
 sparc_user_root:
     .skip 8
 sparc_trapped_frame:
-    .skip 304
+    .skip 312

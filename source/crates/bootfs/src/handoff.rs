@@ -13,6 +13,7 @@ pub const PSERIES_PCI: u32 = 0x504c_0004;
 pub const PSERIES_REBOOT: u32 = 0x504c_0005;
 pub const PSERIES_POWEROFF: u32 = 0x504c_0006;
 pub const UNI_NORTH_PCI: u32 = 0x504c_0007;
+pub const PSERIES_CPUS: u32 = 0x504c_0008;
 pub const MAX_BOOT_ARGS: usize = 256;
 pub const RNG_SEED_SIZE: usize = 32;
 pub const LOADER_MEMORY: u32 = 1;
@@ -32,6 +33,48 @@ pub const MAX_HANDOFF_SIZE: usize = 64 * 1024;
 pub struct PseriesPower {
     pub reboot: Option<u32>,
     pub poweroff: Option<u32>,
+}
+
+pub const MAX_PSERIES_CPUS: usize = 32;
+
+#[derive(Clone, Debug)]
+pub struct PseriesCpus {
+    pub start: u32,
+    pub stopped_state: u32,
+    servers: [u32; MAX_PSERIES_CPUS],
+    count: usize,
+}
+
+impl PseriesCpus {
+    pub fn new(start: u32, stopped_state: u32) -> Option<Self> {
+        (start != 0 && stopped_state != 0).then_some(Self {
+            start, stopped_state, servers: [0; MAX_PSERIES_CPUS], count: 0,
+        })
+    }
+
+    pub fn push(&mut self, server: u32) -> Option<()> {
+        if self.servers().contains(&server) {
+            return None;
+        }
+        *self.servers.get_mut(self.count)? = server;
+        self.count += 1;
+        Some(())
+    }
+
+    pub fn servers(&self) -> &[u32] { &self.servers[..self.count] }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut words = bytes.chunks_exact(4);
+        if !words.remainder().is_empty() {
+            return None;
+        }
+        let mut words = words.by_ref().map(|word| u32::from_ne_bytes(word.try_into().unwrap()));
+        let mut cpus = Self::new(words.next()?, words.next()?)?;
+        for server in words {
+            cpus.push(server)?;
+        }
+        (cpus.count >= 2).then_some(cpus)
+    }
 }
 
 pub fn handoff_size(header: &[u8]) -> Option<usize> {
@@ -236,6 +279,7 @@ pub struct MemoryEntry {
 
 const BLOCK_SIZE: usize = 8 + 8 + MAX_REGIONS * size_of::<MemoryEntry>() + 256
     + MAX_SABRE_ROUTES * SabreRoute::SIZE + 8 + RNG_SEED_SIZE + 8 + PseriesPci::SIZE
+    + 16 + 4 * MAX_PSERIES_CPUS
     + 8 + MAX_BOOT_ARGS + 16;
 
 #[repr(align(8))]
@@ -254,6 +298,7 @@ impl Block {
         seed: Option<&[u8; RNG_SEED_SIZE]>,
         pseries_pci: Option<PseriesPci>,
         pseries_power: PseriesPower,
+        pseries_cpus: Option<&PseriesCpus>,
         cmdline: Option<&CStr>,
         uni_north_pci: Option<UniNorthPci>,
     ) -> Option<&[u8]> {
@@ -300,6 +345,14 @@ impl Block {
             if let Some(token) = token {
                 end = tag(&mut self.bytes, end, kind, &[&token.to_ne_bytes()])?;
             }
+        }
+        if let Some(cpus) = pseries_cpus {
+            let mut bytes = [0; 4 * (MAX_PSERIES_CPUS + 2)];
+            let words = [cpus.start, cpus.stopped_state].into_iter().chain(cpus.servers().iter().copied());
+            for (out, word) in bytes.chunks_exact_mut(4).zip(words) {
+                out.copy_from_slice(&word.to_ne_bytes());
+            }
+            end = tag(&mut self.bytes, end, PSERIES_CPUS, &[&bytes[..4 * (cpus.count + 2)]])?;
         }
         if let Some(command) = cmdline {
             let command = command.to_bytes_with_nul();
@@ -385,7 +438,7 @@ mod tests {
             c"firmware",
             |map| map.push(0x10_0000..0x20_0000),
             [(0x11_0000..0x11_1000, c"init"), (0x12_0000..0x12_1000, c"rootfs.cpio")],
-            &[], None, None, PseriesPower::default(), None, Some(pci),
+            &[], None, None, PseriesPower::default(), None, None, Some(pci),
         ).unwrap().len();
         let (kind, bytes) = Tags::new(&mut block.bytes[..length]).unwrap().last().unwrap().unwrap();
         assert_eq!(kind, UNI_NORTH_PCI);
@@ -402,7 +455,7 @@ mod tests {
             c"firmware",
             |map| map.push(0x10_0000..0x20_0000),
             [(0x11_0000..0x11_1000, c"init"), (0x12_0000..0x12_1000, c"rootfs.cpio")],
-            &[], None, None, PseriesPower { reboot: Some(0x1234), poweroff: Some(0x5678) }, Some(c"service=cpu"), None,
+            &[], None, None, PseriesPower { reboot: Some(0x1234), poweroff: Some(0x5678) }, None, Some(c"service=cpu"), None,
         ).unwrap().len();
         let mut good = block.bytes;
         let mut tags = Tags::new(&mut good[..total]).unwrap();

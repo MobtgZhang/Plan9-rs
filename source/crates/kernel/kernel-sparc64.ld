@@ -15,6 +15,7 @@ SECTIONS {
         KEEP(*(.text.entry))
         . = ALIGN(0x8000);
         KEEP(*(.sparc_kernel_traps))
+        KEEP(*(.sparc_sun4v_traps))
         *(.text .text.*)
         _text_end = .;
     } :text

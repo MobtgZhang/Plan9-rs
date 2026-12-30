@@ -1,4 +1,4 @@
-use plan9_bootfs::handoff::{PciWindow, PseriesPci, PseriesPower};
+use plan9_bootfs::handoff::{PciWindow, PseriesCpus, PseriesPci, PseriesPower, MAX_PSERIES_CPUS};
 
 use crate::{be_cells, Firmware};
 
@@ -16,6 +16,28 @@ pub(super) fn power_tokens(firmware: &Firmware) -> PseriesPower {
     let Some((_, rtas)) = qemu_rtas(firmware) else { return PseriesPower::default() };
     let token = |name| firmware.property_u32(rtas, name).filter(|&token| token != 0);
     PseriesPower { reboot: token(c"system-reboot"), poweroff: token(c"power-off") }
+}
+
+pub(super) fn cpus(firmware: &Firmware) -> Option<PseriesCpus> {
+    let (_, rtas) = qemu_rtas(firmware)?;
+    let mut cpus = PseriesCpus::new(
+        firmware.property_u32(rtas, c"start-cpu")?,
+        firmware.property_u32(rtas, c"query-cpu-stopped-state")?,
+    )?;
+    let mut node = firmware.relation(c"child", firmware.find(c"/cpus")?);
+    let mut servers = [0; 4 * MAX_PSERIES_CPUS];
+    while let Some(cpu) = node {
+        if let Some(length) = firmware.property(cpu, c"ibm,ppc-interrupt-server#s", &mut servers) {
+            if length % 4 != 0 {
+                return None;
+            }
+            for server in servers[..length].chunks_exact(4) {
+                cpus.push(u32::from_be_bytes(server.try_into().unwrap()))?;
+            }
+        }
+        node = firmware.relation(c"peer", cpu);
+    }
+    (cpus.servers().len() >= 2).then_some(cpus)
 }
 
 pub(super) fn pci(firmware: &Firmware) -> Option<PseriesPci> {

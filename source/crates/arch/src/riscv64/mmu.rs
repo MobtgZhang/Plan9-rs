@@ -90,7 +90,7 @@ pub fn invlpg(addr: VirtAddr) {
     let va = addr.as_u64();
     unsafe {
         core::arch::asm!(
-            "sfence.vma zero, {va}",
+            "sfence.vma {va}, zero",
             va = in(reg) va,
             options(nostack)
         );

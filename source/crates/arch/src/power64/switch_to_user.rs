@@ -8,14 +8,19 @@ pub const USER_MSR: u64 = MSR_SF | MSR_VEC | MSR_VSX | MSR_FP | MSR_EE | MSR_PR 
 
 unsafe extern "C" {
     fn power64_return(frame: u64, fp: *const FpuState) -> !;
-    static power64_trap_fp: FpuState;
 }
 
-pub unsafe fn trapped_fp() -> *const FpuState { &raw const power64_trap_fp }
+pub unsafe fn trapped_fp() -> *const FpuState {
+    super::cpu::read_spr::<272>() as *const FpuState
+}
 
 pub unsafe fn kernel_resume_user(frame: u64, root: u64, fp: *const FpuState) -> ! {
     mmu::cr3_write(PhysAddr::new(root));
     super::timer::reload();
+    power64_return(frame, fp);
+}
+
+pub unsafe fn resume_installed_user(frame: u64, fp: *const FpuState) -> ! {
     power64_return(frame, fp);
 }
 

@@ -143,6 +143,7 @@ pub fn set_switch_frame(frame_phys: u64) {
 
 /// Early initialization — runs with the MMU off, straight after boot.S.
 pub fn early_init() {
+    unsafe { plan9_common::sync::set_cpu_id_provider(cpu::hart_id) };
     uart::init();
     install_arch();
     timer::init_timer();

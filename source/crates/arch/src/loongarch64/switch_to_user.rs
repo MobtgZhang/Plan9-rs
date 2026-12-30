@@ -21,10 +21,6 @@ use super::cpu::{csr, csr_write};
 use super::mmu::{cr3_write, flush_tlb};
 use plan9_common::types::PhysAddr;
 
-extern "C" {
-    static _user_trap_frame: u8;
-}
-
 /// Initial PRMD for user entry: PPLV = 0b11 (PLV3), PIE = 1.
 pub const USER_PRMD_INIT: u64 = 0b111;
 
@@ -55,6 +51,10 @@ pub unsafe fn build_user_frame(frame_page: u64, entry: u64, user_sp: u64, user_r
     fp.add(4).write_volatile(user_root);
 }
 
+extern "C" {
+    fn virt_trap_frame() -> usize;
+}
+
 /// Switch to user mode.
 ///
 /// `pml4_phys` is the physical address of the user page-table root
@@ -81,10 +81,13 @@ pub unsafe fn switch_to_user_trampoline(pml4_phys: u64, frame_ptr: u64) -> ! {
         "or $r3, $r4, $r0",
         "csrwr $r5, 0x6",
         "csrwr $r6, 0x1",
+        "csrwr $r7, 0x30",
+        "ibar 0",
         "ertn",
         in("$r4") user_sp,
         in("$r5") entry,
         in("$r6") prmd,
+        in("$r7") virt_trap_frame(),
         options(noreturn, nostack)
     );
 }
@@ -102,16 +105,10 @@ pub unsafe fn switch_to_user_trampoline(pml4_phys: u64, frame_ptr: u64) -> ! {
 ///
 /// # Safety
 /// Never returns.
-pub unsafe fn kernel_resume_user(frame_ptr: u64, pml4_phys: u64) -> ! {
-    let trap_frame_base = core::ptr::addr_of!(_user_trap_frame) as u64;
+pub unsafe fn resume_installed_user(frame_ptr: u64, trap_frame: usize) -> ! {
     core::arch::asm!(
+        "addi.d $t4, $r13, 272",
         "bl _restore_user_fp",
-        // Switch the page-table root: PGDL := child PML4 physical address.
-        "csrwr $a0, 0x19",
-        // Make the new PGDL and TLB flush visible before touching any
-        // memory through the new page tables.
-        "dbar 0",
-        "invtlb 0, $zero, $zero",
         // KS0 := user trap frame base — the next trap from user mode
         // swaps it with the user $sp (mirrors riscv64's sscratch).
         "csrwr $r13, 0x30",
@@ -154,10 +151,10 @@ pub unsafe fn kernel_resume_user(frame_ptr: u64, pml4_phys: u64) -> ! {
         "ld.d $r13, $r12, 96",
         // Finally the frame base register itself, then return.
         "ld.d $r12, $r12, 88",
+        "ibar 0",
         "ertn",
-        in("$a0") pml4_phys,
         in("$r12") frame_ptr,
-        in("$r13") trap_frame_base,
+        in("$r13") trap_frame,
         options(noreturn, nostack)
     );
 }

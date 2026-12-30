@@ -14,10 +14,13 @@ pub(crate) fn control(data: &[u8]) -> Result<(), Error> {
     if POWER_IN_PROGRESS.swap(true, Ordering::AcqRel) {
         return Err(Error::Eagain);
     }
-    let result = crate::rootdisk::sync_for_power().map_err(|_| Error::Eio).and_then(|()| {
-        action();
-        Err(Error::Eio)
-    });
+    let result = crate::filemapping::sync_all(false)
+        .and_then(|()| crate::rootdisk::sync_for_power())
+        .map_err(|_| Error::Eio)
+        .and_then(|()| {
+            action();
+            Err(Error::Eio)
+        });
     POWER_IN_PROGRESS.store(false, Ordering::Release);
     result
 }

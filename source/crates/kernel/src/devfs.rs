@@ -271,7 +271,63 @@ fn timestamp() -> u64 {
     crate::rtc::now_unix().unwrap_or(0).max(0) as u64
 }
 
+pub(crate) struct MappedFile {
+    fs: Arc<dyn Filesystem>,
+    node: u64,
+    retained: bool,
+}
+
+impl FsDev {
+    pub(crate) fn mapped_file(&self, ch: &Chan) -> Result<(u64, MappedFile), DevError> {
+        let (_, node, fs) = self.node_of(ch)?;
+        let retained = if let Some(fat) = fs.fat32() {
+            fat.retain_mapping(node).map_err(disk_error)?;
+            true
+        } else {
+            false
+        };
+        Ok((ch.qid.path & !VIEW_MASK, MappedFile { fs, node, retained }))
+    }
+}
+
+impl MappedFile {
+    pub(crate) fn release(&mut self) -> Result<(), DevError> {
+        if self.retained {
+            self.fs.fat32().unwrap().release_mapping(self.node).map_err(disk_error)?;
+            self.retained = false;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read(&self, buf: &mut [u8], offset: u64) -> Result<usize, DevError> {
+        self.fs.read_file(self.node, offset, buf).map_err(disk_error)
+    }
+
+    pub(crate) fn write(&self, buf: &[u8], offset: u64) -> Result<(), DevError> {
+        if crate::rootdisk::rescue_active() {
+            return Err(DevError::Erofs);
+        }
+        let fat = self.fs.fat32().ok_or(DevError::Erofs)?;
+        let length = self.fs.node_info(self.node).map_err(disk_error)?.size;
+        let count = (buf.len() as u64).min(length.saturating_sub(offset)) as usize;
+        if count != 0 && fat.write(self.node, offset, &buf[..count], timestamp()).map_err(disk_error)? != count {
+            return Err(DevError::Eio);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
 impl Dev for FsDev {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
     fn attach(&mut self, spec: Option<&str>) -> Result<Chan, DevError> {
         if spec.is_none() || spec.unwrap_or("").is_empty() {
             return Ok(Chan::new(devtype::FS, Qid::new(FS_TOP, 0, qidtype::DIR), 0));
@@ -385,6 +441,9 @@ impl Dev for FsDev {
             if info.mode & 0o200 == 0 || mode & 0x40 != 0 && node == fs.root_id() {
                 return Err(DevError::Eperm);
             }
+            if mode & 0x10 != 0 {
+                crate::filemapping::sync_io((ch.dev, ch.qid.path & !VIEW_MASK), 0..u64::MAX, true)?;
+            }
             if mode & 0x10 != 0 && info.size != 0 {
                 let (atime, _) = fat.times(node).map_err(disk_error)?;
                 fat.wstat(
@@ -461,6 +520,11 @@ impl Dev for FsDev {
             return Ok(n);
         }
 
+        crate::filemapping::sync_io(
+            (ch.dev, ch.qid.path & !VIEW_MASK),
+            offset..offset.saturating_add(buf.len() as u64),
+            false,
+        )?;
         fs.read_file(node, offset, buf).map_err(|_| DevError::Eio)
     }
 
@@ -543,9 +607,17 @@ impl Dev for FsDev {
             return Err(DevError::Eperm);
         }
         let (_, node, fs) = self.node_of(ch)?;
-        fat_writer(ch, fs.as_ref())?
-            .write(node, offset, buf, timestamp())
-            .map_err(disk_error)
+        let fat = fat_writer(ch, fs.as_ref())?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let length = fs.node_info(node).map_err(disk_error)?.size;
+        crate::filemapping::sync_io(
+            (ch.dev, ch.qid.path & !VIEW_MASK),
+            offset.min(length)..offset.saturating_add(buf.len() as u64),
+            true,
+        )?;
+        fat.write(node, offset, buf, timestamp()).map_err(disk_error)
     }
 
     fn truncate(&mut self, ch: &mut Chan) -> Result<(), DevError> {
@@ -557,9 +629,9 @@ impl Dev for FsDev {
 
     fn remove(&mut self, ch: &mut Chan) -> Result<(), DevError> {
         let (_, node, fs) = self.node_of(ch)?;
-        fat_writer(ch, fs.as_ref())?
-            .remove(node)
-            .map_err(disk_error)
+        let fat = fat_writer(ch, fs.as_ref())?;
+        crate::filemapping::sync_io((ch.dev, ch.qid.path & !VIEW_MASK), 0..u64::MAX, true)?;
+        fat.remove(node).map_err(disk_error)
     }
 
     fn rename(&mut self, source: &Chan, parent: &Chan, name: &str) -> Result<(), DevError> {
@@ -579,6 +651,12 @@ impl Dev for FsDev {
             return Err(DevError::Enotsup);
         }
         let name = core::str::from_utf8(&dir.name).map_err(|_| DevError::Einval)?;
+        let previous = fs.node_info(node).map_err(disk_error)?.size;
+        if previous == dir.length {
+            crate::filemapping::sync_io((ch.dev, ch.qid.path & !VIEW_MASK), 0..u64::MAX, false)?;
+        } else {
+            crate::filemapping::sync_io((ch.dev, ch.qid.path & !VIEW_MASK), previous.min(dir.length)..u64::MAX, true)?;
+        }
         fat.wstat(node, name, dir.mode, dir.length, dir.atime, dir.mtime)
             .map_err(disk_error)
     }

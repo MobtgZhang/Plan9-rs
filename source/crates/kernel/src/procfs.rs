@@ -824,7 +824,7 @@ impl Dev for ProcFsDev {
                     ProcQid::Status => 176,
                     ProcQid::Regs => Self::register_size() as u64,
                     ProcQid::Kregs => Self::register_size() as u64,
-                    ProcQid::Fpregs => crate::userfp::SIZE as u64,
+                    ProcQid::Fpregs => crate::arch::userfp::SIZE as u64,
                     ProcQid::Wait => {
                         let mut count = 0;
                         let mut entry = proc.waitq.as_deref();
@@ -1017,7 +1017,7 @@ impl ProcFsDev {
         if proc.private_memory {
             return Err(DevError::Eperm);
         }
-        let bytes = crate::userfp::read(proc).ok_or(DevError::Einval)?;
+        let bytes = crate::arch::userfp::read(proc).ok_or(DevError::Einval)?;
         Ok(crate::dev::read_bytes(bytes, buf, offset))
     }
 
@@ -1026,12 +1026,12 @@ impl ProcFsDev {
         if proc.private_memory || proc.state != crate::proc::State::Stopped {
             return Err(DevError::Eperm);
         }
-        if offset >= crate::userfp::SIZE as u64 {
+        if offset >= crate::arch::userfp::SIZE as u64 {
             return Ok(0);
         }
         let offset = offset as usize;
-        let count = buf.len().min(crate::userfp::SIZE - offset);
-        crate::userfp::write(proc, offset, &buf[..count]).ok_or(DevError::Einval)?;
+        let count = buf.len().min(crate::arch::userfp::SIZE - offset);
+        crate::arch::userfp::write(proc, offset, &buf[..count]).ok_or(DevError::Einval)?;
         Ok(count)
     }
 
@@ -1148,7 +1148,6 @@ impl ProcFsDev {
             }
             "kill" => {
                 let current = crate::proc::curproc().is_some_and(|current| current.pid == proc.pid);
-                #[cfg(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64"))]
                 let current = current || proc.state == State::Running;
                 if current {
                     proc.notify = None;
@@ -1161,7 +1160,6 @@ impl ProcFsDev {
                 }
             }
             "stop" => {
-                #[cfg(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64"))]
                 if proc.state == State::Running
                     && crate::proc::curproc().is_none_or(|current| current.pid != proc.pid)
                 {

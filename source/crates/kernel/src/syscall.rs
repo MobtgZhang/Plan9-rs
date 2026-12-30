@@ -13,7 +13,7 @@ use alloc::vec;
 use core::fmt::{self, Write};
 
 use crate::proc::{ Proc, Pid, ProcId, State, curproc, curproc_mut, Label, ProcSegment, SegType, AlarmReq };
-use crate::USER_BASE;
+use crate::arch::userpage::{is_user_addr, translate_user_paddr, translate_user_page};
 use crate::sched::scheduler;
 use crate::procfs::{record_trace, TraceEvent};
 use crate::plan9_common::sync::Spinlock;
@@ -638,7 +638,9 @@ fn sys_internalrfork(frame: &SyscallFrame) -> Result<usize> {
             rfork::RFCENVG => groups::EMPTY_ENV,
             _ => 0,
         };
-        let parent = curproc().ok_or(Error::Eperm)?.id();
+        let current = curproc().ok_or(Error::Eperm)?;
+        let parent = current.id();
+        crate::init_loader::reclaim_fork_frames(current, !current.native_plan9 && flags & rfork::RFMEM != 0);
         let pid = scheduler().fork(parent, group_flags, |child| {
             if flags & rfork::RFREND != 0 {
                 child.rgrp = Proc::try_new_rendezvous_group()?;
@@ -979,7 +981,7 @@ pub(crate) fn resume_user(proc: &'static mut Proc) -> ! {
         match crate::proc::with_syscall_proc(proc, |proc| install_exec(*image, proc)) {
             Ok(()) => {
                 crate::trap::set_exec_frame(proc);
-                crate::userfp::reset(proc);
+                crate::arch::userfp::reset(proc);
                 if proc.stop_on_exec {
                     proc.stop_on_return = true;
                 }
@@ -1032,28 +1034,16 @@ pub(crate) fn resume_user(proc: &'static mut Proc) -> ! {
         crate::init_loader::release_user_root(retired);
     }
     crate::proc::set_curproc(proc);
-    unsafe { crate::userfp::resume(curproc().unwrap()) }
+    unsafe { crate::arch::userfp::resume(curproc().unwrap()) }
 }
 
 pub(crate) fn resume_next(next: Option<crate::proc::Pid>) -> ! {
-    #[cfg(target_arch = "aarch64")]
-    {
+    if crate::arch::MULTICORE {
         crate::proc::clear_curproc();
-        plan9_arch::aarch64::use_boot_root();
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        crate::proc::clear_curproc();
-        crate::smp::use_kernel_root();
-    }
-    #[cfg(target_arch = "mips64")]
-    {
-        crate::proc::clear_curproc();
-        plan9_arch::mips64::mmu::cr3_write(crate::plan9_common::types::PhysAddr::new(0));
-    }
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "mips64"))]
-    if let Some(retired) = take_retired_root() {
-        crate::init_loader::release_user_root(retired);
+        crate::arch::use_kernel_root();
+        if let Some(retired) = take_retired_root() {
+            crate::init_loader::release_user_root(retired);
+        }
     }
     let mut next = next;
     let mut last_poll = None;
@@ -1070,32 +1060,11 @@ pub(crate) fn resume_next(next: Option<crate::proc::Pid>) -> ! {
             next = ready_user(0);
             last_poll = Some(now);
         }
-        #[cfg(target_arch = "x86")]
-        if next.is_none() {
-            unsafe { core::arch::asm!("sti", "hlt", "cli", options(nostack, preserves_flags)) };
-        }
-        #[cfg(target_arch = "x86_64")]
-        if next.is_none() {
+        if crate::arch::MULTICORE && next.is_none() {
             crate::smp::leave_kernel();
-            crate::smp::idle();
-            crate::smp::enter_kernel();
+            crate::smp::enter_idle_kernel(now);
+            crate::arch::account_clock();
             next = ready_user(0);
-        }
-        #[cfg(target_arch = "mips64")]
-        if next.is_none() {
-            crate::smp::mips::leave_kernel();
-            while plan9_arch::hal::timer::ms_since_boot() == now {
-                crate::smp::mips::service_tlb();
-                core::hint::spin_loop();
-            }
-            crate::smp::mips::enter_kernel();
-        }
-        #[cfg(target_arch = "aarch64")]
-        if next.is_none() {
-            crate::smp::aarch64::leave_kernel();
-            crate::smp::aarch64::idle();
-            crate::smp::aarch64::enter_kernel();
-            crate::smp::aarch64::account_clock();
         }
         core::hint::spin_loop();
     }
@@ -1405,145 +1374,6 @@ pub fn exec_syscall(path: *const u8, argv: *const *const u8, envp: *const *const
     }
 }
 
-/// Translate a user virtual address through a process PML4 to a
-/// physical address (0 if unmapped).  Used by exec to validate that the
-/// new image and stack are really mapped before returning to user mode.
-///
-/// aarch64 note: block descriptors are detected by `bit0=1 && bit1=0`
-/// (table descriptors have bits[1:0]=0b11), not by the x86 PS bit.
-pub(crate) unsafe fn translate_user_paddr(pml4_phys: u64, vaddr: u64) -> u64 {
-    translate_user_page(pml4_phys, vaddr, false)
-}
-
-fn user_leaf(entry: u64, writable: bool) -> bool {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
-    let allowed = entry & 4 != 0 && (!writable || entry & 2 != 0);
-    #[cfg(target_arch = "aarch64")]
-    let allowed = entry & (1 << 6) != 0 && (!writable || entry & (1 << 7) == 0);
-    #[cfg(target_arch = "loongarch64")]
-    let allowed = entry & (3 << 2) == (3 << 2) && entry & (1 << 61) == 0 && (!writable || entry & 2 != 0);
-    #[cfg(target_arch = "riscv64")]
-    let allowed = entry & 0x12 == 0x12 && (!writable || entry & 4 != 0);
-    allowed
-}
-
-#[cfg(target_arch = "x86")]
-unsafe fn translate_user_page(root: u64, vaddr: u64, writable: bool) -> u64 {
-    use plan9_arch::i386::paging::walk_page_table_entry;
-    use plan9_common::types::{PhysAddr, VirtAddr};
-    if !crate::init_loader::ia32_user_address(vaddr) {
-        return 0;
-    }
-    walk_page_table_entry(PhysAddr::new(root), VirtAddr::new(vaddr))
-        .filter(|entry| entry.flags().is_user() && (!writable || entry.flags().is_writable()))
-        .map_or(0, |entry| entry.addr().as_u64() | (vaddr & 0xfff))
-}
-
-#[cfg(target_arch = "sparc64")]
-unsafe fn translate_user_page(root: u64, vaddr: u64, writable: bool) -> u64 {
-    use plan9_arch::sparc64::paging::walk_page_table_entry;
-    use plan9_common::types::{PhysAddr, VirtAddr};
-    let valid = (USER_BASE..crate::init_loader::USER_STACK_TOP).contains(&vaddr)
-        || (crate::plan9native::TEXT_BASE..crate::plan9native::IMAGE_LIMIT).contains(&vaddr);
-    if root == 0 || !valid { return 0; }
-    walk_page_table_entry(PhysAddr::new(root), VirtAddr::new(vaddr))
-        .filter(|entry| user_leaf(entry.flags().bits(), writable))
-        .map_or(0, |entry| entry.addr().as_u64() | (vaddr & (PAGE_SIZE - 1)))
-}
-
-#[cfg(not(any(target_arch = "x86", target_arch = "riscv64", target_arch = "sparc64")))]
-unsafe fn translate_user_page(pml4_phys: u64, vaddr: u64, writable: bool) -> u64 {
-    #[cfg(target_arch = "powerpc")]
-    if pml4_phys == 0 || !is_user_addr(vaddr) {
-        return 0;
-    }
-    use crate::init_loader::read_pte;
-    const PRESENT: u64 = 1;
-    #[cfg(target_arch = "aarch64")]
-    const PS: u64 = 0; // unused on aarch64; block test below
-    #[cfg(not(target_arch = "aarch64"))]
-    const PS: u64 = 1 << 7;
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
-    fn is_block(e: u64) -> bool {
-        e & 1 != 0 && e & 2 == 0
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    #[inline]
-    fn is_block(e: u64) -> bool {
-        e & (1 << 7) != 0
-    }
-    let mask = 0x000F_FFFF_FFFF_F000;
-    let i4 = ((vaddr >> 39) & 0x1FF) as usize;
-    let i3 = ((vaddr >> 30) & 0x1FF) as usize;
-    let i2 = ((vaddr >> 21) & 0x1FF) as usize;
-    let i1 = ((vaddr >> 12) & 0x1FF) as usize;
-    let table_valid = |entry| {
-        entry & PRESENT != 0 && (!cfg!(target_arch = "x86_64") || user_leaf(entry, writable))
-    };
-    let leaf = |entry, offset| if user_leaf(entry, writable) { (entry & mask) + offset } else { 0 };
-
-    let pml4e = read_pte(pml4_phys, i4);
-    if !table_valid(pml4e) { return 0; }
-    #[cfg(target_arch = "aarch64")]
-    if is_block(pml4e) {
-        // L0-level 512 GiB block (never created, but be consistent).
-        return leaf(pml4e, vaddr & 0x7F_FFFF_FFFF);
-    }
-    let pdpt = pml4e & mask;
-    let pdpte = read_pte(pdpt, i3);
-    if !table_valid(pdpte) { return 0; }
-    if is_block(pdpte) {
-        return leaf(pdpte, vaddr & 0x3FFF_FFFF);
-    }
-    let pd = pdpte & mask;
-    let pde = read_pte(pd, i2);
-    if !table_valid(pde) { return 0; }
-    if is_block(pde) {
-        return leaf(pde, vaddr & 0x1F_FFFF);
-    }
-    let pt = pde & mask;
-    let pte = read_pte(pt, i1);
-    if pte & PRESENT == 0 { return 0; }
-    leaf(pte, vaddr & 0xFFF)
-}
-
-/// Sv39 variant: root → mid → leaf table.  A block descriptor (R/W/X set)
-/// at any level is a huge mapping; the loader never creates those for the
-/// user image, but 1 GiB blocks inherited in the kernel half are possible —
-/// those addresses are never translated here (user VA only).
-#[cfg(target_arch = "riscv64")]
-unsafe fn translate_user_page(pml4_phys: u64, vaddr: u64, writable: bool) -> u64 {
-    use crate::init_loader::read_pte;
-    const PRESENT: u64 = 1;
-    // R|W|X — a leaf (block) descriptor has any of these set.
-    const R_WX: u64 = (1 << 1) | (1 << 2) | (1 << 3);
-    let root_idx = ((vaddr >> 30) & 0x1FF) as usize;
-    let mid_idx  = ((vaddr >> 21) & 0x1FF) as usize;
-    let leaf_idx = ((vaddr >> 12) & 0x1FF) as usize;
-    let leaf = |entry, offset| {
-        if user_leaf(entry, writable) { (((entry >> 10) << 12) & 0x000F_FFFF_FFFF_F000) + offset } else { 0 }
-    };
-
-    let root_e = read_pte(pml4_phys, root_idx);
-    if root_e & PRESENT == 0 { return 0; }
-    if root_e & R_WX != 0 {
-        // 1 GiB block.
-        return leaf(root_e, vaddr & 0x3FFF_FFFF);
-    }
-    let mid_table = ((root_e >> 10) << 12) & 0x000F_FFFF_FFFF_F000;
-    let mid_e = read_pte(mid_table, mid_idx);
-    if mid_e & PRESENT == 0 { return 0; }
-    if mid_e & R_WX != 0 {
-        // 2 MiB block.
-        return leaf(mid_e, vaddr & 0x1F_FFFF);
-    }
-    let leaf_table = ((mid_e >> 10) << 12) & 0x000F_FFFF_FFFF_F000;
-    let pte = read_pte(leaf_table, leaf_idx);
-    if pte & PRESENT == 0 { return 0; }
-    leaf(pte, vaddr & 0xFFF)
-}
-
 const EXEC_SCRIPT_HEADER: usize = 256;
 
 enum ExecFile {
@@ -1824,7 +1654,7 @@ fn install_exec(image: ExecImage, proc: &mut Proc) -> Result<()> {
         }
     }
     let mut layout = Vec::new();
-    layout.try_reserve_exact(segments.clone().count() + 1 + usize::from(native_plan9))
+    layout.try_reserve_exact(segments.clone().count() + 2)
         .map_err(|_| Error::Enomem)?;
     for object in images {
         for segment in &object.segments {
@@ -1855,9 +1685,11 @@ fn install_exec(image: ExecImage, proc: &mut Proc) -> Result<()> {
             }
         }
     }
-    layout.try_reserve(1 + usize::from(native_plan9)).map_err(|_| Error::Enomem)?;
+    layout.try_reserve(2).map_err(|_| Error::Enomem)?;
     if let Some(bss) = native_bss {
         layout.push(ProcSegment::try_new(SegType::Bss, bss.start, (bss.end - bss.start) as usize)?);
+    } else {
+        layout.push(crate::usersegment::elf_heap(&image)?);
     }
     layout.push(ProcSegment::try_new(SegType::Stack, stack.start, (stack.end - stack.start) as usize)?);
 
@@ -1907,7 +1739,7 @@ fn install_exec(image: ExecImage, proc: &mut Proc) -> Result<()> {
     if previous_root.as_u64() == 0 {
         return Err(Error::Eperm);
     }
-    let root = crate::init_loader::alloc_user_root().ok_or(Error::Enomem)?;
+    let root = crate::init_loader::alloc_exec_root().ok_or(Error::Enomem)?;
     let prepared = (|| {
         unsafe {
             crate::init_loader::map_elf_segments(root, &data, &image).ok_or(Error::Enomem)?;
@@ -2129,7 +1961,7 @@ fn build_exec_stack(
     }
 
     for address in (base..top).step_by(page_size) {
-        let frame = crate::vm::alloc_frame_zeroed().ok_or(Error::Enomem)?;
+        let frame = crate::swap::alloc_exec_frame().ok_or(Error::Enomem)?;
         let start = address.max(sp);
         let end = (address + page_size).min(top);
         if start < end {
@@ -2139,7 +1971,7 @@ fn build_exec_stack(
             }
         }
         let mapped = unsafe {
-            crate::init_loader::map_user_page(root, address as u64, frame.as_u64(), 1 | 2 | 4 | crate::init_loader::PTE_NX)
+            crate::init_loader::map_exec_page(root, address as u64, frame, 1 | 2 | 4 | crate::init_loader::PTE_NX)
         };
         if mapped.is_none() {
             let _ = crate::vm::free_frame(frame);
@@ -2357,7 +2189,11 @@ fn copy_user_string_into(proc: &Proc, ptr: u64, output: &mut [u8]) -> Result<usi
     let mut written = 0;
     while written < output.len() {
         let segment = proc.find_segment(address).ok_or(Error::Efault)?;
-        let count = (output.len() - written).min(user_page_remaining(address)).min((segment.top - address) as usize);
+        let end = crate::usersegment::access_end(segment);
+        if address >= end {
+            return Err(Error::Efault);
+        }
+        let count = (output.len() - written).min(user_page_remaining(address)).min((end - address) as usize);
         let bytes = &mut output[written..written + count];
         get_user_bytes(proc, address, bytes)?;
         if let Some(end) = bytes.iter().position(|byte| *byte == 0) {
@@ -2379,11 +2215,15 @@ fn user_buffer(proc: &Proc, mut address: u64, length: usize, writable: bool) -> 
     }
     while address < end {
         let segment = proc.find_segment(address).ok_or(Error::Efault)?;
+        let segment_end = crate::usersegment::access_end(segment);
+        if address >= segment_end {
+            return Err(Error::Efault);
+        }
         if writable && !matches!(segment.segtype, SegType::Data | SegType::Bss | SegType::Stack | SegType::Shared) {
             return Err(Error::Efault);
         }
         ensure_user_page(proc, address, writable)?;
-        address += (end.min(segment.top) - address).min(user_page_remaining(address) as u64);
+        address += (end.min(segment_end) - address).min(user_page_remaining(address) as u64);
     }
     Ok(())
 }
@@ -2416,6 +2256,11 @@ pub(crate) fn allocate_io_buffer(size: usize) -> Result<Vec<u8>> {
     buffer.try_reserve_exact(size).map_err(|_| Error::Enomem)?;
     buffer.resize(size, 0);
     Ok(buffer)
+}
+
+fn needs_io_buffer(proc: &Proc, address: u64, size: usize) -> bool {
+    cfg!(any(target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))
+        || crate::usersegment::overlaps_shared_file(proc, address, size)
 }
 
 /// READ - read data
@@ -2483,20 +2328,20 @@ fn sys_internalread(frame: &SyscallFrame) -> Result<usize> {
         Err(channel) => channel,
     };
 
-    #[cfg(any(target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
-    let mut buffer = allocate_io_buffer(n)?;
-    #[cfg(any(target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
-    let buf = buffer.as_mut_slice();
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
-    let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, n) };
+    let mut buffer = needs_io_buffer(proc, buf_ptr, n).then(|| allocate_io_buffer(n)).transpose()?;
+    let buf = match buffer.as_mut() {
+        Some(buffer) => buffer.as_mut_slice(),
+        None => unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, n) },
+    };
     let result = match position {
         Some(offset) => chan.read_at(buf, offset),
         None => chan.read(buf),
     };
     match result {
         Ok(count) => {
-            #[cfg(any(target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
-            put_user_bytes(proc, buf_ptr, &buf[..count])?;
+            if let Some(buffer) = buffer {
+                put_user_bytes(proc, buf_ptr, &buffer[..count])?;
+            }
             Ok(count)
         }
         Err(crate::proc::Error::Eagain) => Err(Error::Eagain),
@@ -2564,21 +2409,21 @@ fn sys_internalwrite(frame: &SyscallFrame) -> Result<usize> {
         Ok(pending) => return wait_mount_io(proc, pending),
         Err(channel) => channel,
     };
-    #[cfg(any(target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
-    let buffer = {
+    let buffer = if needs_io_buffer(proc, buf_ptr, n) {
         let mut buffer = allocate_io_buffer(n)?;
         get_user_bytes(proc, buf_ptr, &mut buffer)?;
-        buffer
+        Some(buffer)
+    } else {
+        None
     };
-    #[cfg(any(target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
-    let buf = buffer.as_slice();
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
-    let buf = unsafe { core::slice::from_raw_parts(buf_ptr as *const u8, n) };
+    let buf = match buffer.as_deref() {
+        Some(buffer) => buffer,
+        None => unsafe { core::slice::from_raw_parts(buf_ptr as *const u8, n) },
+    };
     let result = match position {
         Some(offset) => channel.write_at(buf, offset),
         None => channel.write(buf),
     };
-    #[cfg(any(target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
     drop(buffer);
     drop(channel);
     match result {
@@ -2969,60 +2814,13 @@ fn sys_internalremove(frame: &SyscallFrame) -> Result<usize> {
 fn sys_internalbrk(frame: &SyscallFrame) -> Result<usize> {
     let new_addr = frame.arg(0);
     let proc = curproc_mut().ok_or(Error::Eperm)?;
-    check_thread_vm_change(proc)?;
     #[cfg(plan9_aout)]
     if proc.native_plan9 {
+        check_thread_vm_change(proc)?;
         return crate::plan9native::resize_bss(proc, None, new_addr);
     }
 
-    // Find the data/bss segment
-    let seg_idx = proc.seg.iter()
-        .position(|s| {
-            if let Some(seg) = s {
-                matches!(seg.segtype, SegType::Data | SegType::Bss)
-            } else {
-                false
-            }
-        });
-
-    // Get current segment top as break point
-    let _current_break = if let Some(idx) = seg_idx {
-        proc.seg[idx].as_ref().map(|s| s.top).unwrap_or(USER_DATA_BASE + 0x1000)
-    } else {
-        USER_DATA_BASE + 0x1000
-    };
-
-    // Validate new address
-    let minimum = USER_BASE;
-    #[cfg(target_arch = "powerpc")]
-    let minimum = minimum.max(crate::userelf::PPC32_DATA_BASE);
-    if new_addr < minimum || new_addr > USER_STACK_BASE {
-        return Err(Error::Einval);
-    }
-
-    // Check for overlap with other segments
-    for (i, opt_seg) in proc.seg.iter().enumerate() {
-        if let Some(ref s) = opt_seg {
-            // Skip the BSS segment we're growing/shrinking
-            if Some(i) == seg_idx {
-                continue;
-            }
-            // Check if new address overlaps with other segments
-            if new_addr > s.base && new_addr < s.top {
-                return Err(Error::Einval);
-            }
-        }
-    }
-
-    // Update the BSS/Data segment top
-    if let Some(idx) = seg_idx {
-        if let Some(ref mut seg) = proc.seg[idx] {
-            seg.top = new_addr;
-        }
-    }
-
-    // Return the new break address
-    Ok(new_addr as usize)
+    crate::usersegment::resize_elf_heap(proc, new_addr)
 }
 
 /// MOUNT - mount filesystem
@@ -3757,29 +3555,16 @@ pub(crate) fn patch_user_text(proc: &Proc, address: u64, bytes: &[u8]) -> Result
     if bytes.is_empty() {
         return Ok(());
     }
-    let pa = unsafe { translate_user_paddr(proc.mmupdb.as_u64(), address) };
-    if pa == 0 || bytes.len() > user_page_remaining(address) {
+    if bytes.len() > user_page_remaining(address) {
         return Err(Error::Efault);
     }
+    ensure_user_page(proc, address, false)?;
+    let offset = address % PAGE_SIZE;
+    let page = crate::init_loader::private_text_page(proc.mmupdb, address - offset)?;
+    let pa = page.as_u64() + offset;
     let destination = crate::vm::phys_to_virt(crate::plan9_common::types::PhysAddr::new(pa)).as_u64();
     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), crate::vm::boot_memory_virt(destination).as_u64() as *mut u8, bytes.len()) };
-    #[cfg(target_arch = "mips64")]
-    plan9_arch::mips64::cache::publish_text(destination, bytes.len());
-    #[cfg(target_arch = "powerpc")]
-    plan9_arch::power32::cpu::sync_text(destination, bytes.len());
-    #[cfg(target_arch = "powerpc64")]
-    plan9_arch::power64::cpu::sync_text(destination, bytes.len());
-    #[cfg(target_arch = "sparc64")]
-    plan9_arch::sparc64::cpu::sync_text(destination, bytes.len());
-    #[cfg(target_arch = "aarch64")]
-    plan9_arch::aarch64::cpu::sync_text(destination, bytes.len());
-    #[cfg(target_arch = "riscv64")]
-    plan9_arch::riscv64::cpu::fence_i();
-    #[cfg(target_arch = "loongarch64")]
-    {
-        plan9_arch::loongarch64::cpu::dbar();
-        plan9_arch::loongarch64::cpu::ibar();
-    }
+    crate::arch::sync_user_text(destination, bytes.len());
     Ok(())
 }
 
@@ -3867,33 +3652,9 @@ fn prepare_note(proc: &mut Proc) -> Result<bool> {
 
 const DEBUG_NOTE: u32 = 1;
 
-#[inline(always)]
-fn capture_kernel_context() -> [u64; 2] {
-    let (pc, sp): (usize, usize);
-    unsafe {
-        #[cfg(target_arch = "x86")]
-        core::arch::asm!("call 2f", "2: pop {pc}", "mov {sp}, esp", pc = out(reg) pc, sp = out(reg) sp, options(preserves_flags));
-        #[cfg(target_arch = "x86_64")]
-        core::arch::asm!("lea {pc}, [rip + 2f]", "2: mov {sp}, rsp", pc = out(reg) pc, sp = out(reg) sp, options(nomem, nostack, preserves_flags));
-        #[cfg(target_arch = "aarch64")]
-        core::arch::asm!("adr {pc}, 2f", "2: mov {sp}, sp", pc = out(reg) pc, sp = out(reg) sp, options(nomem, nostack, preserves_flags));
-        #[cfg(target_arch = "riscv64")]
-        core::arch::asm!("auipc {pc}, 0", "mv {sp}, sp", pc = out(reg) pc, sp = out(reg) sp, options(nomem, nostack));
-        #[cfg(target_arch = "loongarch64")]
-        core::arch::asm!("pcaddi {pc}, 0", "move {sp}, $sp", pc = out(reg) pc, sp = out(reg) sp, options(nomem, nostack));
-        #[cfg(target_arch = "mips64")]
-        core::arch::asm!("move {pc}, $ra", "move {sp}, $sp", pc = out(reg) pc, sp = out(reg) sp, options(nomem, nostack));
-        #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
-        core::arch::asm!("mflr {pc}", "mr {sp}, 1", pc = out(reg) pc, sp = out(reg) sp, options(nomem, nostack));
-        #[cfg(target_arch = "sparc64")]
-        core::arch::asm!("rd %pc, {pc}", "add %sp, 2047, {sp}", pc = out(reg) pc, sp = out(reg) sp, options(nomem, nostack));
-    }
-    [pc as u64, sp as u64]
-}
-
 pub(crate) fn user_fault(frame: crate::proc::SavedUserFrame, reason: &str, address: Option<u64>) -> ! {
     let proc = curproc_mut().expect("user fault without a process");
-    proc.kernel_context = Some(capture_kernel_context());
+    proc.kernel_context = Some(crate::arch::context::capture_kernel_context());
     let pc = frame.entry();
     let mut message = WaitText::<ERRMAX>::new();
     let _ = match address {
@@ -3947,7 +3708,7 @@ pub(crate) fn user_tick(frame: crate::proc::SavedUserFrame) {
         proc.user_frame = Some(frame);
         resume_next(ready_user(proc.pid));
     }
-    proc.kernel_context = Some(capture_kernel_context());
+    proc.kernel_context = Some(crate::arch::context::capture_kernel_context());
     let now = plan9_arch::hal::timer::ms_since_boot();
     crate::useredf::account(proc, now);
     proc.utime += crate::timer::MS_PER_TICK;
@@ -3958,14 +3719,7 @@ pub(crate) fn user_tick(frame: crate::proc::SavedUserFrame) {
         proc.user_frame = Some(frame);
         resume_user(proc);
     }
-    #[cfg(target_arch = "mips64")]
-    let quantum_expired = crate::smp::mips::advance_quantum();
-    #[cfg(target_arch = "x86_64")]
     let quantum_expired = crate::smp::advance_quantum();
-    #[cfg(target_arch = "aarch64")]
-    let quantum_expired = crate::smp::aarch64::advance_quantum();
-    #[cfg(not(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64")))]
-    let quantum_expired = scheduler().should_preempt();
     if quantum_expired {
         let current_pid = proc.pid;
         let ready_count = scheduler().procs.iter()
@@ -4008,7 +3762,7 @@ fn reschedule_user(proc: &mut Proc, frame: Option<crate::proc::SavedUserFrame>, 
 
 pub(crate) fn user_syscall_entry(instruction_size: u64) {
     let Some(proc) = curproc_mut() else { return };
-    proc.kernel_context = Some(capture_kernel_context());
+    proc.kernel_context = Some(crate::arch::context::capture_kernel_context());
     if !core::mem::take(&mut proc.stop_on_syscall) {
         return;
     }
@@ -4027,7 +3781,7 @@ pub(crate) fn user_syscall_entry(instruction_size: u64) {
 
 pub(crate) fn user_exec_return() {
     if let Some(proc) = curproc_mut() {
-        crate::userfp::reset(proc);
+        crate::arch::userfp::reset(proc);
         if proc.stop_on_exec {
             proc.stopped_from = Some(State::Ready);
             proc.state = State::Stopped;
@@ -4114,6 +3868,7 @@ pub(crate) fn user_io_interrupted() -> bool {
 }
 
 fn poll_user_deadlines() {
+    crate::swap::poll();
     crate::devmnt::poll_background();
     let now = plan9_arch::hal::timer::ms_since_boot();
     crate::entry::poll_init_restart(now);
@@ -4598,6 +4353,11 @@ fn sys_internalthreadcreate(frame: &SyscallFrame) -> Result<usize> {
     if !caller.find_segment(entry).is_some_and(|segment| segment.segtype == SegType::Text) {
         return Err(Error::Efault);
     }
+    if crate::arch::context::WIRED_REGISTER_WINDOWS
+        && crate::usersegment::overlaps_shared_file(caller, stack, stack_size)
+    {
+        return Err(Error::Einval);
+    }
     let group = process_id(caller);
     let mut members = 0;
     for peer in scheduler().procs.iter().filter(|peer| process_id(peer) == group) {
@@ -4634,46 +4394,7 @@ fn sys_internalthreadcreate(frame: &SyscallFrame) -> Result<usize> {
             child.seg[index] = Some(segment.fork_shared().ok_or(Error::Enomem)?);
         }
     }
-    let caller_frame = caller.user_frame.ok_or(Error::Eperm)?;
-    let mut initial = crate::proc::SavedUserFrame::default();
-    initial.set_entry(entry);
-    initial.restore_mode_from(&caller_frame);
-    let aligned_top = stack_end & !15;
-    // Start in the C ABI's callee state. On x86 the call leaves a return
-    // address on the stack. The other architectures use a link register.
-    #[cfg(target_arch = "x86_64")]
-    let initial_stack = {
-        let sp = aligned_top - 8;
-        put_user_bytes(caller, sp, &[0; 8])?;
-        sp
-    };
-    #[cfg(target_arch = "x86")]
-    let initial_stack = {
-        let sp = aligned_top - 20;
-        put_user_bytes(caller, sp, &[0; 4])?;
-        put_user_bytes(caller, sp + 4, &(argument as u32).to_ne_bytes())?;
-        sp
-    };
-    #[cfg(not(target_arch = "x86"))]
-    initial.set_arg(argument);
-    #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
-    let initial_stack = {
-        // Reserve the PowerPC caller linkage area and align the stack.
-        let sp = aligned_top - 32;
-        put_user_bytes(caller, sp, &[0; 32])?;
-        sp
-    };
-    #[cfg(target_arch = "sparc64")]
-    let initial_stack = {
-        // A register-window spill also needs the caller's frame in memory.
-        let sp = aligned_top - 176;
-        put_user_bytes(caller, sp, &[0; 176])?;
-        sp
-    };
-    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64"))]
-    let initial_stack = aligned_top;
-    initial.set_stack(initial_stack);
-    child.user_frame = Some(initial);
+    child.user_frame = Some(crate::arch::context::thread_frame(caller, entry, argument, stack_end)?);
     child.wtime = plan9_arch::hal::timer::ms_since_boot();
     let mut entries = THREAD_EXIT_STATUS.lock();
     let first = caller.thread_group == 0;
@@ -4802,12 +4523,10 @@ mod syscall_tests {
 
 fn sys_internalsegbrk(frame: &SyscallFrame) -> Result<usize> {
     let proc = curproc_mut().ok_or(Error::Eperm)?;
-    check_thread_vm_change(proc)?;
     crate::usersegment::resize(proc, frame.arg(0), frame.arg(1))
 }
 
 fn sys_internalsegattach(frame: &SyscallFrame) -> Result<usize> {
-    check_thread_vm_change(curproc().ok_or(Error::Eperm)?)?;
     #[cfg(plan9_aout)]
     if curproc().is_some_and(|proc| proc.native_plan9) {
         let name = copy_cstring_from_user(frame.arg(1))?;
@@ -4820,13 +4539,11 @@ fn sys_internalsegattach(frame: &SyscallFrame) -> Result<usize> {
 
 fn sys_internalsegdetach(frame: &SyscallFrame) -> Result<usize> {
     let proc = curproc_mut().ok_or(Error::Eperm)?;
-    check_thread_vm_change(proc)?;
     crate::usersegment::detach(proc, frame.arg(0))
 }
 
 fn sys_internalsegfree(frame: &SyscallFrame) -> Result<usize> {
     let proc = curproc().ok_or(Error::Eperm)?;
-    check_thread_vm_change(proc)?;
     crate::usersegment::free(proc, frame.arg(0), frame.arg(1))
 }
 
@@ -4936,33 +4653,6 @@ fn sys_internalreadlink(frame: &SyscallFrame) -> Result<usize> {
 // ============================================================================
 // Utility Functions
 // ============================================================================
-
-/// Check if an address is in user space
-fn is_user_addr(addr: u64) -> bool {
-    // loongarch64: user space is VSEG 0xF (bits [63:60] == 0xF) — see
-    // init_loader's USER_LOAD_BASE.
-    #[cfg(target_arch = "loongarch64")]
-    {
-        (addr >> 60) == 0xF
-    }
-    // User space is 0x0 to 0x7FFFFFFFFFFF
-    #[cfg(target_arch = "riscv64")]
-    {
-        addr < 1 << 38
-    }
-    #[cfg(target_arch = "mips64")]
-    {
-        addr <= plan9_arch::hal::paging::USER_VIRT_END
-    }
-    #[cfg(target_arch = "powerpc")]
-    {
-        (crate::USER_BASE..crate::init_loader::USER_STACK_TOP).contains(&addr)
-    }
-    #[cfg(not(any(target_arch = "loongarch64", target_arch = "riscv64", target_arch = "mips64", target_arch = "powerpc")))]
-    {
-        addr < 0x8000_0000_0000
-    }
-}
 
 // ============================================================================
 // Semaphore Syscalls

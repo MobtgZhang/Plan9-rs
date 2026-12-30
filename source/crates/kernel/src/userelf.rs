@@ -9,7 +9,7 @@ const FORMAT: plan9_elf_abi::image::Format = plan9_elf_abi::image::Format::new(
     cfg!(target_endian = "little"),
     MACHINE,
     PAGESIZE,
-    crate::proc::NSEG - 1,
+    crate::proc::NSEG - 2,
 );
 
 #[cfg(target_arch = "x86")]
@@ -32,15 +32,14 @@ pub(crate) const MACHINE: u16 = 20;
 pub(crate) const MACHINE: u16 = 21;
 
 #[cfg(target_arch = "powerpc")]
-pub(crate) const PPC32_DATA_BASE: u64 = 0x5000_0000;
-
-#[cfg(target_arch = "powerpc")]
 pub(crate) fn ppc32_page_permissions(address: u64, executable: bool, writable: bool) -> bool {
+    use crate::arch::userpage::ELF_DATA_BASE;
+
     // The G4's segment register controls execution for the entire 256 MiB region.
     if executable {
-        (crate::USER_BASE..PPC32_DATA_BASE).contains(&address) && !writable
+        (crate::USER_BASE..ELF_DATA_BASE).contains(&address) && !writable
     } else {
-        (PPC32_DATA_BASE..crate::init_loader::USER_STACK_TOP).contains(&address)
+        (ELF_DATA_BASE..crate::init_loader::USER_STACK_TOP).contains(&address)
     }
 }
 

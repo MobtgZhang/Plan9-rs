@@ -5,7 +5,7 @@
 //! `qemu-system-riscv64 -bios` — has already set up M-mode state and
 //! handed off with `a0 = hartid`, `a1 = device tree`).
 
-/// Read the hart (CPU) id from the `tp` register if saved, else 0.
+/// Read the kernel's logical CPU number. Trap entry restores it after saving user TLS.
 #[inline(always)]
 pub fn hart_id() -> usize {
     let id: usize;
@@ -125,6 +125,38 @@ pub fn sbi_set_timer(stamp: u64) -> i32 {
         );
     }
     err as i32
+}
+
+pub fn sbi_hart_start(hart: usize, entry: usize, opaque: usize) -> isize {
+    sbi_call(0x48534d, 0, hart, entry, opaque, 0)
+}
+
+/// Return after the specified harts have synchronized their instruction streams.
+pub fn sbi_remote_fence_i(harts: usize) -> isize {
+    sbi_call(0x52464e43, 0, harts, 0, 0, 0)
+}
+
+/// Return after the specified harts have completed their local fences.
+pub fn sbi_remote_sfence_vma(harts: usize, address: Option<u64>) -> isize {
+    let (start, size) = address.map_or((0, usize::MAX), |address| (address as usize, 4096));
+    sbi_call(0x52464e43, 1, harts, 0, start, size)
+}
+
+fn sbi_call(ext: usize, function: usize, arg0: usize, arg1: usize, arg2: usize, arg3: usize) -> isize {
+    let error: isize;
+    unsafe {
+        core::arch::asm!(
+            "ecall",
+            inlateout("a0") arg0 => error,
+            inlateout("a1") arg1 => _,
+            in("a2") arg2,
+            in("a3") arg3,
+            in("a6") function,
+            in("a7") ext,
+            options(nostack),
+        );
+    }
+    error
 }
 
 /// SBI base extension `get spec version` (0x0100).

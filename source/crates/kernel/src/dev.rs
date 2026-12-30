@@ -1028,22 +1028,7 @@ impl Dev for ConsDev {
                 return Ok(count);
             }
             CONS_SMPSTAT => {
-                let [dispatches, wait, longest] = crate::syscall::user_ready_wait_stats();
-                let text = alloc::format!(
-                    "ready_dispatches {dispatches:20}\nready_wait_ms {wait:20}\nready_max_wait_ms {longest:20}\n",
-                );
-                #[cfg(any(target_arch = "x86_64", target_arch = "mips64", target_arch = "aarch64"))]
-                let text = {
-                    let [waits, ticks, max_ticks, frequency] = crate::smp::lock_wait_stats();
-                    alloc::format!(
-                        "lock_waits {waits:20}\nlock_wait_ticks {ticks:20}\nlock_max_wait_ticks {max_ticks:20}\nclock_hz {frequency:20}\n{text}",
-                    )
-                };
-                #[cfg(target_arch = "mips64")]
-                let text = {
-                    let acks = crate::smp::mips::tlb_ipi_acks();
-                    alloc::format!("tlb_ipi_acks {acks:20}\n{text}")
-                };
+                let text = crate::smp::status();
                 return Ok(read_bytes(text.as_bytes(), buf, offset));
             }
             CONS_IO => {}

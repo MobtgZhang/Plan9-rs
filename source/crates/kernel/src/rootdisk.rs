@@ -228,10 +228,12 @@ fn hash_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
 }
 
 fn encode(stream: &mut Stream<'_>, nodes: &[RamNode]) -> Result<()> {
-    if !(1..=MAX_NODES).contains(&(nodes.len() as u64)) {
+    let linked = nodes.iter().filter(|node| node.id == 0 || node.parent.is_some());
+    let count = linked.clone().count() as u64;
+    if !(1..=MAX_NODES).contains(&count) {
         return Err(Error::Enospace);
     }
-    let length = nodes.iter().try_fold(8u64, |length, node| {
+    let length = linked.clone().try_fold(8u64, |length, node| {
         length.checked_add(NODE_HEADER_BYTES)?
             .checked_add(node.name.len() as u64)?
             .checked_add((node.acl.len() as u64).checked_mul(ACL_ENTRY_BYTES)?)?
@@ -240,8 +242,8 @@ fn encode(stream: &mut Stream<'_>, nodes: &[RamNode]) -> Result<()> {
     if !length.is_some_and(|length| length <= stream.limit) {
         return Err(Error::Enospace);
     }
-    stream.put_word(nodes.len() as u64)?;
-    for node in nodes {
+    stream.put_word(count)?;
+    for node in linked {
         for value in [node.id, node.parent.unwrap_or(u64::MAX), u64::from(node.is_dir),
                       node.perm.into(), node.uid.into(), node.gid.into(), node.atime.into(), node.mtime.into(),
                       node.name.len() as u64, node.acl.len() as u64, node.data.len() as u64] {
@@ -310,7 +312,7 @@ fn decode(stream: &mut Stream<'_>) -> Result<Vec<RamNode>> {
         }
         let data = stream.get_bytes(size)?;
         let is_symlink = !is_dir && perm & 0o170000 == 0o120000;
-        nodes.push(RamNode { id, name, parent, is_dir, is_symlink, perm, uid, gid, atime, mtime, acl, data: data.into() });
+        nodes.push(RamNode { id, name, parent, is_dir, is_symlink, perm, uid, gid, atime, mtime, acl, data: data.into(), mappings: 0 });
     }
     validate_tree(&nodes)?;
     Ok(nodes)
@@ -440,6 +442,7 @@ pub(crate) fn sync(unit: &SdUnit) -> Result<()> {
     }
     let root = dev::devs().find_by_char('/').and_then(|index| dev::devs().get(index))
         .and_then(|device| device.as_any().downcast_ref::<RootFsDev>()).ok_or(Error::Enoent)?;
+    crate::filemapping::sync_all(true)?;
     let checkpoint = write_checkpoint(disk, buffer, slot, generation, &root.nodes.lock())?;
     root_disk.checkpoint = Checkpoint::Current(checkpoint);
     Ok(())

@@ -1,5 +1,5 @@
 use core::arch::asm;
-use plan9_arch::sparc64::{mmu, timer};
+use plan9_arch::sparc64::timer;
 
 use crate::proc::{curproc, curproc_mut, SavedUserFrame};
 use crate::trap::{ExceptionFrame, SyscallFrame};
@@ -14,6 +14,7 @@ const WINDOW_WRITE: u64 = 0x200;
 const WINDOW_READ: u64 = 0x201;
 
 pub(crate) mod sabre;
+pub(crate) mod smp;
 
 pub(crate) struct AtaInterrupts {
     pstate: u64,
@@ -52,48 +53,49 @@ extern "C" fn sparc_boot(info: u64, frequency: u64) -> ! {
 }
 
 #[no_mangle]
+extern "C" fn sparc_sun4v_boot(info: u64, frequency: u64, cpus: usize) -> ! {
+    plan9_arch::sparc64::sun4v::enable();
+    smp::configure(cpus);
+    sparc_boot(info, frequency)
+}
+
+#[no_mangle]
 unsafe extern "C" fn sparc_start_user(root: u64) -> ! {
     let proc = curproc_mut().expect("missing user process");
     assert_eq!(root, proc.mmupdb.as_u64());
-    crate::userfp::resume(proc)
+    crate::arch::userfp::resume(proc)
 }
 
 #[no_mangle]
 unsafe extern "C" fn sparc_trap(saved: &mut SavedUserFrame) -> ! {
+    crate::smp::enter_kernel();
     let native = curproc().is_some_and(|proc| proc.native_plan9);
     if native {
         saved.set_native_abi();
     }
-    crate::userfp::capture();
+    crate::arch::userfp::capture();
     match saved.trap {
         TICK => {
             timer::reload();
-            crate::timer::increment_ticks();
-            crate::sched::scheduler().timer_tick();
+            if smp::current_cpu() == 0 {
+                crate::timer::increment_ticks();
+                crate::sched::scheduler().timer_tick();
+            }
             crate::syscall::user_tick(*saved);
             let proc = curproc_mut().expect("timer returned without a process");
             proc.user_frame = Some(*saved);
-            crate::userfp::resume(proc)
+            crate::arch::userfp::resume(proc)
         }
         SYSCALL if !native => syscall(saved, false),
         NATIVE_SYSCALL if native => syscall(saved, true),
         WINDOW_WRITE | WINDOW_READ => {
             let reason = if saved.trap == WINDOW_WRITE { "fault write" } else { "fault read" };
-            crate::syscall::user_fault(*saved, reason, Some(saved.window_address));
+            crate::syscall::user_fault(*saved, reason, Some(saved.fault_address));
         }
         INSTRUCTION_MISS | 0x08 | 0x0a => memory_fault(saved, saved.pc, false, true),
-        DATA_MISS => {
-            let tag: u64;
-            asm!("ldxa [{register}] 0x58, {tag}", register = in(reg) 0x30u64,
-                tag = out(reg) tag, options(nostack, preserves_flags));
-            memory_fault(saved, tag & !0x1fff, false, false);
-        }
+        DATA_MISS => memory_fault(saved, saved.fault_address, false, false),
         DATA_PROTECTION | 0x30 | 0x32 => {
-            let status: u64;
-            let address = mmu::cr2_read();
-            asm!("ldxa [{register}] 0x58, {status}", "stxa %g0, [{register}] 0x58", "membar #Sync",
-                register = in(reg) 0x18u64, status = out(reg) status, options(nostack, preserves_flags));
-            memory_fault(saved, address, saved.trap == DATA_PROTECTION || status & 4 != 0, false);
+            memory_fault(saved, saved.fault_address, saved.trap == DATA_PROTECTION || saved.fault_status & 4 != 0, false);
         }
         _ => crate::syscall::user_fault(*saved, "illegal instruction", None),
     }
@@ -101,9 +103,9 @@ unsafe extern "C" fn sparc_trap(saved: &mut SavedUserFrame) -> ! {
 
 unsafe fn memory_fault(saved: &SavedUserFrame, address: u64, write: bool, execute: bool) -> ! {
     let proc = curproc_mut().expect("fault without a process");
-    if crate::usersegment::fault(proc, address, write, execute).is_ok() {
+    if crate::usersegment::hardware_fault(proc, address, write, execute).is_ok() {
         proc.user_frame = Some(*saved);
-        crate::userfp::resume(proc)
+        crate::arch::userfp::resume(proc)
     }
     let reason = if execute { "fault execute" } else if write { "fault write" } else { "fault read" };
     crate::syscall::user_fault(*saved, reason, Some(address));
@@ -139,7 +141,7 @@ unsafe fn syscall(saved: &mut SavedUserFrame, native: bool) -> ! {
     } else {
         crate::syscall::user_return(result);
     }
-    crate::userfp::resume(curproc_mut().expect("syscall lost its process"))
+    crate::arch::userfp::resume(curproc_mut().expect("syscall lost its process"))
 }
 
 #[no_mangle]

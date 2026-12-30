@@ -15,6 +15,12 @@
 
 extern crate alloc;
 
+use crate::arch::invalidate_user_page;
+use crate::arch::userpage::{leaf_slot, populate_user_root, user_entry,
+    PTE_PRESENT, PTE_RDONLY, PTE_USER, PTE_WRITABLE};
+pub use crate::arch::userpage::{read_pte, write_pte, PTE_AF, PTE_RDONLY_CALLER};
+pub(crate) use crate::arch::userpage::{PTE_NX, USER_STACK_BASE, USER_STACK_FLOOR, USER_STACK_TOP};
+
 use alloc::vec::Vec;
 
 use crate::entry::BootInfo;
@@ -37,196 +43,6 @@ pub(crate) fn native_text_available() -> bool {
     return NATIVE_TEXT_AVAILABLE.load(core::sync::atomic::Ordering::Relaxed);
     #[cfg(any(target_arch = "powerpc64", target_arch = "sparc64", target_arch = "riscv64", target_arch = "mips64"))]
     true
-}
-
-#[cfg(target_arch = "x86")]
-pub(crate) fn ia32_user_address(address: u64) -> bool {
-    use crate::plan9native::{IMAGE_LIMIT, TEXT_BASE};
-    (USER_LOAD_BASE..USER_STACK_TOP).contains(&address)
-        || (native_text_available() && (TEXT_BASE..IMAGE_LIMIT).contains(&address))
-}
-
-/// Where the user stack lives.
-// loongarch64: top of the VSEG 0xF user region (canonical: bit 47 is
-// set); ~1 GiB below the region ceiling, far above USER_LOAD_BASE.
-#[cfg(target_arch = "loongarch64")]
-pub(crate) const USER_STACK_TOP: u64 = 0xFFFF_8000_7FFF_F000;
-// Sv39: user VAs must lie in the lower canonical half (bits 63:38 all
-// zero) and below the kernel's high-half root entries (root index >= 256),
-// so the stack tops out just under 256 GiB.
-#[cfg(target_arch = "riscv64")]
-pub(crate) const USER_STACK_TOP: u64 = 0x0000_003F_FFFF_F000;
-#[cfg(target_arch = "mips64")]
-pub(crate) const USER_STACK_TOP: u64 = plan9_arch::hal::paging::USER_VIRT_END & !0xfff;
-#[cfg(any(target_arch = "x86", target_arch = "powerpc", target_arch = "powerpc64"))]
-pub(crate) const USER_STACK_TOP: u64 = 0x7fff_f000;
-#[cfg(target_arch = "sparc64")]
-pub(crate) const USER_STACK_TOP: u64 = 0x8000_0000 - PAGESIZE as u64;
-#[cfg(not(any(target_arch = "x86", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
-pub(crate) const USER_STACK_TOP: u64 = 0x0000_7FFF_FFFF_F000;
-const USER_STACK_PAGES: u64 = 32;
-const USER_STACK_SIZE:  u64 = USER_STACK_PAGES * PAGESIZE as u64;
-pub(crate) const USER_STACK_FLOOR: u64 = USER_STACK_TOP - USER_STACK_SIZE;
-pub(crate) const USER_STACK_BASE: u64 = USER_STACK_FLOOR + PAGESIZE as u64;
-
-/// PTE flag bits used here.
-const PTE_PRESENT:  u64 = 1 << 0;
-const PTE_WRITABLE: u64 = 1 << 1;
-const PTE_USER:     u64 = 1 << 2;
-const PTE_PS:       u64 = 1 << 7;   // 2 MiB / 1 GiB huge-page bit
-pub(crate) const PTE_NX: u64 = 1 << 63;
-#[cfg(target_arch = "loongarch64")]
-const LOONGARCH_PTE_NX: u64 = 1 << 62;
-const PAGE_SHIFT: u32 = PAGESIZE.trailing_zeros();
-const TABLE_ADDRESS: u64 = 0x000F_FFFF_FFFF_FFFF & !(PAGESIZE as u64 - 1);
-
-// ============================================================================
-// AArch64 descriptor translation
-//
-// The loader's flag vocabulary is x86_64 (PRESENT | WRITABLE | USER | NX,
-// plus a PTE_RDONLY marker at bit 7 written by the exec loader).  On
-// aarch64 those bit positions mean different things, so every entry is
-// routed through `leaf_flags` (final-level descriptors) or given proper
-// table descriptors (`PTE_MID_FLAGS`):
-//
-//   bit 0        Valid
-//   bit 1        Table/Block select — set for level-3 (leaf) descriptors
-//                and for L0–L2 *table* descriptors; clear for 1 GiB / 2 MiB
-//                block descriptors.
-//   bits [4:2]   AttrIndx (MAIR) — must be 0 (Normal cacheable) for user
-//                memory; the x86 PTE_USER bit (1<<2) would otherwise select
-//                Device memory, which is execute-never.
-//   bit 6        AP[1] — EL0 accessibility.
-//   bit 7        AP[2] — read-only.
-//   bit 10       AF (access flag) — required, or the first access faults.
-//   bit 54       UXN.
-// ============================================================================
-
-/// Intermediate (L0–L2) table descriptor flags.
-#[cfg(target_arch = "aarch64")]
-const PTE_MID_FLAGS: u64 = PTE_PRESENT | (1 << 1); // Valid + Table
-#[cfg(target_arch = "riscv64")]
-const PTE_MID_FLAGS: u64 = PTE_PRESENT; // Sv39: V=1, R/W/X=0 (non-leaf)
-/// loongarch64: intermediate page-table entries must have PLV=3 (user)
-/// so that a PLV3 page-table walk can traverse them; otherwise the walk
-/// faults with ADEM at the first non-user intermediate entry.
-#[cfg(target_arch = "loongarch64")]
-const PTE_MID_FLAGS: u64 = PTE_PRESENT | PTE_WRITABLE | (0b11 << 2);
-#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")))]
-const PTE_MID_FLAGS: u64 = PTE_PRESENT | PTE_WRITABLE | PTE_USER;
-
-/// aarch64 access flag (required on leaf descriptors).
-#[cfg(target_arch = "aarch64")]
-pub const PTE_AF:       u64 = 1 << 10;
-#[cfg(not(target_arch = "aarch64"))]
-pub const PTE_AF:       u64 = 0;
-
-/// aarch64 UXN (bit 54) where x86 uses NX (bit 63).
-#[cfg(target_arch = "aarch64")]
-const PTE_UXN:      u64 = 1 << 54;
-#[cfg(not(target_arch = "aarch64"))]
-const PTE_UXN:      u64 = 0;
-
-/// aarch64 AP[2] (read-only) marker in the caller flag vocabulary; a
-/// no-op on x86_64 (where bit 7 is the PAT bit, left clear for user
-/// pages).
-#[cfg(target_arch = "aarch64")]
-const PTE_RDONLY:   u64 = 1 << 7;
-#[cfg(not(target_arch = "aarch64"))]
-const PTE_RDONLY:   u64 = 0;
-
-/// Read-only marker in the caller flag vocabulary (used by the exec
-/// loader in `syscall.rs`).  No-op on x86_64.
-pub const PTE_RDONLY_CALLER: u64 = PTE_RDONLY;
-
-/// Translate an x86-style leaf flag set into arch-correct descriptor bits.
-///
-/// `flags` uses the x86 vocabulary: PRESENT | WRITABLE(bit1) | USER(bit2) |
-/// RDONLY(bit7) | NX(bit63).  On aarch64 this maps to Valid + leaf + AF +
-/// AP[1] (EL0) + nG + AP[2] (read-only) + UXN, with AttrIndx left at 0 (Normal
-/// cacheable) so user code stays executable.
-#[inline]
-fn leaf_flags(flags: u64) -> u64 {
-    #[cfg(target_arch = "aarch64")]
-    {
-        let mut f = PTE_PRESENT          // Valid
-            | (1 << 1)                   // leaf (level-3) descriptor
-            | PTE_AF                     // Access flag
-            | 0b11 << 8;                 // SH = inner-shareable
-        if flags & PTE_USER != 0 {
-            f |= plan9_arch::aarch64::paging::PteFlags::USER.bits();
-        }
-        if flags & PTE_WRITABLE == 0 || flags & PTE_RDONLY != 0 {
-            f |= 1 << 7;                 // AP[2]: read-only
-        }
-        if flags & PTE_NX != 0 {
-            f |= PTE_UXN;                // UXN
-        }
-        f
-    }
-    #[cfg(target_arch = "riscv64")]
-    {
-        // Sv39 leaf: V | R | W | X | U | A | D.  R is set for every user
-        // page (user code is at least readable); W/X follow the caller's
-        // WRITABLE/RDONLY/NX vocabulary.  A and D are set up front so the
-        // first access never faults.
-        let mut f = PTE_PRESENT          // V
-            | (1 << 1)                   // R
-            | (1 << 6)                   // A
-            | (1 << 7);                  // D
-        if flags & PTE_WRITABLE != 0 && flags & PTE_RDONLY == 0 {
-            f |= 1 << 2;                 // W
-        }
-        if flags & PTE_NX == 0 {
-            f |= 1 << 3;                 // X
-        }
-        if flags & PTE_USER != 0 {
-            f |= 1 << 4;                 // U
-        }
-        f
-    }
-    #[cfg(target_arch = "loongarch64")]
-    {
-        // loongarch64 PTE leaf descriptor (TLBLO format):
-        //   bit 0: V  (valid)
-        //   bit 1: WE (writable)
-        //   bits 2-3: PLV — PTE_USER (bit 2) means PLV=3 (user), i.e. 0b11<<2
-        //   bit 4: MAT
-        //   bit 6: G  (global)
-        let mut f = flags & 0x3;            // V | WE
-        if flags & PTE_USER != 0 {
-            f |= 0b11 << 2;                 // PLV = 3 (user)
-        }
-        if flags & PTE_NX != 0 {
-            f |= LOONGARCH_PTE_NX;
-        }
-        f
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")))]
-    {
-        flags
-    }
-}
-
-/// True when a descriptor read at an intermediate level is a block/huge
-/// entry rather than a next-level table pointer (aarch64: TABLE bit clear;
-/// x86: PS bit set).
-#[inline]
-fn is_block_desc(desc: u64) -> bool {
-    #[cfg(target_arch = "aarch64")]
-    {
-        desc & (1 << 1) == 0
-    }
-    #[cfg(target_arch = "riscv64")]
-    {
-        // Sv39: a leaf (block) descriptor has any of R/W/X set; a valid
-        // non-leaf descriptor has only V.
-        desc & ((1 << 1) | (1 << 2) | (1 << 3)) != 0
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
-    {
-        desc & PTE_PS != 0
-    }
 }
 
 /// Entry registers of a newly loaded init image.
@@ -305,11 +121,12 @@ impl InitProgram {
         for (index, segment) in self.image.segments.iter().enumerate() {
             proc.try_set_segment_info(index + 1, crate::userelf::segment_type(segment), segment.memory.start, segment.memory.end).ok()?;
         }
-        let root = alloc_user_root()?;
+        proc.seg[self.image.segments.len() + 1] = Some(crate::usersegment::elf_heap(&self.image).ok()?);
+        let root = alloc_exec_root()?;
         let mapped = (|| unsafe {
             for vaddr in (USER_STACK_BASE..USER_STACK_TOP).step_by(PAGESIZE) {
-                let phys = frame_alloc::frame_alloc_zeroed()?;
-                if map_user_page(root, vaddr, phys.as_u64(),
+                let phys = crate::swap::alloc_exec_frame()?;
+                if map_exec_page(root, vaddr, phys,
                                  PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX).is_none() {
                     let _ = crate::vm::free_frame(phys);
                     return None;
@@ -354,8 +171,23 @@ fn reserve_mapping<T>(entries: &mut Vec<T>) -> Option<()> {
 
 struct OwnedMappings {
     tables: Vec<PhysAddr>,
-    pages: Vec<((u64, usize), MappedPage)>,
+    pages: Vec<(u64, Mapping)>,
     references: usize,
+    reclaim_next: usize,
+}
+
+struct Mapping {
+    slot: (u64, usize),
+    page: MappedPage,
+    flags: u64,
+    access: MappingAccess,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MappingAccess {
+    Private,
+    Shared,
+    CopyOnWrite,
 }
 
 impl Default for OwnedMappings {
@@ -364,6 +196,7 @@ impl Default for OwnedMappings {
             tables: Vec::new(),
             pages: Vec::new(),
             references: 1,
+            reclaim_next: 0,
         }
     }
 }
@@ -371,7 +204,15 @@ impl Default for OwnedMappings {
 /// Register the root before allocating any of its platform page tables so
 /// even a failure on the first allocation can use the normal release path.
 pub(crate) fn alloc_user_root() -> Option<PhysAddr> {
-    let root = frame_alloc::frame_alloc_zeroed()?;
+    alloc_user_root_with(frame_alloc::frame_alloc_zeroed)
+}
+
+pub(crate) fn alloc_exec_root() -> Option<PhysAddr> {
+    alloc_user_root_with(crate::swap::alloc_exec_frame)
+}
+
+fn alloc_user_root_with(alloc_frame: fn() -> Option<PhysAddr>) -> Option<PhysAddr> {
+    let root = alloc_frame()?;
     let mut spaces = ADDRESS_SPACES.lock();
     if reserve_mapping(&mut spaces).is_none() {
         drop(spaces);
@@ -382,7 +223,7 @@ pub(crate) fn alloc_user_root() -> Option<PhysAddr> {
         .expect_err("fresh user root");
     spaces.insert(index, (root.as_u64(), OwnedMappings::default()));
     drop(spaces);
-    if unsafe { copy_kernel_pml4_into(root) }.is_none() {
+    if unsafe { populate_user_root(root, || alloc_pte_page(root, alloc_frame)) }.is_none() {
         release_user_root(root);
         return None;
     }
@@ -392,26 +233,28 @@ pub(crate) fn alloc_user_root() -> Option<PhysAddr> {
 enum MappedPage {
     Owned(PhysAddr),
     Attached(alloc::sync::Arc<crate::usersegment::Page>),
+    Swapped(alloc::sync::Arc<crate::swap::Slot>),
 }
 
 impl MappedPage {
-    fn address(&self) -> PhysAddr {
+    fn address(&self) -> Option<PhysAddr> {
         match self {
-            Self::Owned(address) => *address,
-            Self::Attached(page) => page.address,
+            Self::Owned(address) => Some(*address),
+            Self::Attached(page) => Some(page.address),
+            Self::Swapped(_) => None,
         }
     }
 
     fn release(self) {
         match self {
             Self::Owned(address) => { let _ = crate::vm::free_frame(address); }
-            Self::Attached(_) => {}
+            Self::Attached(_) | Self::Swapped(_) => {}
         }
     }
 }
 
-unsafe fn alloc_pte_page(root: PhysAddr) -> Option<u64> {
-    let page = frame_alloc::frame_alloc_zeroed()?;
+fn alloc_pte_page(root: PhysAddr, alloc_frame: fn() -> Option<PhysAddr>) -> Option<u64> {
+    let page = alloc_frame()?;
     let mut spaces = ADDRESS_SPACES.lock();
     let index = spaces.binary_search_by_key(&root.as_u64(), |(address, _)| *address)
         .expect("live user root");
@@ -426,94 +269,310 @@ unsafe fn alloc_pte_page(root: PhysAddr) -> Option<u64> {
 }
 
 unsafe fn map_owned_page(
-    root: PhysAddr, table: u64, index: usize, vaddr: u64, page: MappedPage, entry: u64,
+    root: PhysAddr, table: u64, index: usize, vaddr: u64, page: MappedPage, flags: u64,
 ) -> Option<()> {
     let address = page.address();
-    let old_entry = read_pte(table, index);
+    let entry = address.map_or(0, |address| user_entry(address, flags));
+    let mapping = Mapping { slot: (table, index), page, flags, access: MappingAccess::Private };
     let previous = {
         let mut spaces = ADDRESS_SPACES.lock();
         let space = spaces.binary_search_by_key(&root.as_u64(), |(address, _)| *address)
             .expect("live user root");
         let pages = &mut spaces[space].1.pages;
-        let slot = (table, index);
-        match pages.binary_search_by_key(&slot, |(slot, _)| *slot) {
-            Ok(index) => Some(core::mem::replace(&mut pages[index].1, page)),
+        match pages.binary_search_by_key(&vaddr, |(address, _)| *address) {
+            Ok(index) => Some(core::mem::replace(&mut pages[index].1, mapping).page),
             Err(index) => {
                 reserve_mapping(pages)?;
-                pages.insert(index, (slot, page));
+                pages.insert(index, (vaddr, mapping));
                 None
             }
         }
     };
-    #[cfg(target_arch = "aarch64")]
-    if previous.is_some() && old_entry != entry {
-        write_pte(table, index, 0);
-        invalidate_user_page(root, vaddr);
-    }
-    write_pte(table, index, entry);
-    #[cfg(not(target_arch = "aarch64"))]
-    if previous.is_some() && old_entry != entry {
-        invalidate_user_page(root, vaddr);
-    }
-    if let Some(previous) = previous.filter(|previous| previous.address() != address) {
-        previous.release();
+    crate::arch::userpage::install_leaf(root, vaddr, table, index, entry, previous.is_some());
+    if let Some(previous) = previous {
+        match previous {
+            MappedPage::Owned(old) if Some(old) == address => {}
+            _ => previous.release(),
+        }
     }
     Some(())
 }
 
-fn invalidate_user_page(_root: PhysAddr, address: u64) {
-    #[cfg(target_arch = "x86_64")]
-    crate::smp::invalidate_page(address);
-    #[cfg(target_arch = "mips64")]
-    crate::smp::mips::invalidate_page(_root, address);
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "mips64")))]
-    crate::plan9_arch::hal::mmu::invlpg(plan9_common::types::VirtAddr::new(address));
+#[derive(Default)]
+pub(crate) struct UserTlbBatch {
+    first: Option<(PhysAddr, u64)>,
+    multiple: bool,
 }
 
-#[cfg(not(target_arch = "x86"))]
-unsafe fn owned_user_slot(root: PhysAddr, address: u64) -> Option<(u64, usize)> {
-    let mut table = root.as_u64();
-    for &(shift, mask) in USER_PAGE_LEVELS {
-        let index = ((address >> shift) & mask) as usize;
-        if shift == PAGE_SHIFT {
-            return Some((table, index));
+impl UserTlbBatch {
+    fn record(&mut self, root: PhysAddr, address: u64) {
+        if crate::arch::BATCH_USER_TLB {
+            self.multiple |= self.first.replace((root, address)).is_some();
+        } else {
+            invalidate_user_page(root, address);
         }
-        let entry = read_pte(table, index);
-        if entry & PTE_PRESENT == 0 || is_block_desc(entry) {
-            return None;
-        }
-        #[cfg(target_arch = "x86_64")]
-        if entry & PTE_USER == 0 {
-            return None;
-        }
-        table = table_address(entry);
     }
-    None
 }
 
-#[cfg(target_arch = "x86")]
-unsafe fn owned_user_slot(root: PhysAddr, address: u64) -> Option<(u64, usize)> {
-    let entry = read_pte(root.as_u64(), (address >> 22) as usize);
-    if entry & (PTE_PRESENT | PTE_USER | PTE_PS) != PTE_PRESENT | PTE_USER {
+impl Drop for UserTlbBatch {
+    fn drop(&mut self) {
+        let Some((root, address)) = self.first else { return };
+        if !self.multiple {
+            invalidate_user_page(root, address);
+            return;
+        }
+        crate::arch::invalidate_user_tlb();
+    }
+}
+
+fn with_mapping<T>(root: PhysAddr, address: u64, f: impl FnOnce(&mut Mapping) -> T) -> Option<T> {
+    let mut spaces = ADDRESS_SPACES.lock();
+    let space = spaces.binary_search_by_key(&root.as_u64(), |(address, _)| *address).ok()?;
+    let pages = &mut spaces[space].1.pages;
+    let index = pages.binary_search_by_key(&address, |(address, _)| *address).ok()?;
+    Some(f(&mut pages[index].1))
+}
+
+pub(crate) unsafe fn unmap_owned_user_range(root: PhysAddr, start: u64, end: u64) {
+    let mut spaces = ADDRESS_SPACES.lock();
+    let Ok(space) = spaces.binary_search_by_key(&root.as_u64(), |(address, _)| *address)
+        else { return };
+    let pages = &mut spaces[space].1.pages;
+    let first = pages.partition_point(|(address, _)| *address < start);
+    let last = pages.partition_point(|(address, _)| *address < end);
+    let mut tlb = UserTlbBatch::default();
+    for (address, mapping) in &pages[first..last] {
+        if mapping.page.address().is_some() {
+            let (table, index) = mapping.slot;
+            write_pte(table, index, 0);
+            tlb.record(root, *address);
+        }
+    }
+    drop(tlb);
+    for (_, mapping) in pages.drain(first..last) {
+        mapping.page.release();
+    }
+}
+
+struct SwapPte {
+    root: PhysAddr,
+    table: u64,
+    index: usize,
+    entry: u64,
+}
+
+impl SwapPte {
+    fn new(root: PhysAddr, (table, index): (u64, usize)) -> Self {
+        Self { root, table, index, entry: unsafe { read_pte(table, index) } }
+    }
+
+    fn set(&self, address: u64, entry: u64) {
+        unsafe { write_pte(self.table, self.index, entry) };
+        invalidate_user_page(self.root, address);
+    }
+}
+
+pub(crate) fn swap_attachment_page(
+    root: PhysAddr, address: u64, page: &alloc::sync::Arc<crate::usersegment::Page>,
+    backings: usize, excluded_root: Option<PhysAddr>,
+) -> Option<alloc::sync::Arc<crate::swap::Slot>> {
+    use alloc::sync::Arc;
+    let local = with_mapping(root, address, |mapping| {
+        matches_resident_page(mapping, page).then(|| SwapPte::new(root, mapping.slot))
+    }).flatten();
+    let aliases;
+    let ptes = if Arc::strong_count(page) == backings + usize::from(local.is_some()) {
+        local.as_slice()
+    } else {
+        aliases = page_aliases(address, |mapping| matches_resident_page(mapping, page))?;
+        if Arc::strong_count(page) != backings + aliases.len() {
+            return None;
+        }
+        &aliases
+    };
+    if ptes.iter().any(|pte| excluded_root == Some(pte.root) || swap_protected(pte.root, address)) {
         return None;
     }
-    Some((entry & !0xfff, ((address >> PAGE_SHIFT) & 0x3ff) as usize))
+    swap_out(address, page.address, ptes)
 }
 
-pub(crate) unsafe fn unmap_owned_user_page(root: PhysAddr, address: u64) {
-    let Some((table, index)) = owned_user_slot(root, address) else { return };
-    let frame = {
-        let mut spaces = ADDRESS_SPACES.lock();
+fn matches_resident_page(mapping: &Mapping, page: &alloc::sync::Arc<crate::usersegment::Page>) -> bool {
+    matches!(&mapping.page, MappedPage::Attached(mapped) if alloc::sync::Arc::ptr_eq(mapped, page))
+}
+
+pub(crate) fn has_resident_page(root: PhysAddr, address: u64, page: &alloc::sync::Arc<crate::usersegment::Page>) -> bool {
+    with_mapping(root, address, |mapping| matches_resident_page(mapping, page)).unwrap_or(false)
+}
+
+/// Retry a read or fetch that trapped before another CPU restored the mapping.
+pub(crate) fn retry_resident_read(root: PhysAddr, address: u64, execute: bool) -> bool {
+    let allowed = with_mapping(root, address, |mapping| {
+        mapping.page.address().is_some() && (!execute || mapping.flags & PTE_NX == 0)
+    });
+    if allowed == Some(true) {
+        plan9_arch::hal::mmu::invlpg(plan9_common::types::VirtAddr::new(address));
+        return true;
+    }
+    false
+}
+
+fn mappings_at(spaces: &[(u64, OwnedMappings)], address: u64) -> impl Iterator<Item = (PhysAddr, &Mapping)> {
+    spaces.iter().filter_map(move |(root, mappings)| {
+        let index = mappings.pages.binary_search_by_key(&address, |(address, _)| *address).ok()?;
+        Some((PhysAddr::new(*root), &mappings.pages[index].1))
+    })
+}
+
+pub(crate) fn attachment_page_is_exclusive(
+    address: u64, page: &alloc::sync::Arc<crate::usersegment::Page>, shares_backing: impl Fn(PhysAddr) -> bool,
+) -> bool {
+    let mut references = 1; // The faulting attachment owns one reference.
+    for (root, mapping) in mappings_at(&ADDRESS_SPACES.lock(), address) {
+        if matches_resident_page(mapping, page) {
+            if !shares_backing(root) {
+                return false;
+            }
+            references += 1;
+        }
+    }
+    references == alloc::sync::Arc::strong_count(page)
+}
+
+fn page_aliases(address: u64, matches: impl Fn(&Mapping) -> bool) -> Option<Vec<SwapPte>> {
+    let mut aliases = Vec::new();
+    for (root, mapping) in mappings_at(&ADDRESS_SPACES.lock(), address) {
+        if matches(mapping) {
+            aliases.try_reserve(1).ok()?;
+            aliases.push(SwapPte::new(root, mapping.slot));
+        }
+    }
+    Some(aliases)
+}
+
+fn has_wired_stack_page(proc: &crate::proc::Proc, segment: &crate::proc::ProcSegment, address: u64) -> bool {
+    crate::arch::context::WIRED_REGISTER_WINDOWS && (segment.segtype == crate::proc::SegType::Stack
+        || crate::sched::scheduler().procs.iter().any(|peer| {
+            peer.mmupdb == proc.mmupdb
+                && crate::arch::context::requires_writable_stack(peer, address, address + PAGESIZE as u64)
+        }))
+}
+
+fn swap_protected(root: PhysAddr, address: u64) -> bool {
+    crate::sched::scheduler().procs.iter().filter(|proc| proc.mmupdb == root).any(|proc| {
+        proc.noswap || crate::arch::context::requires_writable_stack(proc, address, address + PAGESIZE as u64)
+    })
+}
+
+fn swap_out(
+    address: u64, page: PhysAddr, ptes: &[SwapPte],
+) -> Option<alloc::sync::Arc<crate::swap::Slot>> {
+    let slot = crate::swap::Slot::allocate()?;
+    for pte in ptes {
+        pte.set(address, 0);
+    }
+    if slot.write(page).is_err() {
+        for pte in ptes {
+            pte.set(address, pte.entry);
+        }
+        return None;
+    }
+    for pte in ptes {
+        with_mapping(pte.root, address, |mapping| {
+            let previous = core::mem::replace(&mut mapping.page, MappedPage::Swapped(slot.clone()));
+            previous.release();
+        });
+    }
+    Some(slot)
+}
+
+pub(crate) fn reclaim_user_page(proc: &crate::proc::Proc, excluded_root: Option<PhysAddr>) -> bool {
+    let root = proc.mmupdb;
+    let (space, count) = {
+        let spaces = ADDRESS_SPACES.lock();
         let Ok(space) = spaces.binary_search_by_key(&root.as_u64(), |(address, _)| *address)
-            else { return };
-        let pages = &mut spaces[space].1.pages;
-        let Ok(slot) = pages.binary_search_by_key(&(table, index), |(slot, _)| *slot)
-            else { return };
-        pages.remove(slot).1
+            else { return false };
+        (space, spaces[space].1.pages.len())
     };
-    write_pte(table, index, 0);
-    invalidate_user_page(root, address);
-    frame.release();
+    let mut candidates = 0..count;
+    loop {
+        let candidate = {
+            let mut spaces = ADDRESS_SPACES.lock();
+            let mappings = &mut spaces[space].1;
+            candidates.find_map(|_| {
+                let index = mappings.reclaim_next % count;
+                mappings.reclaim_next = index + 1;
+                let (address, mapping) = &mappings.pages[index];
+                let segment = proc.find_segment(*address)?;
+                if segment.attachment.is_some() || has_wired_stack_page(proc, segment, *address)
+                    || (mappings.references > 1 && swap_protected(root, *address))
+                {
+                    return None;
+                }
+                let (page, alias) = match &mapping.page {
+                    MappedPage::Owned(page) => (*page, None),
+                    MappedPage::Attached(page) => (page.address, Some(page.clone())),
+                    MappedPage::Swapped(_) => return None,
+                };
+                Some((*address, page, alias, SwapPte::new(root, mapping.slot)))
+            })
+        };
+        let Some((address, page, alias, pte)) = candidate else { return false };
+        if let Some(alias) = alias {
+            let references = alloc::sync::Arc::strong_count(&alias) - 1;
+            if references > 1 {
+                let Some(ptes) = page_aliases(address, |mapping| matches_resident_page(mapping, &alias))
+                    else { continue };
+                if ptes.len() != references || ptes.iter().any(|pte| {
+                    excluded_root == Some(pte.root) || swap_protected(pte.root, address)
+                }) {
+                    continue;
+                }
+                drop(alias);
+                return swap_out(address, page, &ptes).is_some();
+            }
+        }
+        return swap_out(address, page, &[pte]).is_some();
+    }
+}
+
+pub(crate) fn restore_swapped_page(
+    root: PhysAddr, address: u64, write: bool, execute: bool,
+) -> crate::syscall::Result<bool> {
+    use crate::syscall::Error;
+    let Some(Some((slot, flags, access, pte))) = with_mapping(root, address, |mapping| {
+        match &mapping.page {
+            MappedPage::Swapped(slot) => Some((slot.clone(), mapping.flags, mapping.access, mapping.slot)),
+            _ => None,
+        }
+    }) else { return Ok(false) };
+    if (write && flags & PTE_WRITABLE == 0) || (execute && flags & PTE_NX != 0) {
+        return Err(Error::Efault);
+    }
+    let page = crate::usersegment::Page::zeroed().ok_or(Error::Enomem)?;
+    slot.read(page.address)?;
+    if flags & PTE_NX == 0 {
+        crate::arch::sync_user_text(crate::vm::phys_to_virt(page.address).as_u64(), PAGESIZE);
+    }
+    let shared;
+    let local = SwapPte::new(root, pte);
+    let ptes = if access == MappingAccess::Shared {
+        shared = page_aliases(address, |mapping| {
+            mapping.access == MappingAccess::Shared && matches!(&mapping.page,
+                MappedPage::Swapped(other) if alloc::sync::Arc::ptr_eq(other, &slot))
+        }).ok_or(Error::Enomem)?;
+        &shared
+    } else {
+        core::slice::from_ref(&local)
+    };
+    for pte in ptes {
+        let resident = MappedPage::Attached(page.clone());
+        unsafe { map_owned_page(pte.root, pte.table, pte.index, address, resident, flags) }
+            .expect("restore an existing swap mapping");
+        if access == MappingAccess::Shared {
+            with_mapping(pte.root, address, |mapping| mapping.access = MappingAccess::Shared);
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) fn release_user_root(root: PhysAddr) {
@@ -531,8 +590,8 @@ pub(crate) fn release_user_root(root: PhysAddr) {
         }
         spaces.remove(index).1
     };
-    for (_, page) in mappings.pages {
-        page.release();
+    for (_, mapping) in mappings.pages {
+        mapping.page.release();
     }
     for table in mappings.tables {
         let _ = crate::vm::free_frame(table);
@@ -556,11 +615,15 @@ pub unsafe fn map_user_page(root: PhysAddr, vaddr: u64, paddr: u64, flags: u64) 
     map_user_frame(root, vaddr, MappedPage::Owned(PhysAddr::new(paddr)), flags)
 }
 
+pub(crate) unsafe fn map_exec_page(root: PhysAddr, vaddr: u64, page: PhysAddr, flags: u64) -> Option<()> {
+    map_user_frame_with(root, vaddr, MappedPage::Owned(page), flags, crate::swap::alloc_exec_frame)
+}
+
 #[cfg(test)]
 #[test_case]
 fn mapping_metadata_failure_preserves_frames_and_installed_pages() {
     use core::sync::atomic::Ordering;
-    use crate::syscall::translate_user_paddr;
+    use crate::arch::userpage::translate_user_paddr;
 
     let available = crate::vm::free_frames();
     FAIL_MAPPING_RESERVE.store(true, Ordering::Relaxed);
@@ -584,38 +647,33 @@ fn mapping_metadata_failure_preserves_frames_and_installed_pages() {
     assert_eq!(crate::vm::free_frames(), available);
 }
 
-fn retain_mapped_page(root: PhysAddr, slot: (u64, usize)) -> Option<alloc::sync::Arc<crate::usersegment::Page>> {
+fn retain_mapped_page(
+    root: PhysAddr, address: u64,
+) -> Option<crate::syscall::Result<alloc::sync::Arc<crate::usersegment::Page>>> {
     use alloc::sync::Arc;
+    use crate::syscall::Error;
     use crate::usersegment::Page;
 
-    let mut spaces = ADDRESS_SPACES.lock();
-    let space = spaces.binary_search_by_key(&root.as_u64(), |(address, _)| *address).ok()?;
-    let pages = &mut spaces[space].1.pages;
-    let index = pages.binary_search_by_key(&slot, |(slot, _)| *slot).ok()?;
-    let mapping = &mut pages[index].1;
-    match mapping {
-        MappedPage::Owned(address) => {
-            let mut page = Arc::<Page>::try_new_uninit().ok()?;
-            Arc::get_mut(&mut page)?.write(Page { address: *address });
-            let page = unsafe { page.assume_init() };
-            *mapping = MappedPage::Attached(Arc::clone(&page));
-            Some(page)
+    with_mapping(root, address, |mapping| {
+        match &mapping.page {
+            MappedPage::Owned(address) => {
+                let mut page = Arc::<Page>::try_new_uninit().map_err(|_| Error::Enomem)?;
+                Arc::get_mut(&mut page).unwrap().write(Page { address: *address });
+                let page = unsafe { page.assume_init() };
+                mapping.page = MappedPage::Attached(Arc::clone(&page));
+                Ok(page)
+            }
+            MappedPage::Attached(page) => Ok(Arc::clone(page)),
+            MappedPage::Swapped(_) => Err(Error::Efault),
         }
-        MappedPage::Attached(page) => Some(Arc::clone(page)),
-    }
+    })
 }
 
 #[cfg(plan9_aout)]
 pub(crate) fn retain_user_page(
     root: PhysAddr, address: u64,
 ) -> crate::syscall::Result<Option<alloc::sync::Arc<crate::usersegment::Page>>> {
-    let Some(slot) = (unsafe { owned_user_slot(root, address) }) else { return Ok(None) };
-    retain_mapped_page(root, slot).map(Some).ok_or(crate::syscall::Error::Enomem)
-}
-
-unsafe fn share_user_page(root: PhysAddr, child: PhysAddr, slot: (u64, usize), address: u64, flags: u64) -> Option<()> {
-    let page = retain_mapped_page(root, slot)?;
-    map_user_frame(child, address, MappedPage::Attached(page), flags)
+    retain_mapped_page(root, address).transpose()
 }
 
 pub(crate) unsafe fn map_attached_page(
@@ -626,712 +684,189 @@ pub(crate) unsafe fn map_attached_page(
     Some(())
 }
 
-#[cfg(target_arch = "x86")]
-const USER_PAGE_LEVELS: &[(u32, u64)] = &[(22, 1023), (12, 1023)];
-#[cfg(target_arch = "riscv64")]
-const USER_PAGE_LEVELS: &[(u32, u64)] = &[(30, 511), (21, 511), (12, 511)];
-#[cfg(not(any(target_arch = "x86", target_arch = "riscv64")))]
-const USER_PAGE_LEVELS: &[(u32, u64)] = &[
-    (PAGE_SHIFT + 27, 511), (PAGE_SHIFT + 18, 511), (PAGE_SHIFT + 9, 511), (PAGE_SHIFT, 511),
-];
-
-fn table_address(entry: u64) -> u64 {
-    #[cfg(target_arch = "riscv64")]
-    return ((entry >> 10) << 12) & TABLE_ADDRESS;
-    #[cfg(not(target_arch = "riscv64"))]
-    return entry & TABLE_ADDRESS;
+unsafe fn map_user_frame(root: PhysAddr, address: u64, page: MappedPage, flags: u64) -> Option<()> {
+    map_user_frame_with(root, address, page, flags, frame_alloc::frame_alloc_zeroed)
 }
 
-pub(crate) unsafe fn mapped_user_range(root: PhysAddr, mut start: u64, end: u64) -> Option<u64> {
-    while start < end {
-        let mut table = root.as_u64();
-        for &(shift, mask) in USER_PAGE_LEVELS {
-            let entry = read_pte(table, ((start >> shift) & mask) as usize);
-            let span = 1 << shift;
-            let base = start & !(span - 1);
-            if entry & PTE_PRESENT == 0 {
-                start = base + span;
-                break;
-            }
-            if shift == PAGE_SHIFT || is_block_desc(entry) {
-                return Some(base);
-            }
-            table = table_address(entry);
-        }
-    }
-    None
-}
-
-fn virt_indices(vaddr: u64) -> (usize, usize, usize, usize) {
-    let pml4 = ((vaddr >> (PAGE_SHIFT + 27)) & 0x1FF) as usize;
-    let pdpt = ((vaddr >> (PAGE_SHIFT + 18)) & 0x1FF) as usize;
-    let pd   = ((vaddr >> (PAGE_SHIFT + 9)) & 0x1FF) as usize;
-    let pt   = ((vaddr >> PAGE_SHIFT) & 0x1FF) as usize;
-    (pml4, pdpt, pd, pt)
-}
-
-/// Map a single 4 KiB user page. Allocates intermediate page tables on
-/// demand.
-///
-/// Intermediate entries may already contain huge (2 MiB or 1 GiB) mappings
-/// inherited from GRUB.  A huge PDE cannot be used as a table pointer, so
-/// replace it with a fresh, dedicated page table before writing the 4 KiB PTE.
-#[cfg(not(any(target_arch = "x86", target_arch = "riscv64")))]
-unsafe fn map_user_frame(
-    pml4: PhysAddr,
-    vaddr: u64,
-    page: MappedPage,
-    flags: u64,
+unsafe fn map_user_frame_with(
+    root: PhysAddr, address: u64, page: MappedPage, flags: u64, alloc_frame: fn() -> Option<PhysAddr>,
 ) -> Option<()> {
-    #[cfg(target_arch = "powerpc")]
-    if !crate::userelf::ppc32_page_permissions(vaddr, flags & PTE_NX == 0, flags & PTE_WRITABLE != 0) {
-        return None;
-    }
-    let (i4, i3, i2, i1) = virt_indices(vaddr);
-    // x86_64: user space lives in the lower root half (entries 0..256),
-    // 256.. is the kernel mirror.  loongarch64: the per-process root is
-    // entirely user-controlled — the kernel runs inside the global DMW
-    // direct-map windows and is never mapped here — so VSEG 0xF user
-    // VAs legitimately land in root entries 256..512.
-    #[cfg(target_arch = "loongarch64")]
-    { if i4 >= 512 { return None; } }
-    #[cfg(not(target_arch = "loongarch64"))]
-    { if i4 >= 256 { return None; } }
-
-    let pml4_base = pml4.as_u64();
-    let pml4e = read_pte(pml4_base, i4);
-    let pdpt_phys = if pml4e & PTE_PRESENT != 0 && !is_block_desc(pml4e) {
-        pml4e & TABLE_ADDRESS
-    } else {
-        let new = alloc_pte_page(pml4)?;
-        write_pte(pml4_base, i4, new | PTE_MID_FLAGS);
-        new
-    };
-
-    let pdpte = read_pte(pdpt_phys, i3);
-    let pd_phys = if (pdpte & PTE_PRESENT) != 0 && !is_block_desc(pdpte) {
-        pdpte & TABLE_ADDRESS
-    } else {
-        // Allocate a fresh PD, replacing either a missing entry or a 1 GiB
-        // huge-page entry.
-        let new = alloc_pte_page(pml4)?;
-        write_pte(pdpt_phys, i3, new | PTE_MID_FLAGS);
-        new
-    };
-
-    let pde = read_pte(pd_phys, i2);
-    let pt_phys = if (pde & PTE_PRESENT) != 0 && !is_block_desc(pde) {
-        pde & TABLE_ADDRESS
-    } else {
-        // Allocate a fresh PT, replacing either a missing entry or a 2 MiB
-        // huge-page entry.
-        let new = alloc_pte_page(pml4)?;
-        write_pte(pd_phys, i2, new | PTE_MID_FLAGS);
-        new
-    };
-
-    let leaf_val = page.address().as_u64() | leaf_flags(flags);
-    map_owned_page(pml4, pt_phys, i1, vaddr, page, leaf_val)
+    let (table, slot) = leaf_slot(root, address, page.address(), flags, || alloc_pte_page(root, alloc_frame))?;
+    map_owned_page(root, table, slot, address, page, flags)
 }
 
-/// Sv39 variant: three table levels (root VA[38:30] → mid VA[29:21] →
-/// leaf table VA[20:12]).  The root may hold kernel entries copied by
-/// `copy_kernel_pml4_into`; user mappings must not replace kernel leaves.
-#[cfg(target_arch = "riscv64")]
-unsafe fn map_user_frame(
-    pml4: PhysAddr,
-    vaddr: u64,
-    page: MappedPage,
-    flags: u64,
-) -> Option<()> {
-    let root_idx = ((vaddr >> 30) & 0x1FF) as usize;
-    let mid_idx  = ((vaddr >> 21) & 0x1FF) as usize;
-    let leaf_idx = ((vaddr >> 12) & 0x1FF) as usize;
-    // Root indices 256.. hold the kernel's high-half direct map; user
-    // mappings must stay below that.
-    if root_idx >= 256 { return None; }
-
-    let root_base = pml4.as_u64();
-    let root_e = read_pte(root_base, root_idx);
-    let mid_phys = if root_e & PTE_PRESENT != 0 {
-        if is_block_desc(root_e) { return None; }
-        // Sv39 PTE: PPN = PA >> 12, stored at bits [53:10].
-        ((root_e >> 10) << 12) & 0x000F_FFFF_FFFF_F000
-    } else {
-        let new = alloc_pte_page(pml4)?;
-        write_pte(root_base, root_idx, ((new >> 12) << 10) | PTE_MID_FLAGS);
-        new
-    };
-
-    let mid_e = read_pte(mid_phys, mid_idx);
-    let leaf_phys = if mid_e & PTE_PRESENT != 0 {
-        if is_block_desc(mid_e) { return None; }
-        ((mid_e >> 10) << 12) & 0x000F_FFFF_FFFF_F000
-    } else {
-        let new = alloc_pte_page(pml4)?;
-        write_pte(mid_phys, mid_idx, ((new >> 12) << 10) | PTE_MID_FLAGS);
-        new
-    };
-
-    const SV39_USER: u64 = 1 << 4;
-    let old = read_pte(leaf_phys, leaf_idx);
-    if old & (PTE_PRESENT | SV39_USER) == PTE_PRESENT { return None; }
-    let descriptor = ((page.address().as_u64() >> 12) << 10) | leaf_flags(flags);
-    map_owned_page(pml4, leaf_phys, leaf_idx, vaddr, page, descriptor)
-}
-
-#[cfg(target_arch = "x86")]
-unsafe fn map_user_frame(root: PhysAddr, vaddr: u64, page: MappedPage, flags: u64) -> Option<()> {
-    let paddr = page.address().as_u64();
-    if !ia32_user_address(vaddr) || paddr > u32::MAX as u64 {
-        return None;
-    }
-    let directory = root.as_u64();
-    let slot = (vaddr >> 22) as usize;
-    let descriptor = read_pte(directory, slot);
-    let table = if descriptor & PTE_PRESENT == 0 {
-        let table = alloc_pte_page(root)?;
-        write_pte(directory, slot, table | PTE_MID_FLAGS);
-        table
-    } else {
-        if descriptor & (PTE_PS | PTE_USER) != PTE_USER {
-            return None;
+/// Downgrade an installed writable mapping before exposing a fork snapshot.
+pub(crate) fn protect_user_page(root: PhysAddr, address: u64, tlb: &mut UserTlbBatch) {
+    let changed = with_mapping(root, address, |mapping| {
+        if mapping.flags & PTE_WRITABLE == 0 || mapping.access == MappingAccess::CopyOnWrite {
+            return false;
         }
-        descriptor & !0xfff
-    };
-    let index = ((vaddr >> 12) & 0x3ff) as usize;
-    map_owned_page(root, table, index, vaddr, page, paddr | leaf_flags(flags))
+        let (table, slot) = mapping.slot;
+        let Some(page) = mapping.page.address() else { return false };
+        let entry = user_entry(page, mapping.flags & !PTE_WRITABLE);
+        unsafe { write_pte(table, slot, entry) };
+        mapping.access = MappingAccess::CopyOnWrite;
+        true
+    });
+    if changed == Some(true) {
+        tlb.record(root, address);
+    }
 }
 
-#[cfg(target_arch = "x86")]
-pub unsafe fn read_pte(table: u64, index: usize) -> u64 {
-    u64::from((table as *const u32).add(index).read_volatile())
-}
+pub(crate) fn resolve_copy_on_write(root: PhysAddr, address: u64) -> crate::syscall::Result<bool> {
+    use crate::syscall::Error;
 
-#[cfg(target_arch = "x86")]
-pub unsafe fn write_pte(table: u64, index: usize, val: u64) {
-    (table as *mut u32).add(index).write_volatile(val as u32);
-}
-
-#[cfg(not(target_arch = "x86"))]
-pub unsafe fn read_pte(table: u64, index: usize) -> u64 {
-    let ptr = crate::vm::boot_memory_virt(table).as_ptr::<u64>();
-    core::ptr::read_volatile(ptr.add(index))
-}
-
-#[cfg(not(target_arch = "x86"))]
-pub unsafe fn write_pte(table: u64, index: usize, val: u64) {
-    let ptr = crate::vm::boot_memory_virt(table).as_u64() as *mut u64;
-    core::ptr::write_volatile(ptr.add(index), val);
-}
-
-#[cfg(target_arch = "riscv64")]
-unsafe fn copy_riscv_low_kernel_mapping(source: u64, root: PhysAddr) -> Option<()> {
-    use crate::plan9native::{IMAGE_LIMIT, TEXT_BASE};
-
-    const SV39_USER: u64 = 1 << 4;
-    const MIDDLE_SHIFT: u32 = 21;
-    let middle = alloc_pte_page(root)?;
-    let block_page = |entry: u64, offset: u64| entry + ((offset >> PAGE_SHIFT) << 10);
-    for middle_index in 0..512 {
-        let base = (middle_index as u64) << MIDDLE_SHIFT;
-        let entry = if is_block_desc(source) {
-            block_page(source, base)
-        } else {
-            read_pte(table_address(source), middle_index)
+    let info = with_mapping(root, address, |mapping| {
+        let shared = match &mapping.page {
+            MappedPage::Owned(_) | MappedPage::Swapped(_) => false,
+            MappedPage::Attached(page) => alloc::sync::Arc::strong_count(page) != 1,
         };
-        if entry & PTE_PRESENT == 0 || entry & SV39_USER != 0 {
-            continue;
+        (mapping.access, mapping.page.address(), mapping.flags, shared, mapping.slot)
+    });
+    let Some((access, Some(source), flags, shared, (table, index))) = info else {
+        return Ok(false);
+    };
+    if access != MappingAccess::CopyOnWrite {
+        // Another thread sharing this root may have resolved the fault while
+        // this thread was entering the kernel.
+        if flags & PTE_WRITABLE != 0 {
+            invalidate_user_page(root, address);
+            return Ok(true);
         }
-        let block = is_block_desc(entry);
-        if block && !(base < IMAGE_LIMIT && TEXT_BASE < base + (1 << MIDDLE_SHIFT)) {
-            write_pte(middle, middle_index, entry);
-            continue;
-        }
-        let mut private_leaf = None;
-        for leaf_index in 0..512 {
-            let offset = (leaf_index as u64) << PAGE_SHIFT;
-            let value = if block {
-                if (TEXT_BASE..IMAGE_LIMIT).contains(&(base + offset)) {
-                    continue;
-                }
-                block_page(entry, offset)
-            } else {
-                read_pte(table_address(entry), leaf_index)
-            };
-            if value & (PTE_PRESENT | SV39_USER) != PTE_PRESENT {
-                continue;
-            }
-            let leaf = match private_leaf {
-                Some(leaf) => leaf,
-                None => {
-                    let leaf = alloc_pte_page(root)?;
-                    write_pte(middle, middle_index, ((leaf >> PAGE_SHIFT) << 10) | PTE_MID_FLAGS);
-                    private_leaf = Some(leaf);
-                    leaf
-                }
-            };
-            write_pte(leaf, leaf_index, value);
-        }
+        return Ok(false);
     }
-    write_pte(root.as_u64(), 0, ((middle >> PAGE_SHIFT) << 10) | PTE_MID_FLAGS);
-    Some(())
+    if shared {
+        let target = crate::usersegment::Page::copy(source).ok_or(Error::Enomem)?;
+        unsafe { map_user_frame(root, address, MappedPage::Attached(target), flags) }.ok_or(Error::Enomem)?;
+    } else {
+        unsafe { write_pte(table, index, user_entry(source, flags)) };
+        with_mapping(root, address, |mapping| mapping.access = MappingAccess::Private);
+        invalidate_user_page(root, address);
+    }
+    Ok(true)
 }
 
-/// Copy the kernel PML4 mappings from the boot PML4 to the new PML4.
-///
-/// The kernel's low identity mapping (0..1 GiB, PDPT slot 0) is preserved so
-/// kernel code, IDT, GDT, stacks and trap handlers remain addressable while
-/// running in user mode.  A *new* PDPT page is created, and its slot 1 is
-/// populated with a fresh PD reserved for the relocated user program
-/// (USER_BASE = 1 GiB).  This avoids reusing GRUB's huge 2 MiB PDEs, which
-/// would otherwise make `map_user_page` treat a huge mapping as a PT pointer.
-/// The high canonical kernel mirror (PML4[256..511]) is copied verbatim.
-#[cfg(not(any(target_arch = "x86", target_arch = "loongarch64", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
-unsafe fn copy_kernel_pml4_into(new_pml4: PhysAddr) -> Option<()> {
-    // Read the boot PML4 from the current root table.
-    let boot_pml4: u64 = crate::plan9_arch::hal::mmu::cr3_read().as_u64();
-    let boot = boot_pml4 & 0x000F_FFFF_FFFF_F000;
-    let dst = new_pml4.as_u64();
-
-    #[cfg(target_arch = "riscv64")]
-    {
-        // Sv39 root table. The boot root carries the kernel mappings at:
-        //   * root index 0        — low-GiB device blocks and native image window
-        //   * root indices 2..=5  — RAM identity blocks
-        //   * root indices 256..  — the high-half direct-map window
-        // Root indices 1..=255 cover the *user* region (exec images from
-        // 1 GiB up, user stacks at the top of the lower canonical half).
-        // Inherit only block descriptors there — the kernel's own RAM and
-        // device identity maps — never a table pointer: inheriting the
-        // parent's user mid-table would make the child share the parent's
-        // mid/leaf tables, so the fork deep copy would land in the
-        // parent's mappings, and a later exec in the child would remap
-        // pages the parent is still running on.  Skipped slots stay empty,
-        // so `map_user_page` builds the child fresh tables of its own.
-        for i in 0..512usize {
-            let v = read_pte(boot, i);
-            if v & PTE_PRESENT == 0 {
-                continue;
-            }
-            if i == 0 {
-                copy_riscv_low_kernel_mapping(v, new_pml4)?;
-                continue;
-            }
-            if i < 256 && !is_block_desc(v) {
-                continue;
-            }
-            write_pte(dst, i, v);
-        }
-        Some(())
+pub(crate) fn private_text_page(root: PhysAddr, address: u64) -> crate::syscall::Result<PhysAddr> {
+    use crate::syscall::Error;
+    let (source, flags, shared) = with_mapping(root, address, |mapping| {
+        let shared = match &mapping.page {
+            MappedPage::Owned(_) | MappedPage::Swapped(_) => false,
+            MappedPage::Attached(page) => alloc::sync::Arc::strong_count(page) > 1,
+        };
+        (mapping.page.address(), mapping.flags, shared)
+    }).ok_or(Error::Efault)?;
+    let source = source.ok_or(Error::Efault)?;
+    if !shared {
+        return Ok(source);
     }
-
-    #[cfg(not(target_arch = "riscv64"))]
-    {
-    let boot_low = read_pte(boot, 0);
-    if (boot_low & PTE_PRESENT) == 0 {
-        return None;
+    let page = crate::usersegment::Page::copy(source).ok_or(Error::Enomem)?;
+    let target = page.address;
+    if flags & PTE_NX == 0 {
+        crate::arch::sync_user_text(crate::vm::phys_to_virt(target).as_u64(), PAGESIZE);
     }
+    unsafe { map_user_frame(root, address, MappedPage::Attached(page), flags) }.ok_or(Error::Enomem)?;
+    Ok(target)
+}
 
-    // ------------------------------------------------------------------
-    // aarch64: the boot root's L0[0] points at an L1 table whose entries
-    // are 1 GiB *block* descriptors — the low Device window (PL011, GIC),
-    // the RAM identity blocks, and the PCIe ECAM block.  Copy the whole
-    // L1 table into a fresh table and link it with a proper table
-    // descriptor (Valid + TABLE bit): the kernel keeps executing from its
-    // identity mapping (kernel image, stacks, trap code) after the root
-    // switch, and the ECAM stays reachable for run-time PCI access.
-    // ------------------------------------------------------------------
-    #[cfg(target_arch = "aarch64")]
-    {
-        let src_l1 = boot_low & 0x000F_FFFF_FFFF_F000;
-        let new_l1 = alloc_pte_page(new_pml4)?;
-        for i in 0..512usize {
-            let v = read_pte(src_l1, i);
-            if is_block_desc(v) {
-                write_pte(new_l1, i, v);
-            }
+pub(crate) unsafe fn replace_attached_page(
+    root: PhysAddr, address: u64, page: &alloc::sync::Arc<crate::usersegment::Page>, flags: u64,
+) {
+    if with_mapping(root, address, |_| ()).is_some() {
+        // This slot already exists, so remapping cannot allocate page tables or metadata.
+        map_user_frame(root, address, MappedPage::Attached(page.clone()), flags)
+            .expect("replace a live attachment mapping");
+    }
+}
+
+pub(crate) fn reclaim_fork_frames(parent: &crate::proc::Proc, share_elf: bool) {
+    let frames = {
+        let spaces = ADDRESS_SPACES.lock();
+        let Ok(index) = spaces.binary_search_by_key(&parent.mmupdb.as_u64(), |(root, _)| *root)
+            else { return };
+        let mappings = &spaces[index].1;
+        let tables = mappings.tables.len() + 1;
+        if crate::vm::free_frames() >= tables + mappings.pages.len() {
+            return;
         }
-        if native_text_available() {
-            const BLOCK_SIZE: u64 = 1 << 21;
-            const L1_BLOCK_ADDRESS: u64 = TABLE_ADDRESS & !((1 << 30) - 1);
-            let native_slots = (crate::plan9native::IMAGE_LIMIT / BLOCK_SIZE) as usize;
-            let low = read_pte(src_l1, 0);
-            if low & PTE_PRESENT == 0 {
-                return None;
+        tables + mappings.pages.iter().filter(|(address, mapping)| {
+            let Some(segment) = parent.find_segment(*address) else { return false };
+            if segment.attachment.is_some() {
+                return false;
             }
-            let new_l2 = alloc_pte_page(new_pml4)?;
-            for slot in native_slots..512 {
-                let block = if is_block_desc(low) {
-                    let address = (low & L1_BLOCK_ADDRESS) + slot as u64 * BLOCK_SIZE;
-                    address | (low & !L1_BLOCK_ADDRESS)
-                } else {
-                    read_pte(low & TABLE_ADDRESS, slot)
+            let share = share_elf && mapping.flags & PTE_WRITABLE != 0 && *address < USER_STACK_FLOOR;
+            has_wired_stack_page(parent, segment, *address) || share || mapping.access == MappingAccess::Shared
+        }).count()
+    };
+    // Reclaim before cloning the parent's mappings. The child may temporarily
+    // hold references to pages and slots that the scanner cannot evict.
+    while crate::vm::free_frames() < frames && crate::swap::reclaim_one(None) {}
+}
+
+pub(crate) unsafe fn copy_user_mappings(
+    parent: &crate::proc::Proc, child: PhysAddr, share_elf: bool,
+) -> Option<()> {
+    let root = parent.mmupdb;
+    let mut tlb = UserTlbBatch::default();
+    let mut index = 0;
+    loop {
+        let entry = {
+            let spaces = ADDRESS_SPACES.lock();
+            let space = spaces.binary_search_by_key(&root.as_u64(), |(address, _)| *address).ok()?;
+            spaces[space].1.pages.get(index).map(|(address, mapping)| {
+                let shared = mapping.access == MappingAccess::Shared && match &mapping.page {
+                    MappedPage::Attached(page) => alloc::sync::Arc::strong_count(page) > 1,
+                    MappedPage::Owned(_) | MappedPage::Swapped(_) => false,
                 };
-                if is_block_desc(block) {
-                    write_pte(new_l2, slot, block);
-                }
-            }
-            write_pte(new_l1, 0, new_l2 | PTE_MID_FLAGS);
-        }
-        write_pte(dst, 0, new_l1 | PTE_MID_FLAGS);
-        Some(())
-    }
-
-    // ------------------------------------------------------------------
-    // x86_64: keep the kernel's 0..1 GiB identity map (PDPT slot 0) but
-    // do not reuse the boot PDPT page itself; slot 1 belongs to the user
-    // image.
-    // ------------------------------------------------------------------
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let boot_pdpt = boot_low & 0x000F_FFFF_FFFF_F000;
-        let new_pdpt = alloc_pte_page(new_pml4)?;
-        let low_pdpt0 = read_pte(boot_pdpt, 0);
-        if (low_pdpt0 & PTE_PRESENT) == 0 {
-            return None;
-        }
-        if native_text_available() {
-            let kernel_pd = alloc_pte_page(new_pml4)?;
-            use crate::plan9native::{IMAGE_LIMIT, SEGMENT_ALIGN, TEXT_BASE};
-            let native_slots = (TEXT_BASE / SEGMENT_ALIGN) as usize..(IMAGE_LIMIT / SEGMENT_ALIGN) as usize;
-            for slot in (0..512).filter(|slot| !native_slots.contains(slot)) {
-                let entry = if is_block_desc(low_pdpt0) {
-                    let block_address = TABLE_ADDRESS & !((1 << 30) - 1);
-                    let address = (low_pdpt0 & block_address) + slot as u64 * SEGMENT_ALIGN;
-                    address | (low_pdpt0 & !(block_address | PTE_USER))
-                } else {
-                    read_pte(low_pdpt0 & TABLE_ADDRESS, slot) & !PTE_USER
+                let slot = match &mapping.page {
+                    MappedPage::Swapped(slot) => Some(slot.clone()),
+                    _ => None,
                 };
-                write_pte(kernel_pd, slot, entry);
+                (*address, mapping.flags, mapping.page.address(), shared, slot)
+            })
+        };
+        let Some((address, flags, source, shared, slot)) = entry else { return Some(()) };
+        index += 1;
+        if crate::usersegment::is_attached(parent, address) {
+            continue;
+        }
+        let writable = flags & PTE_WRITABLE != 0;
+        let share = share_elf && writable && address < USER_STACK_FLOOR;
+        if let Some(slot) = slot {
+            if !share {
+                map_user_frame(child, address, MappedPage::Swapped(slot), flags)?;
+                continue;
             }
-            write_pte(new_pdpt, 0, kernel_pd | PTE_MID_FLAGS);
+            restore_swapped_page(root, address, true, false).ok()?;
+        }
+        let wired_stack = parent.find_segment(address)
+            .is_some_and(|segment| has_wired_stack_page(parent, segment, address));
+        if (shared && !share) || wired_stack {
+            let page = crate::usersegment::Page::copy(source?)?;
+            if flags & PTE_NX == 0 {
+                crate::arch::sync_user_text(crate::vm::phys_to_virt(page.address).as_u64(), PAGESIZE);
+            }
+            map_user_frame(child, address, MappedPage::Attached(page), flags)?;
+        } else if share {
+            resolve_copy_on_write(root, address).ok()?;
+            let page = retain_mapped_page(root, address)?.ok()?;
+            map_user_frame(child, address, MappedPage::Attached(page), flags)?;
+            with_mapping(root, address, |mapping| mapping.access = MappingAccess::Shared);
+            with_mapping(child, address, |mapping| mapping.access = MappingAccess::Shared);
         } else {
-            write_pte(new_pdpt, 0, low_pdpt0);
-        }
-
-        // Preserve the boot kernel's PCI/MMIO mapping at PDPT slot 2
-        // (0x80000000..0xBFFFFFFF).  Without this, the AHCI BAR at
-        // 0x810c4000 is unavailable while a syscall runs in the user PML4,
-        // and filesystem reads fault after user mode starts.
-        let low_pdpt2 = read_pte(boot_pdpt, 2);
-        if (low_pdpt2 & PTE_PRESENT) != 0 {
-            write_pte(new_pdpt, 2, low_pdpt2);
-        }
-
-        // Dedicated PD for the user region 1..2 GiB.  Slot 1 is not inherited
-        // from GRUB, so no huge 2 MiB PDEs can appear there.
-        let new_pd = alloc_pte_page(new_pml4)?;
-        write_pte(new_pdpt, 1, new_pd | PTE_PRESENT | PTE_WRITABLE | PTE_USER);
-
-        write_pte(dst, 0, new_pdpt | PTE_PRESENT | PTE_WRITABLE | PTE_USER);
-
-        // High-half kernel mirror.
-        for i in 256..512 {
-            let v = read_pte(boot, i);
-            write_pte(dst, i, v);
-        }
-        Some(())
-    }
-    }
-}
-
-/// On LoongArch the kernel runs in global DMW windows; per-process page
-/// tables contain only user mappings, installed on demand by `map_user_page`.
-#[cfg(any(target_arch = "loongarch64", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
-unsafe fn copy_kernel_pml4_into(_new_pml4: PhysAddr) -> Option<()> {
-    Some(())
-}
-
-/// Copy the parent's user-space mappings (virtual addresses >= USER_LOAD_BASE)
-/// into a new child PML4.  Every mapped data page is copied to a fresh
-/// physical frame, and new page-table pages are allocated for the child, so
-/// exec/write in the child cannot modify the parent's image or stack.
-#[cfg(target_arch = "x86")]
-unsafe fn copy_kernel_pml4_into(root: PhysAddr) -> Option<()> {
-    let current = plan9_arch::i386::mmu::cr3_read();
-    plan9_arch::i386::paging::copy_kernel_mappings(root.as_u64(), current.as_u64());
-    if native_text_available() {
-        use crate::plan9native::{IMAGE_LIMIT, TEXT_BASE};
-        let table = alloc_pte_page(root)?;
-        for index in 0..1024 {
-            let address = (index as u64) << PAGE_SHIFT;
-            if !(TEXT_BASE..IMAGE_LIMIT).contains(&address) {
-                write_pte(table, index, address | PTE_PRESENT | PTE_WRITABLE);
+            let page = retain_mapped_page(root, address)?.ok()?;
+            if writable {
+                protect_user_page(root, address, &mut tlb);
             }
-        }
-        write_pte(root.as_u64(), 0, table | PTE_MID_FLAGS);
-    }
-    Some(())
-}
-
-#[cfg(target_arch = "x86")]
-pub unsafe fn copy_user_mappings(parent: &crate::proc::Proc, child: PhysAddr, share_elf: bool) -> Option<()> {
-    let elf_start = (USER_LOAD_BASE >> 22) as usize;
-    let elf_end = (USER_STACK_TOP >> 22) as usize;
-    let native_start = native_text_available().then_some(0);
-    for slot in native_start.into_iter().chain(elf_start..=elf_end) {
-        let directory = read_pte(parent.mmupdb.as_u64(), slot);
-        if directory & (PTE_PRESENT | PTE_USER | PTE_PS) != PTE_PRESENT | PTE_USER {
-            continue;
-        }
-        let table = directory & !0xfff;
-        for index in 0..1024 {
-            let entry = read_pte(table, index);
-            if entry & (PTE_PRESENT | PTE_USER) != PTE_PRESENT | PTE_USER {
-                continue;
-            }
-            let vaddr = ((slot as u64) << 22) | ((index as u64) << 12);
-            if crate::usersegment::is_attached(parent, vaddr) {
-                continue;
-            }
-            if share_elf && vaddr < USER_STACK_FLOOR && entry & PTE_WRITABLE != 0 {
-                share_user_page(parent.mmupdb, child, (table, index), vaddr, entry & 0xfff)?;
-                continue;
-            }
-            let source = entry & !0xfff;
-            let target = frame_alloc::frame_alloc()?.as_u64();
-            core::ptr::copy_nonoverlapping(source as *const u8, target as *mut u8, PAGESIZE);
-            if map_user_page(child, vaddr, target, entry & 0xfff).is_none() {
-                let _ = crate::vm::free_frame(PhysAddr::new(target));
-                return None;
+            let child_flags = flags & !PTE_WRITABLE;
+            map_user_frame(child, address, MappedPage::Attached(page), child_flags)?;
+            if writable {
+                with_mapping(child, address, |mapping| {
+                    mapping.flags = flags;
+                    mapping.access = MappingAccess::CopyOnWrite;
+                });
             }
         }
     }
-    Some(())
-}
-
-#[cfg(not(any(target_arch = "x86", target_arch = "riscv64")))]
-pub unsafe fn copy_user_mappings(parent: &crate::proc::Proc, child_pml4: PhysAddr, share_elf: bool) -> Option<()> {
-    let parent_pml4 = parent.mmupdb.as_u64();
-    let page_size = PAGESIZE as usize;
-
-    // x86_64/aarch64: root entries 256.. are the kernel mirror, user
-    // space is the lower half.  loongarch64: the per-process root holds
-    // ONLY user mappings (the kernel lives in the global DMW windows)
-    // and VSEG 0xF user VAs occupy root entries 256..512, so the whole
-    // root must be scanned.
-    #[cfg(target_arch = "loongarch64")]
-    let root_range = 0..512usize;
-    #[cfg(not(target_arch = "loongarch64"))]
-    let root_range = 0..256usize;
-    for i4 in root_range {
-        let pml4e = read_pte(parent_pml4, i4);
-        if pml4e & PTE_PRESENT == 0 || is_block_desc(pml4e) {
-            continue;
-        }
-        #[cfg(target_arch = "x86_64")]
-        if pml4e & PTE_USER == 0 {
-            continue;
-        }
-        let pdpt = pml4e & TABLE_ADDRESS;
-
-        for i3 in 0..512usize {
-            let pdpte = read_pte(pdpt, i3);
-            if pdpte & PTE_PRESENT == 0 || is_block_desc(pdpte) {
-                continue;
-            }
-            #[cfg(target_arch = "x86_64")]
-            if pdpte & PTE_USER == 0 {
-                continue;
-            }
-            let pd = pdpte & TABLE_ADDRESS;
-
-            for i2 in 0..512usize {
-                let pde = read_pte(pd, i2);
-                if pde & PTE_PRESENT == 0 || is_block_desc(pde) {
-                    continue;
-                }
-                #[cfg(target_arch = "x86_64")]
-                if pde & PTE_USER == 0 {
-                    continue;
-                }
-                let pt = pde & TABLE_ADDRESS;
-
-                for i1 in 0..512usize {
-                    let pte = read_pte(pt, i1);
-                    if pte & PTE_PRESENT == 0 {
-                        continue;
-                    }
-                    #[cfg(target_arch = "x86_64")]
-                    if pte & PTE_USER == 0 {
-                        continue;
-                    }
-
-                    let vaddr = ((i4 as u64) << (PAGE_SHIFT + 27))
-                        | ((i3 as u64) << (PAGE_SHIFT + 18))
-                        | ((i2 as u64) << (PAGE_SHIFT + 9))
-                        | ((i1 as u64) << PAGE_SHIFT);
-                    // loongarch64: the per-process root holds only user
-                    // mappings (the kernel half lives in the global DMW
-                    // windows), and the VSEG 0xF segment bits are implicit
-                    // in the root slot index — so every entry found here
-                    // is a user page and nothing is skipped.
-                    #[cfg(target_arch = "aarch64")]
-                    if pte & (1 << 6) == 0 {
-                        continue;
-                    }
-                    #[cfg(target_arch = "loongarch64")]
-                    let vaddr = vaddr | 0xffff_0000_0000_0000;
-                    if crate::usersegment::is_attached(parent, vaddr) {
-                        continue;
-                    }
-
-                    // Rebuild the x86-vocabulary caller flags from the
-                    // *semantic* attributes of the parent descriptor.  On
-                    // aarch64 the low 12 bits of a leaf PTE are Valid, leaf,
-                    // AF, AP[2:1], SH and AttrIndx — NOT the x86 flag
-                    // vocabulary that `map_user_page` expects.  Passing them
-                    // through verbatim misreads AttrIndx bit 2 as "user" and
-                    // drops the EL0 access bit, so forked children got
-                    // supervisor-only stack pages and faulted on their first
-                    // stack access.
-                    #[cfg(target_arch = "aarch64")]
-                    let flags = {
-                        const AP_EL0: u64 = 1 << 6;
-                        const AP_RDONLY: u64 = 1 << 7;
-                        const UXN: u64 = 1 << 54;
-                        let mut f: u64 = 1; // PRESENT
-                        if pte & AP_EL0 != 0 {
-                            f |= 1 << 2; // USER
-                        }
-                        if pte & AP_RDONLY != 0 {
-                            f |= 1 << 7; // RDONLY
-                        } else {
-                            f |= 1 << 1; // WRITABLE
-                        }
-                        if pte & UXN != 0 {
-                            f |= 1 << 63; // NX
-                        }
-                        f
-                    };
-                    #[cfg(target_arch = "loongarch64")]
-                    let flags = (pte & (PAGESIZE as u64 - 1)) | ((pte & LOONGARCH_PTE_NX) << 1);
-                    #[cfg(not(any(target_arch = "aarch64", target_arch = "loongarch64")))]
-                    let flags = pte & ((PAGESIZE as u64 - 1) | PTE_NX);
-                    if share_elf && vaddr < USER_STACK_FLOOR && flags & PTE_WRITABLE != 0 {
-                        share_user_page(parent.mmupdb, child_pml4, (pt, i1), vaddr, flags)?;
-                        continue;
-                    }
-                    let parent_frame = pte & TABLE_ADDRESS;
-
-                    let new_frame = match frame_alloc::frame_alloc_zeroed() {
-                        Some(f) => f,
-                        None => return None,
-                    };
-
-                    let src = crate::vm::boot_memory_virt(parent_frame).as_ptr::<u8>();
-                    let dst = crate::vm::boot_memory_virt(new_frame.as_u64()).as_u64() as *mut u8;
-                    core::ptr::copy_nonoverlapping(src, dst, page_size);
-                    #[cfg(target_arch = "aarch64")]
-                    if flags & PTE_NX == 0 {
-                        plan9_arch::aarch64::cpu::sync_text(dst as u64, page_size);
-                    }
-                    #[cfg(target_arch = "mips64")]
-                    if flags & PTE_NX == 0 {
-                        plan9_arch::mips64::cache::publish_text(dst as u64, page_size);
-                    }
-                    #[cfg(target_arch = "powerpc")]
-                    if flags & PTE_NX == 0 {
-                        plan9_arch::power32::cpu::sync_text(dst as u64, page_size);
-                    }
-                    #[cfg(target_arch = "powerpc64")]
-                    if flags & PTE_NX == 0 {
-                        plan9_arch::power64::cpu::sync_text(dst as u64, page_size);
-                    }
-                    #[cfg(target_arch = "sparc64")]
-                    if flags & PTE_NX == 0 {
-                        plan9_arch::sparc64::cpu::sync_text(dst as u64, page_size);
-                    }
-
-                    if map_user_page(child_pml4, vaddr, new_frame.as_u64(), flags).is_none() {
-                        let _ = crate::vm::free_frame(new_frame);
-                        return None;
-                    }
-                }
-            }
-        }
-    }
-
-    Some(())
-}
-
-/// Sv39 variant of `copy_user_mappings`: three table levels (root → mid →
-/// leaf table), and the caller-flag vocabulary is rebuilt from the Sv39
-/// leaf bits (V|R|W|X|U|A|D) so `map_user_page` → `leaf_flags` can
-/// reconstruct an equivalent child descriptor.
-#[cfg(target_arch = "riscv64")]
-pub unsafe fn copy_user_mappings(parent: &crate::proc::Proc, child_pml4: PhysAddr, share_elf: bool) -> Option<()> {
-    let parent_pml4 = parent.mmupdb.as_u64();
-    let page_size = PAGESIZE as usize;
-
-    for root_idx in 0..256usize {
-        let root_e = read_pte(parent_pml4, root_idx);
-        if root_e & PTE_PRESENT == 0 || is_block_desc(root_e) {
-            continue;
-        }
-        // Sv39: a table entry's physical address is (PTE >> 10) << 12,
-                // not a direct mask like the x86-64 vocabulary.
-                let mid_table = ((root_e >> 10) << 12) & 0x000F_FFFF_FFFF_F000;
-
-        for mid_idx in 0..512usize {
-            let mid_e = read_pte(mid_table, mid_idx);
-            if mid_e & PTE_PRESENT == 0 || is_block_desc(mid_e) {
-                continue;
-            }
-            let leaf_table = ((mid_e >> 10) << 12) & 0x000F_FFFF_FFFF_F000;
-
-            for leaf_idx in 0..512usize {
-                let pte = read_pte(leaf_table, leaf_idx);
-                const RSV_U: u64 = 1 << 4;
-                if pte & PTE_PRESENT == 0 || pte & RSV_U == 0 {
-                    continue;
-                }
-
-                let vaddr = ((root_idx as u64) << 30)
-                    | ((mid_idx as u64) << 21)
-                    | ((leaf_idx as u64) << 12);
-                if crate::usersegment::is_attached(parent, vaddr) {
-                    continue;
-                }
-
-                // Rebuild the x86-vocabulary caller flags from the Sv39
-                // leaf descriptor: V|R|W|X|U|A|D (bits 0-4, 6, 7).
-                const RSV_W: u64 = 1 << 2;
-                const RSV_X: u64 = 1 << 3;
-                let mut flags: u64 = PTE_PRESENT | PTE_USER;
-                if pte & RSV_W != 0 {
-                    flags |= 1 << 1; // WRITABLE
-                } else {
-                    flags |= 1 << 7; // RDONLY
-                }
-                if pte & RSV_X == 0 {
-                    flags |= 1 << 63; // NX
-                }
-                if share_elf && vaddr < USER_STACK_FLOOR && flags & PTE_WRITABLE != 0 {
-                    share_user_page(parent.mmupdb, child_pml4, (leaf_table, leaf_idx), vaddr, flags)?;
-                    continue;
-                }
-                // Sv39 leaf PTE: frame PA = (PTE >> 10) << 12.
-                let parent_frame = (pte >> 10) << 12;
-
-                let new_frame = match frame_alloc::frame_alloc_zeroed() {
-                    Some(f) => f,
-                    None => return None,
-                };
-
-                let src = parent_frame as *const u8;
-                let dst = new_frame.as_u64() as *mut u8;
-                core::ptr::copy_nonoverlapping(src, dst, page_size);
-
-                if map_user_page(child_pml4, vaddr, new_frame.as_u64(), flags).is_none() {
-                    let _ = crate::vm::free_frame(new_frame);
-                    return None;
-                }
-            }
-        }
-    }
-    Some(())
 }
 
 /// Walk the ELF program headers and map every PT_LOAD segment into the
@@ -1345,7 +880,7 @@ pub(crate) unsafe fn map_elf_segments(pml4: PhysAddr, data: &[u8], image: &crate
         let mut cur_vaddr = seg_start_vaddr & !(PAGESIZE as u64 - 1);
 
         while cur_vaddr < seg_end_vaddr {
-            let phys = frame_alloc::frame_alloc_zeroed()?;
+            let phys = crate::swap::alloc_exec_frame()?;
             let page_end = cur_vaddr + PAGESIZE as u64;
 
             // Copy only the portion of this page that has file data.  Bytes
@@ -1369,29 +904,11 @@ pub(crate) unsafe fn map_elf_segments(pml4: PhysAddr, data: &[u8], image: &crate
                 flags |= PTE_RDONLY;
             }
             if !segment.executable { flags |= PTE_NX; }
-            #[cfg(target_arch = "aarch64")]
             if segment.executable {
                 let address = crate::vm::boot_memory_virt(phys.as_u64()).as_u64();
-                plan9_arch::aarch64::cpu::sync_text(address, PAGESIZE);
+                crate::arch::sync_user_text(address, PAGESIZE);
             }
-            #[cfg(target_arch = "sparc64")]
-            if segment.executable {
-                plan9_arch::sparc64::cpu::sync_text(crate::vm::boot_memory_virt(phys.as_u64()).as_u64(), PAGESIZE);
-            }
-            #[cfg(target_arch = "mips64")]
-            if flags & PTE_NX == 0 {
-                let address = crate::vm::boot_memory_virt(phys.as_u64()).as_u64();
-                plan9_arch::mips64::cache::publish_text(address, PAGESIZE as usize);
-            }
-            #[cfg(target_arch = "powerpc")]
-            if flags & PTE_NX == 0 {
-                plan9_arch::power32::cpu::sync_text(phys.as_u64(), PAGESIZE);
-            }
-            #[cfg(target_arch = "powerpc64")]
-            if flags & PTE_NX == 0 {
-                plan9_arch::power64::cpu::sync_text(phys.as_u64(), PAGESIZE as usize);
-            }
-            if map_user_page(pml4, cur_vaddr, phys.as_u64(), flags).is_none() {
+            if map_exec_page(pml4, cur_vaddr, phys, flags).is_none() {
                 let _ = crate::vm::free_frame(phys);
                 return None;
             }

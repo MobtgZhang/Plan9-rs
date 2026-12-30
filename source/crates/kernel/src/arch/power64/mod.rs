@@ -18,7 +18,9 @@ unsafe extern "C" fn power64_boot(info: u64, terminal: u64, frequency: u64) -> !
         static _power64_trap_top: u8;
         static power64_trap_entry: u8;
     }
-    cpu::write_spr::<272>(&raw const _power64_trap_top as u64);
+    cpu::set_cpu_id(0);
+    cpu::enable_fpu();
+    cpu::write_spr::<272>(trap_stack_top(&raw const _power64_trap_top as usize) as u64);
     uart::configure(terminal);
     timer::configure(frequency);
     let target = &raw const power64_trap_entry as u64;
@@ -36,11 +38,16 @@ unsafe extern "C" fn power64_boot(info: u64, terminal: u64, frequency: u64) -> !
     crate::entry::kstart(crate::entry::MB2_MAGIC, info)
 }
 
+pub(crate) fn trap_stack_top(end: usize) -> usize {
+    // The trap entry stores VSX/FPU state above SPRG0 and grows the stack below it.
+    end - crate::arch::userfp::SIZE
+}
+
 #[no_mangle]
 unsafe extern "C" fn power64_start_user(root: u64) -> ! {
     let proc = curproc_mut().expect("missing user process");
     assert_eq!(root, proc.mmupdb.as_u64());
-    crate::userfp::resume(proc)
+    crate::arch::userfp::resume(proc)
 }
 
 #[no_mangle]
@@ -53,6 +60,7 @@ unsafe extern "C" fn power64_trap(vector: u64, saved: &mut SavedUserFrame) -> ! 
         panic!("POWER64 kernel exception {vector:#x}: pc={:#x}, msr={:#x}, dar={:#x}, dsisr={:#x}",
             saved.pc, saved.status, mmu::cr2_read(), cpu::read_spr::<18>());
     }
+    crate::smp::enter_kernel();
     saved.status = switch_to_user::USER_MSR;
     if curproc().is_some_and(|proc| proc.native_plan9) {
         saved.set_cause(vector);
@@ -66,18 +74,22 @@ unsafe extern "C" fn power64_trap(vector: u64, saved: &mut SavedUserFrame) -> ! 
     if data || execute {
         let segment_miss = matches!(vector, DATA_SEGMENT | INSTRUCTION_SEGMENT);
         if mmu::refill(address, write, execute, segment_miss)
-            || (curproc().is_some_and(|proc| crate::usersegment::fault(proc, address, write, execute).is_ok())
+            || (curproc().is_some_and(|proc| crate::usersegment::hardware_fault(proc, address, write, execute).is_ok())
                 && mmu::refill(address, write, execute, segment_miss))
         {
+            crate::smp::leave_kernel();
             resume_trap(saved);
         }
     }
-    crate::userfp::capture();
+    crate::arch::userfp::capture();
     match vector {
         DECREMENTER => {
             timer::reload();
-            crate::sched::scheduler().timer_tick();
+            if cpu::cpu_id() == 0 {
+                crate::sched::scheduler().timer_tick();
+            }
             crate::syscall::user_tick(*saved);
+            crate::smp::leave_kernel();
             resume_trap(saved);
         }
         SYSTEM_CALL => syscall(saved),
@@ -128,5 +140,5 @@ unsafe fn syscall(saved: &SavedUserFrame) -> ! {
     } else {
         crate::syscall::user_return(result);
     }
-    crate::userfp::resume(curproc_mut().expect("syscall lost its process"))
+    crate::arch::userfp::resume(curproc_mut().expect("syscall lost its process"))
 }

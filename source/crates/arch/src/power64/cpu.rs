@@ -8,6 +8,14 @@ pub const MSR_DR: u64 = 1 << 4;
 pub const MSR_SF: u64 = 1 << 63;
 pub const MSR_VEC: u64 = 1 << 25;
 pub const MSR_VSX: u64 = 1 << 23;
+pub const MAX_CPUS: usize = 32;
+
+pub fn cpu_id() -> usize { read_spr::<275>() as usize }
+
+/// Reserve SPRG3 for the kernel's logical CPU number.
+pub unsafe fn set_cpu_id(id: usize) {
+    write_spr::<275>(id as u64);
+}
 
 pub fn msr() -> u64 {
     let value;
@@ -33,6 +41,16 @@ pub fn disable_interrupts() {
 
 pub fn enable_interrupts() {
     unsafe { asm!("mtmsrd {value}, 1", value = in(reg) msr() | MSR_EE, options(nostack)); }
+}
+
+/// Enable the register files used by the user context switch.
+pub unsafe fn enable_fpu() {
+    asm!(
+        "mtmsrd {msr}",
+        "isync",
+        msr = in(reg) (msr() | MSR_FP | MSR_VEC | MSR_VSX),
+        options(nostack),
+    );
 }
 
 pub use disable_interrupts as cli;

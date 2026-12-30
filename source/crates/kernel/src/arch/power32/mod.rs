@@ -1,8 +1,12 @@
+pub(crate) mod atomic;
+mod epapr;
 mod macio;
+pub(crate) mod pci;
+pub(crate) mod smp;
 
 pub(crate) use macio::{ata_channels, reboot};
 
-use plan9_arch::power32::{context::FpuState, cpu, mmu, switch_to_user, timer, uart};
+use plan9_arch::power32::{booke, context::FpuState, cpu, mmu, switch_to_user, timer, uart};
 
 use crate::proc::{curproc, curproc_mut, SavedUserFrame};
 use crate::syscall::{Error, SyscallFrame};
@@ -47,18 +51,22 @@ unsafe extern "C" fn power32_boot(
         0x1600,
         0x1700,
     ] {
-        let displacement = target - (vector + 8);
-        assert!(displacement < 0x0200_0000 && displacement % 4 == 0);
-        // Save r0 to SPRG1, load the vector number, and branch to the trap entry.
+        // Save r0 and CTR in SPRG1 and SPRG3. The kernel lies beyond the
+        // range of a direct branch from the low exception vectors.
         let instructions = [
-            0x7c11_43a6,
-            0x3800_0000 | vector,
-            0x4800_0000 | displacement,
+            0x7c11_43a6,                    // mtspr 273,r0
+            0x7c09_02a6,                    // mfctr r0
+            0x7c13_43a6,                    // mtspr 275,r0
+            0x3c00_0000 | (target >> 16),   // lis r0,target@h
+            0x6000_0000 | (target & 0xffff), // ori r0,r0,target@l
+            0x7c09_03a6,                    // mtctr r0
+            0x3800_0000 | vector,           // li r0,vector
+            0x4e80_0420,                    // bctr
         ];
         for (index, instruction) in instructions.into_iter().enumerate() {
             (vector as *mut u32).add(index).write_volatile(instruction);
         }
-        cpu::sync_text(u64::from(vector), 12);
+        cpu::sync_text(u64::from(vector), core::mem::size_of_val(&instructions));
     }
     crate::entry::kstart(crate::entry::MB2_MAGIC, u64::from(info))
 }
@@ -67,7 +75,7 @@ unsafe extern "C" fn power32_boot(
 unsafe extern "C" fn power32_start_user(root: u64) -> ! {
     let proc = curproc_mut().expect("missing user process");
     assert_eq!(root, proc.mmupdb.as_u64());
-    crate::userfp::resume(proc)
+    crate::arch::userfp::resume(proc)
 }
 
 #[no_mangle]
@@ -86,30 +94,40 @@ unsafe extern "C" fn power32_trap(
             saved.pc,
             saved.status,
             mmu::cr2_read(),
-            cpu::read_spr::<18>()
+            if booke::active() { cpu::read_spr::<62>() } else { cpu::read_spr::<18>() }
         );
     }
 
     saved.status = switch_to_user::USER_MSR;
-    let data = vector == DATA;
-    let execute = vector == INSTRUCTION;
-    let write = data && cpu::read_spr::<18>() & (1 << 25) != 0;
+    crate::smp::enter_kernel();
+    let miss = booke::active() && matches!(vector, epapr::DATA_MISS | epapr::INSTRUCTION_MISS);
+    let data = vector == DATA || (miss && vector == epapr::DATA_MISS);
+    let execute = vector == INSTRUCTION || (miss && vector == epapr::INSTRUCTION_MISS);
+    let write = data && if booke::active() {
+        cpu::read_spr::<62>() & (1 << 23) != 0
+    } else {
+        cpu::read_spr::<18>() & (1 << 25) != 0
+    };
     let address = if data { mmu::cr2_read() } else { saved.pc };
     if (data || execute)
-        && (mmu::refill(address, write, execute)
+        && ((!booke::active() || miss) && mmu::refill(address, write, execute)
             || (curproc().is_some_and(|proc| {
-                crate::usersegment::fault(proc, address, write, execute).is_ok()
-            }) && mmu::refill(address, write, execute)))
+                crate::usersegment::hardware_fault(proc, address, write, execute).is_ok()
+            }) && (booke::active() || mmu::refill(address, write, execute))))
     {
+        crate::smp::leave_kernel();
         power32_return(saved, fp);
     }
 
-    crate::userfp::capture();
+    fp.copy_to_nonoverlapping(&mut curproc_mut().expect("trap without a process").user_fp, 1);
     match vector {
         DECREMENTER => {
             timer::reload();
-            crate::sched::scheduler().timer_tick();
+            if !booke::active() || smp::current_cpu() == 0 {
+                crate::sched::scheduler().timer_tick();
+            }
             crate::syscall::user_tick(*saved);
+            crate::smp::leave_kernel();
             power32_return(saved, fp);
         }
         SYSTEM_CALL => syscall(saved),
@@ -161,5 +179,5 @@ unsafe fn syscall(saved: &SavedUserFrame) -> ! {
     } else {
         crate::syscall::user_return(result);
     }
-    crate::userfp::resume(curproc_mut().expect("syscall lost its process"))
+    crate::arch::userfp::resume(curproc_mut().expect("syscall lost its process"))
 }

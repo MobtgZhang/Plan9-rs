@@ -2,7 +2,7 @@
 //!
 //! Implements the Plan 9 style swap management:
 //! - Swap space allocation/deallocation
-//! - Pageout daemon (pager) for writing pages to disk
+//! - Scheduler-driven pageout and allocation-time reclaim
 //! - Pagein handling for bringing pages back from disk
 //!
 //! Reference: Plan 9 `swap.c`
@@ -10,7 +10,9 @@
 use crate::plan9_common::sync::Spinlock;
 use crate::proc::Rendez;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use plan9_common::types::PhysAddr;
 
 /// Page size in bytes (4KB)
 pub const BY2PG: usize = crate::segment::PAGE_SIZE as usize;
@@ -53,17 +55,23 @@ pub struct SwapAlloc {
 impl SwapAlloc {
     /// Create new swap allocator
     pub fn new(swap_pages: usize) -> Self {
+        Self::try_new(swap_pages).expect("allocate swap slot map")
+    }
+
+    fn try_new(swap_pages: usize) -> Option<Self> {
         // Initialize swap map with all slots free (0)
-        let swmap = alloc::vec![0u8; swap_pages];
+        let mut swmap = Vec::new();
+        swmap.try_reserve_exact(swap_pages).ok()?;
+        swmap.resize(swap_pages, 0);
         
-        Self {
+        Some(Self {
             top: swap_pages,
             alloc_ptr: 0,
             last: 0,
             free: swap_pages,
             swmap: Some(swmap),
             r: Rendez::new(),
-        }
+        })
     }
 
     /// Check if swap is initialized
@@ -331,8 +339,12 @@ pub struct SwapManager {
 impl SwapManager {
     /// Create a new swap manager
     pub fn new(swap_pages: usize) -> Self {
-        Self {
-            alloc: Spinlock::new(SwapAlloc::new(swap_pages)),
+        Self::try_new(swap_pages).expect("allocate swap manager")
+    }
+
+    fn try_new(swap_pages: usize) -> Option<Self> {
+        Some(Self {
+            alloc: Spinlock::new(SwapAlloc::try_new(swap_pages)?),
             gen: Spinlock::new(GenState::default()),
             stats: Spinlock::new(SwapStats {
                 total: swap_pages,
@@ -341,7 +353,7 @@ impl SwapManager {
             }),
             pager_kicked: Spinlock::new(false),
             max_batch: MAX_SWAP_PAGES,
-        }
+        })
     }
 
     /// Check if swap is available
@@ -760,7 +772,7 @@ pub struct ScanPageInfo {
 // Global Swap Manager Instance
 // ============================================================================
 
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 static SWAP_MANAGER: AtomicPtr<SwapManager> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -778,8 +790,7 @@ pub fn swap_manager() -> &'static SwapManager {
 
 /// Check if swap is available
 pub fn swap_available() -> bool {
-    let m = swap_manager();
-    m.is_available()
+    !SWAP_MANAGER.load(Ordering::Acquire).is_null()
 }
 
 /// Allocate a swap slot
@@ -795,6 +806,150 @@ pub fn free_swap(swap_addr: usize) {
 /// Kick the pager
 pub fn kick_pager() {
     swap_manager().kick_pager();
+}
+
+/// A page's saved contents are kept until its final fork snapshot releases the slot.
+pub(crate) struct Slot(usize);
+
+impl Slot {
+    pub(crate) fn allocate() -> Option<Arc<Self>> {
+        if !swap_available() {
+            return None;
+        }
+        let offset = alloc_swap();
+        (offset != usize::MAX).then(|| Arc::try_new(Self(offset)).ok()).flatten()
+    }
+
+    pub(crate) fn read(&self, page: PhysAddr) -> crate::syscall::Result<()> {
+        read_page_from_swap(page.as_u64(), self.0).map_err(|_| crate::syscall::Error::Eio)?;
+        swap_manager().inc_swapped_in();
+        Ok(())
+    }
+
+    pub(crate) fn write(&self, page: PhysAddr) -> crate::syscall::Result<()> {
+        write_page_to_swap(page.as_u64(), self.0).map_err(|_| crate::syscall::Error::Eio)?;
+        swap_manager().inc_swapped_out();
+        Ok(())
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        free_swap(self.0);
+    }
+}
+
+const DISK_MAGIC: &[u8] = b"PLAN9SWAP1";
+
+struct SwapDisk {
+    unit: &'static crate::devsd::SdUnit,
+    sectors_per_page: u64,
+    pages: usize,
+}
+
+impl BlockDevice for SwapDisk {
+    fn read_block(&mut self, page: u64, buf: &mut [u8]) -> Result<(), ()> {
+        self.unit.read((page + 1) * self.sectors_per_page, buf).map_err(|_| ())?;
+        Ok(())
+    }
+
+    fn write_block(&mut self, page: u64, buf: &[u8]) -> Result<(), ()> {
+        self.unit.write((page + 1) * self.sectors_per_page, buf).map_err(|_| ())?;
+        Ok(())
+    }
+
+    fn block_size(&self) -> usize { BY2PG }
+    fn num_blocks(&self) -> u64 { self.pages as u64 }
+}
+
+pub(crate) fn init_disk() {
+    use crate::devsd::{SdDev, SD_MAX_UNITS};
+
+    let mut header = Vec::new();
+    if header.try_reserve_exact(BY2PG).is_err() {
+        return;
+    }
+    header.resize(BY2PG, 0);
+    let mut selected = None;
+    for index in 0..SD_MAX_UNITS {
+        let Some(unit) = SdDev::get_global().get_unit(index) else { continue };
+        if unit.block_size == 0 || BY2PG % unit.block_size != 0 {
+            continue;
+        }
+        let sectors_per_page = (BY2PG / unit.block_size) as u64;
+        let pages = (unit.sectors / sectors_per_page).saturating_sub(1);
+        if pages == 0 || unit.read(0, &mut header).is_err() || !header.starts_with(DISK_MAGIC) {
+            continue;
+        }
+        if selected.is_some() {
+            crate::serial::put_bytes(b"[swap] multiple swap disks\n");
+            return;
+        }
+        let pages = pages.min((usize::MAX / BY2PG) as u64) as usize;
+        selected = Some(SwapDisk { unit, sectors_per_page, pages });
+    }
+    let Some(disk) = selected else { return };
+    let Some(manager) = SwapManager::try_new(disk.pages).and_then(|manager| Box::try_new(manager).ok())
+        else { return };
+    let unit = disk.unit;
+    let Ok(disk) = Box::try_new(disk) else { return };
+    if !unit.reserve_swap() {
+        return;
+    }
+    if init_swap_device(disk, 0).is_err() {
+        unit.release_swap();
+        return;
+    }
+    SWAP_MANAGER.store(Box::into_raw(manager), Ordering::Release);
+    crate::serial::put_bytes(b"[swap] paging disk online\n");
+}
+
+// The scheduler's kernel lock serializes the scanner with faults, process
+// teardown, and page-table edits. Remote CPUs can still execute user code.
+pub(crate) fn reclaim_one(excluded_root: Option<PhysAddr>) -> bool {
+    use crate::proc::NPROC;
+
+    static NEXT_PROCESS: AtomicUsize = AtomicUsize::new(0);
+
+    if crate::filemapping::reclaim(excluded_root) {
+        return true;
+    }
+    if !swap_available() || !swap_manager().has_free_swap() {
+        return false;
+    }
+    let processes = &crate::sched::scheduler().procs;
+    for process in processes.iter_from(NEXT_PROCESS.load(Ordering::Relaxed)) {
+        if process.noswap || excluded_root == Some(process.mmupdb) {
+            continue;
+        }
+        if crate::usersegment::reclaim(process, excluded_root) || crate::init_loader::reclaim_user_page(process, excluded_root) {
+            NEXT_PROCESS.store((process.pid as usize + 1) % NPROC, Ordering::Relaxed);
+            return true;
+        }
+    }
+    false
+}
+
+/// Allocate for an unpublished address space during boot or under the kernel
+/// lock. The caller holds no address-space or backing locks across reclaim.
+pub(crate) fn alloc_exec_frame() -> Option<PhysAddr> {
+    let frame = crate::vm::alloc_frame_zeroed();
+    if frame.is_some() || !reclaim_one(None) {
+        return frame;
+    }
+    crate::vm::alloc_frame_zeroed()
+}
+
+pub(crate) fn poll() {
+    crate::filemapping::poll();
+    if crate::vm::free_frames() >= 64 {
+        return;
+    }
+    for _ in 0..4 {
+        if !reclaim_one(None) {
+            break;
+        }
+    }
 }
 
 // ============================================================================
@@ -1039,10 +1194,7 @@ pub fn init_swap_device(device: Box<dyn BlockDevice>, base_offset: usize) -> Res
 /// * `Ok(())` if successful
 /// * `Err(())` if I/O error
 pub fn read_page_from_swap(phys_addr: u64, swap_offset: usize) -> Result<(), ()> {
-    use crate::plan9_arch::hal::paging::phys_to_virt;
-    use crate::plan9_common::types::PhysAddr;
-
-    let virt = phys_to_virt(PhysAddr::new(phys_addr));
+    let virt = crate::vm::phys_to_virt(PhysAddr::new(phys_addr));
     unsafe { SWAP_DEVICE.lock().read(swap_offset, virt.as_mut_ptr(), BY2PG) }
 }
 
@@ -1056,10 +1208,7 @@ pub fn read_page_from_swap(phys_addr: u64, swap_offset: usize) -> Result<(), ()>
 /// * `Ok(())` if successful
 /// * `Err(())` if I/O error
 pub fn write_page_to_swap(phys_addr: u64, swap_offset: usize) -> Result<(), ()> {
-    use crate::plan9_arch::hal::paging::phys_to_virt;
-    use crate::plan9_common::types::PhysAddr;
-
-    let virt = phys_to_virt(PhysAddr::new(phys_addr));
+    let virt = crate::vm::phys_to_virt(PhysAddr::new(phys_addr));
     unsafe { SWAP_DEVICE.lock().write(swap_offset, virt.as_ptr(), BY2PG) }
 }
 

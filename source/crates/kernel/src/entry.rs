@@ -141,13 +141,15 @@ pub struct BootInfo {
     pub framebuffer: Option<FramebufferConfig>,
     pub wallclock_ns: Option<i64>,
     #[cfg(target_arch = "powerpc")]
-    uni_north_pci: Option<plan9_bootfs::handoff::UniNorthPci>,
+    pub(crate) uni_north_pci: Option<plan9_bootfs::handoff::UniNorthPci>,
     #[cfg(target_arch = "powerpc64")]
-    pseries_pci: Option<plan9_bootfs::handoff::PseriesPci>,
+    pub(crate) pseries_pci: Option<plan9_bootfs::handoff::PseriesPci>,
     #[cfg(target_arch = "powerpc64")]
-    pseries_power: plan9_bootfs::handoff::PseriesPower,
+    pub(crate) pseries_power: plan9_bootfs::handoff::PseriesPower,
+    #[cfg(target_arch = "powerpc64")]
+    pub(crate) pseries_cpus: Option<plan9_bootfs::handoff::PseriesCpus>,
     #[cfg(target_arch = "sparc64")]
-    sabre_routes: [Option<plan9_bootfs::handoff::SabreRoute>; plan9_bootfs::handoff::MAX_SABRE_ROUTES],
+    pub(crate) sabre_routes: [Option<plan9_bootfs::handoff::SabreRoute>; plan9_bootfs::handoff::MAX_SABRE_ROUTES],
     /// Modules loaded by GRUB (`module2 /path`).
     pub modules: BootModules,
 }
@@ -233,6 +235,8 @@ impl BootInfo {
             pseries_pci: None,
             #[cfg(target_arch = "powerpc64")]
             pseries_power: plan9_bootfs::handoff::PseriesPower::default(),
+            #[cfg(target_arch = "powerpc64")]
+            pseries_cpus: None,
             #[cfg(target_arch = "sparc64")]
             sabre_routes: [None; plan9_bootfs::handoff::MAX_SABRE_ROUTES],
             modules: BootModules::new(),
@@ -371,6 +375,12 @@ fn parse_boot_info(bytes: &mut [u8]) -> Option<BootInfo> {
                 boot.pseries_pci = Some(handoff::PseriesPci::decode(payload)?);
             }
             #[cfg(target_arch = "powerpc64")]
+            handoff::PSERIES_CPUS => {
+                if boot.pseries_cpus.replace(handoff::PseriesCpus::decode(payload)?).is_some() {
+                    return None;
+                }
+            }
+            #[cfg(target_arch = "powerpc64")]
             handoff::PSERIES_REBOOT | handoff::PSERIES_POWEROFF => {
                 let token = u32::from_ne_bytes(payload.try_into().ok()?);
                 let target = if kind == handoff::PSERIES_REBOOT { &mut boot.pseries_power.reboot }
@@ -428,7 +438,7 @@ fn parse_boot_info(bytes: &mut [u8]) -> Option<BootInfo> {
                     return None;
                 }
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                crate::smp::store_rsdp_copy(payload);
+                crate::arch::smp::store_rsdp_copy(payload);
             }
             _ => {}
         }
@@ -464,99 +474,21 @@ unsafe fn load_boot_info(address: u64) -> Option<BootInfo> {
 // Kernel Entry Point
 // ============================================================================
 
-extern "C" {
-    static _kernel_start: u8;
-    static _kernel_end:   u8;
-    #[cfg(target_arch = "x86_64")]
-    static _scratch_start: u8;
-}
-
-/// Kernel entry point called by `arch/x86_64/boot.S::_start` after GRUB has
-/// transferred control. This is the very first Rust code that runs.
+/// Enter the kernel with the platform's Multiboot2 handoff.
 ///
-/// # Safety
-/// Called once from the Multiboot2 entry stub with valid magic and
-/// information pointer. Never returns.
+/// The architecture entry stub calls this once, on the boot CPU.
 #[no_mangle]
 pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
-    #[cfg(target_arch = "mips64")]
-    let info = crate::plan9_arch::mips64::mmu::firmware_pointer(info);
-    serial::put_bytes(b"[kernel] kstart entered\n");
-    serial::put_bytes(b"[kernel] magic=");
-    serial::put_hex_u64(magic);
-    serial::put_bytes(b" info=");
-    serial::put_hex_u64(info);
-    serial::put_bytes(b"\n");
-
-    /* Read what boot.S stored in the .scratch section (the raw
-     * RAX and RBX values that GRUB handed us, untouched by the BSS
-     * zeroing operation). We use the _scratch_start symbol so this
-     * works regardless of where GRUB loads the kernel. */
-    #[cfg(target_arch = "x86_64")]
-    {
-        let scratch: *const u64 = unsafe { &_scratch_start as *const u8 as *const u64 };
-        let m: u64 = unsafe { core::ptr::read_volatile(scratch) };
-        let i: u64 = unsafe { core::ptr::read_volatile(scratch.add(1)) };
-        serial::put_bytes(b"[kernel] scratch_magic=");
-        serial::put_hex_u64(m);
-        serial::put_bytes(b" scratch_info=");
-        serial::put_hex_u64(i);
-        serial::put_bytes(b"\n");
-    }
-
-    serial::init();
-    serial::put_bytes(b"[kernel] after_init\n");
-
-    // LoongArch64 direct boot (QEMU `-bios none -kernel`, no firmware
-    // loader): synthesize a real Multiboot2 info blob from the modules
-    // planted in RAM with `-device loader`, then fall through to the
-    // common bootinfo path below as if a bootloader had handed it to us.
-    #[cfg(target_arch = "loongarch64")]
-    let (magic, info) = if magic != MB2_MAGIC && magic != 0x36D7620A {
-        serial::put_bytes(b"[kernel] loongarch64: synthesizing Multiboot2 blob\n");
-        unsafe { crate::directboot::synthesize() }
-    } else {
-        (magic, info)
-    };
-
-    if magic != MB2_MAGIC && magic != 0x36D7620A {
-        serial::put_bytes(b"[kernel] unrecognized boot handoff magic\n");
-        hlt_loop();
-    }
-
-    // 1. Architecture-level early init: GDT, paging, IDT. GRUB handed
-    //    us a working 64-bit long-mode environment, but with a NULL
-    //    IDT, so we still need our own IDT (for page fault / double
-    //    fault reporters) before we touch any new virtual addresses
-    //    installed via `vm::map_phys_range`.
-    serial::put_bytes(b"[kernel] calling plan9_arch::early_init...\n");
-    plan9_arch::early_init();
-    #[cfg(target_arch = "x86")]
-    unsafe { crate::ia32::init() };
-    serial::put_bytes(b"[kernel] arch early_init done\n");
-
-    // Non-x86_64: GRUB left x86_64 with paging already on, but the UEFI
-    // loader drops us on aarch64 with the MMU disabled (VA = PA).  Bring
-    // the MMU up now — identity mappings keep every kernel address valid,
-    // and the user image will need real translation once we ERET to EL0.
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        serial::put_bytes(b"[kernel] non-x86_64: paging_init (enable MMU)\n");
-        plan9_arch::paging_init();
-        serial::put_bytes(b"[kernel] non-x86_64: MMU enabled\n");
-    }
+    let info = crate::arch::boot::prepare_handoff(magic, info);
 
     let Some(boot_info) = (unsafe { load_boot_info(info) }) else {
         serial::put_bytes(b"[kernel] invalid boot handoff; expected memory map and init module\n");
         hlt_loop();
     };
-    #[cfg(target_arch = "x86_64")]
-    unsafe { crate::vm::init_kernel_page_table() };
+    crate::arch::boot::configure_memory(&boot_info);
     let cpu_service = boot_info.cmdline.as_str().split_ascii_whitespace()
         .any(|word| word == "service=cpu");
     REBOOT_ON_PANIC.store(cpu_service, Ordering::Relaxed);
-    #[cfg(target_arch = "powerpc64")]
-    crate::power::configure_pseries(boot_info.pseries_power);
     let fb_cfg: Option<crate::entry::FramebufferConfig> = boot_info.framebuffer.clone();
 
     // GOP framebuffer is at physical 0x80000000. `early_paging_init`
@@ -623,22 +555,12 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
         serial::put_bytes(b"[kernel] invalid or insufficient boot memory\n");
         hlt_loop();
     }
-    #[cfg(target_arch = "riscv64")]
-    plan9_arch::hal::register_frame_allocator(|| frame_alloc::frame_alloc().map(|frame| frame.as_u64()));
+    crate::arch::boot::register_frame_allocator();
 
     // Step 4 — PCI scan.  Device drivers consume the kernel's PCI iterator,
     // so the real bus must be published before `dev::init_devs()` runs.
     serial::put_bytes(b"[kstart] pci scan\n");
-    #[cfg(target_arch = "powerpc")]
-    if let Some(host) = boot_info.uni_north_pci {
-        plan9_drivers::pci::configure_uni_north(host.registers, host.bus_start, host.host_start, host.length);
-    }
-    #[cfg(target_arch = "sparc64")]
-    crate::sparc64::sabre::set_firmware_routes(boot_info.sabre_routes);
-    #[cfg(target_arch = "powerpc64")]
-    if let Some(host) = boot_info.pseries_pci {
-        crate::power64::pci::configure(host);
-    }
+    crate::arch::boot::configure_pci(&boot_info);
     scan_pci();
 
     #[cfg(not(target_arch = "sparc64"))]
@@ -652,6 +574,7 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
         .then_some("x86");
     crate::dev::init_devs(boot_arch);
     init_registered_devices();
+    crate::swap::init_disk();
     crate::krandom::init_devices();
 
     #[cfg(target_arch = "sparc64")]
@@ -701,19 +624,12 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
 
     // Step 4 — ACPI + timer. We do this after the heap because the
     // tables are allocated from it.
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if let Some(rsdp) = crate::smp::rsdp_from_copy() {
-        if let Err(reason) = crate::acpi::init_acpi(rsdp) {
-            serial::put_bytes(b"[kstart] ACPI unavailable: ");
-            serial::put_bytes(reason.as_bytes());
-            serial::put_bytes(b"\n");
-        }
-    }
+    crate::arch::boot::configure_acpi();
     serial::put_bytes(b"[kstart] timer::init_timer\n");
     crate::timer::init_timer();
 
     #[cfg(feature = "panic-smoke")]
-    panic_smoke();
+    crate::arch::boot::panic_smoke();
 
     // Step 4 — scheduler. `schedinit` builds the run queues and proc0.
     serial::put_bytes(b"[kstart] sched::schedinit\n");
@@ -722,66 +638,15 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
     #[cfg(test)]
     crate::kernel_test_main();
 
-    #[cfg(target_arch = "x86")]
-    {
-        plan9_arch::i386::timer::init_timer();
-        plan9_arch::i386::interrupts::enable_keyboard();
-    }
-
-    // Now that the scheduler and device registry exist, boot-time IRQ
-    // handlers (timer, keyboard) are safe. The IDT was installed earlier
-    // with every PIC IRQ masked, so deferred interrupts are delivered here.
-    #[cfg(target_arch = "x86_64")]
-    {
-        serial::put_bytes(b"[kstart] enabling interrupts\n");
-        plan9_arch::hal::idt::start_interrupts();
-        crate::devaudio::init_ac97();
-    }
-
-    // aarch64: bring up the GIC and arm the generic-timer tick so the
-    // scheduler gets preemption points in user mode.
-    #[cfg(target_arch = "aarch64")]
-    {
-        serial::put_bytes(b"[kstart] gic::init\n");
-        crate::trap::init_interrupts_aarch64();
-        plan9_arch::aarch64::timer::set_oneshot(1);
-        serial::put_bytes(b"[kstart] enabling interrupts\n");
-        unsafe { core::arch::asm!("msr daifclr, #2", options(nomem, nostack)) };
-    }
-
-    #[cfg(target_arch = "riscv64")]
-    {
-        plan9_arch::riscv64::timer::set_oneshot(1);
-        unsafe { plan9_arch::riscv64::cpu::enable_timer_interrupts() };
-    }
-
-    #[cfg(target_arch = "loongarch64")]
-    {
-        plan9_arch::loongarch64::timer::init_timer();
-        plan9_arch::loongarch64::timer::clear_interrupt();
-        plan9_arch::loongarch64::timer::set_oneshot(1);
-    }
-    #[cfg(target_arch = "mips64")]
-    {
-        plan9_arch::mips64::timer::init_timer();
-    }
-    #[cfg(target_arch = "powerpc")]
-    plan9_arch::power32::timer::init_timer();
-    #[cfg(target_arch = "powerpc64")]
-    plan9_arch::power64::timer::init_timer();
-    #[cfg(target_arch = "sparc64")]
-    plan9_arch::sparc64::timer::init_timer();
+    // The scheduler and device registry are ready for boot-time interrupts.
+    crate::arch::boot::enable_scheduler_interrupts();
 
     if let Some(ns) = boot_info.wallclock_ns {
         crate::rtc::set_boot_clock(ns);
     }
 
     // Step 5 — load init and switch to user mode.
-    #[cfg(target_arch = "x86_64")]
-    {
-        serial::put_bytes(b"[kstart] smp::init_aps\n");
-        crate::smp::init_aps();
-    }
+    crate::arch::boot::prepare_user_scheduler();
 
     serial::put_bytes(b"[kstart] loading boot init\n");
     let proc = crate::proc::curproc_mut().expect("missing init process");
@@ -805,7 +670,15 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
     serial::put_hex_u64(init_image.user_sp);
     serial::put_bytes(b")\n");
 
-    switch_to_user(init_image, program, cpu_service);
+    let frame = crate::arch::boot::initial_user_frame(init_image, &boot_info);
+    let proc = crate::proc::curproc_mut().expect("missing init process");
+    proc.user_frame = Some(frame);
+    *INIT_RECOVERY.lock() = Some(InitRecovery {
+        program, frame, cpu_service, pending: None,
+        #[cfg(feature = "init-recovery-heap-fault")]
+        inject_heap_fault: false,
+    });
+    crate::arch::boot::enter_initial_process(proc);
 }
 
 fn setup_init(proc: &mut crate::proc::Proc, cpu_service: bool) -> crate::syscall::Result<()> {
@@ -1122,63 +995,6 @@ fn init_registered_devices() {
     }
 }
 
-fn switch_to_user(image: crate::init_loader::InitImage, program: init_loader::InitProgram, cpu_service: bool) -> ! {
-    #[cfg(not(target_arch = "riscv64"))]
-    #[cfg(not(target_arch = "sparc64"))]
-    use plan9_arch::hal::switch_to_user;
-
-    #[cfg(target_arch = "mips64")]
-    {
-        crate::smp::mips::enter_kernel();
-        // The initial and recovered PID 1 frames inherit the local IPI mask.
-        crate::smp::mips::start_aps();
-    }
-
-    let proc = crate::proc::curproc_mut().expect("missing init process");
-    let mut frame = crate::proc::SavedUserFrame::default();
-    frame.set_entry(image.entry);
-    frame.set_stack(image.user_sp);
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        frame.cs = switch_to_user::USER_CS as u64;
-        frame.ss = switch_to_user::USER_DS as u64;
-        frame.rflags = switch_to_user::USER_RFLAGS_INIT;
-    }
-    #[cfg(target_arch = "aarch64")]
-    { frame.pstate = switch_to_user::USER_PSTATE_INIT; }
-    #[cfg(target_arch = "loongarch64")]
-    { frame.prmd = switch_to_user::USER_PRMD_INIT; }
-    #[cfg(target_arch = "mips64")]
-    { frame.status = switch_to_user::user_status(); }
-    #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
-    { frame.status = switch_to_user::USER_MSR; }
-    unsafe {
-        crate::userfp::init_boot();
-        #[cfg(target_arch = "riscv64")]
-        { frame.sstatus = crate::userfp::user_sstatus(); }
-        proc.user_frame = Some(frame);
-        *INIT_RECOVERY.lock() = Some(InitRecovery {
-            program, frame, cpu_service, pending: None,
-            #[cfg(feature = "init-recovery-heap-fault")]
-            inject_heap_fault: false,
-        });
-        #[cfg(target_arch = "mips64")]
-        crate::syscall::resume_user(proc);
-        #[cfg(target_arch = "x86_64")]
-        {
-            crate::smp::start_scheduling();
-            crate::syscall::resume_user(proc)
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            crate::smp::aarch64::start_scheduling();
-            crate::syscall::resume_user(proc)
-        }
-        #[cfg(not(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64")))]
-        crate::userfp::resume(proc)
-    }
-}
-
 fn round_up(v: u64, align: u64) -> u64 { (v + align - 1) & !(align - 1) }
 
 pub(crate) fn hlt_loop() -> ! {
@@ -1194,39 +1010,6 @@ pub(crate) fn hlt_loop() -> ! {
 static PANICKING: AtomicBool = AtomicBool::new(false);
 static REBOOT_ON_PANIC: AtomicBool = AtomicBool::new(false);
 
-
-#[cfg(feature = "panic-smoke")]
-#[inline(never)]
-fn panic_smoke() {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    unsafe {
-        core::arch::asm!("ud2", options(noreturn));
-    }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        core::arch::asm!(".inst 0", options(noreturn));
-    }
-    #[cfg(target_arch = "riscv64")]
-    unsafe {
-        core::arch::asm!(".4byte 0", options(noreturn));
-    }
-    #[cfg(target_arch = "loongarch64")]
-    unsafe {
-        core::arch::asm!(".word 0", options(noreturn));
-    }
-    #[cfg(target_arch = "mips64")]
-    unsafe {
-        core::arch::asm!(".word 0x00000037", options(noreturn));
-    }
-    #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
-    unsafe {
-        core::arch::asm!(".long 0", options(noreturn));
-    }
-    #[cfg(target_arch = "sparc64")]
-    unsafe {
-        core::arch::asm!("unimp 0", options(noreturn));
-    }
-}
 
 struct PanicConsole {
     diagnostic: [u8; crate::crashdump::DIAGNOSTIC_LIMIT],
@@ -1261,7 +1044,7 @@ fn panic(info: &PanicInfo) -> ! {
     }
     let mut console = PanicConsole { diagnostic: [0; crate::crashdump::DIAGNOSTIC_LIMIT], len: 0 };
     let _ = writeln!(console, "PANIC: {info}");
-    panic_backtrace(&mut console);
+    crate::arch::backtrace::write(&mut console);
     match crate::crashdump::capture(&console.diagnostic[..console.len]) {
         Ok(true) => { let _ = writeln!(console, "Saved kernel memory dump."); }
         Err(_) => { let _ = writeln!(console, "Kernel memory dump failed."); }
@@ -1280,151 +1063,4 @@ fn panic(info: &PanicInfo) -> ! {
     }
     let _ = writeln!(console, "System halted.");
     hlt_loop();
-}
-
-#[inline(never)]
-#[cfg(target_arch = "mips64")]
-fn panic_backtrace(console: &mut PanicConsole) {
-    use core::fmt::Write;
-    use plan9_arch::mips64::cpu::read_cp0;
-
-    unsafe extern "C" {
-        static _bootstack_bottom: u8;
-        static _bootstack_top: u8;
-        static _mips_trap_stacks: u8;
-        static _text_start: u8;
-        static _text_end: u8;
-    }
-    let epc = read_cp0::<14, 0>();
-    let _ = writeln!(console, "CP0 EPC={:#x} Cause={:#x} BadVAddr={:#x}",
-        epc, read_cp0::<13, 0>(), read_cp0::<8, 0>());
-
-    let stack: usize;
-    unsafe {
-        core::arch::asm!("move {stack}, $sp", stack = out(reg) stack, options(nomem, nostack));
-    }
-    let boot_stack = (&raw const _bootstack_bottom as usize)..(&raw const _bootstack_top as usize);
-    let stack_size = crate::smp::mips::STACK_SIZE;
-    let trap_base = &raw const _mips_trap_stacks as usize;
-    let trap_start = trap_base + plan9_arch::mips64::cpu::cpu_id() * stack_size;
-    let trap_stack = trap_start..trap_start + stack_size;
-    let text = (&raw const _text_start as usize)..(&raw const _text_end as usize);
-
-    let _ = writeln!(console, "Kernel backtrace (return PCs, sp={stack:#x}):");
-    let bounds = [boot_stack, trap_stack];
-    let Some(bounds) = bounds.iter().find(|range| range.contains(&stack)) else { return };
-    if stack & 7 != 0 {
-        return;
-    }
-    let mut depth = 0;
-    for address in (stack..bounds.end).step_by(8) {
-        let return_pc = unsafe { (address as *const usize).read_volatile() };
-        if return_pc & 3 != 0 || !text.contains(&return_pc) || return_pc < text.start + 8 {
-            continue;
-        }
-        let call = unsafe { ((return_pc - 8) as *const u32).read_volatile() };
-        let jal = call >> 26 == 3;
-        let jalr_ra = call & 0xfc1f_ffff == 0x0000_f809;
-        let bal = call & 0xffff_0000 == 0x0411_0000;
-        if jal || jalr_ra || bal {
-            let _ = writeln!(console, "  #{depth} {return_pc:#018x}");
-            depth += 1;
-            if depth == 32 {
-                break;
-            }
-        }
-    }
-}
-
-#[cfg(not(target_arch = "mips64"))]
-fn panic_backtrace(console: &mut PanicConsole) {
-    use core::fmt::Write;
-
-    extern "C" {
-        static _bootstack_bottom: u8;
-        static _bootstack_top: u8;
-        static _text_start: u8;
-        static _text_end: u8;
-        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-        static _user_trap_area: u8;
-        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-        static _user_trap_end: u8;
-        #[cfg(target_arch = "powerpc")]
-        static _power32_trap_bottom: u8;
-        #[cfg(target_arch = "powerpc")]
-        static _power32_trap_top: u8;
-        #[cfg(target_arch = "powerpc64")]
-        static _power64_trap_bottom: u8;
-        #[cfg(target_arch = "powerpc64")]
-        static _power64_trap_top: u8;
-        #[cfg(target_arch = "sparc64")]
-        static _sparc_trap_bottom: u8;
-        #[cfg(target_arch = "sparc64")]
-        static _sparc_trap_top: u8;
-    }
-    let boot_stack = (&raw const _bootstack_bottom as usize)..(&raw const _bootstack_top as usize);
-    #[cfg(target_arch = "x86_64")]
-    let trap_stack = plan9_arch::hal::gdt::interrupt_stack_range();
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-    let trap_stack = (&raw const _user_trap_area as usize)..(&raw const _user_trap_end as usize);
-    #[cfg(target_arch = "powerpc")]
-    let trap_stack = (&raw const _power32_trap_bottom as usize)..(&raw const _power32_trap_top as usize);
-    #[cfg(target_arch = "powerpc64")]
-    let trap_stack = (&raw const _power64_trap_bottom as usize)..(&raw const _power64_trap_top as usize);
-    #[cfg(target_arch = "sparc64")]
-    let trap_stack = (&raw const _sparc_trap_bottom as usize)..(&raw const _sparc_trap_top as usize);
-    let text = (&raw const _text_start as usize)..(&raw const _text_end as usize);
-    let (mut frame, stack): (usize, usize);
-    unsafe {
-        #[cfg(target_arch = "x86_64")]
-        core::arch::asm!("mov {frame}, rbp", "mov {stack}, rsp", frame = out(reg) frame, stack = out(reg) stack, options(nomem, nostack, preserves_flags));
-        #[cfg(target_arch = "x86")]
-        core::arch::asm!("mov {frame}, ebp", "mov {stack}, esp", frame = out(reg) frame, stack = out(reg) stack, options(nomem, nostack, preserves_flags));
-        #[cfg(target_arch = "aarch64")]
-        core::arch::asm!("mov {frame}, x29", "mov {stack}, sp", frame = out(reg) frame, stack = out(reg) stack, options(nomem, nostack, preserves_flags));
-        #[cfg(target_arch = "riscv64")]
-        core::arch::asm!("mv {frame}, s0", "mv {stack}, sp", frame = out(reg) frame, stack = out(reg) stack, options(nomem, nostack));
-        #[cfg(target_arch = "loongarch64")]
-        core::arch::asm!("move {frame}, $fp", "move {stack}, $sp", frame = out(reg) frame, stack = out(reg) stack, options(nomem, nostack));
-        #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
-        core::arch::asm!("mr {frame}, 1", "mr {stack}, 1", frame = out(reg) frame, stack = out(reg) stack, options(nomem, nostack));
-        #[cfg(target_arch = "sparc64")]
-        core::arch::asm!("flushw", "add %fp, 2047, {frame}", "add %sp, 2047, {stack}", frame = out(reg) frame, stack = out(reg) stack, options(nostack));
-    }
-    let _ = writeln!(console, "Kernel backtrace (return PCs, sp={stack:#x}):");
-    #[cfg(not(any(target_arch = "x86", target_arch = "aarch64")))]
-    let bounds = [boot_stack, trap_stack];
-    #[cfg(target_arch = "x86")]
-    let bounds = [boot_stack];
-    #[cfg(target_arch = "aarch64")]
-    let bounds = [crate::smp::aarch64::stack_range().unwrap_or(boot_stack)];
-    let Some(bounds) = bounds.iter().find(|range| range.contains(&stack)) else { return };
-    for depth in 0..32 {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
-        let record = frame;
-        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-        let record = frame.saturating_sub(16);
-        let link_offset = if cfg!(target_arch = "sparc64") { 15 } else if cfg!(target_arch = "powerpc64") { 2 } else { 1 };
-        if record % size_of::<usize>() != 0 || record < stack || record > bounds.end - (link_offset + 1) * size_of::<usize>() {
-            break;
-        }
-        let (parent, return_pc) = unsafe {
-            let ptr = record as *const usize;
-            #[cfg(target_arch = "sparc64")]
-            let ptr = ptr.add(14);
-            #[cfg(target_arch = "sparc64")]
-            let (parent, link_offset) = (ptr.read_volatile().wrapping_add(2047), 1);
-            #[cfg(not(target_arch = "sparc64"))]
-            let parent = ptr.read_volatile();
-            (parent, ptr.add(link_offset).read_volatile())
-        };
-        if !text.contains(&return_pc) {
-            break;
-        }
-        let _ = writeln!(console, "  #{depth} {return_pc:#018x}");
-        if parent <= frame {
-            break;
-        }
-        frame = parent;
-    }
 }

@@ -22,7 +22,7 @@ use crate::user_regs::{UserRegs, Note, Timer};
 // ============================================================================
 
 /// Maximum segments per process
-pub const NSEG: usize = 10;
+pub const NSEG: usize = 11;
 
 /// Maximum file descriptors per process
 pub const NFD: usize = 100;
@@ -141,10 +141,7 @@ impl ProcSegment {
             fstart: self.fstart,
             flen: self.flen,
             mmap: self.mmap,
-            attachment: match &self.attachment {
-                Some(attachment) => Some(attachment.fork(true)?),
-                None => None,
-            },
+            attachment: self.attachment.as_ref().map(crate::usersegment::Attachment::share),
             page_table: Arc::clone(&self.page_table),
             profile: None,
             refcount: self.refcount,
@@ -527,386 +524,7 @@ impl ProcId {
     }
 }
 
-/// ============================================================================
-// Label for Context Switching
-// ============================================================================
-
-/// A saved ring-3 register/IRET frame.
-///
-/// x86_64: the assembly syscall stub copies these fields from the kernel
-/// stack after the user registers and the CPU's IRET frame.  `frame_ptr`
-/// points at the first saved register (R15); the IRET fields start at
-/// +120 bytes.
-///
-/// aarch64: the vector table saves an 816-byte trap frame — x0..x30 at
-/// [8*i], PC at [248], PSTATE at [256], user SP at [264]; the syscall
-/// number travels in x8 and the return value in x0.  This struct is
-/// byte-for-byte that frame, so `kernel_resume_user` can ERET from it.
-#[cfg(not(any(
-    target_arch = "aarch64",
-    target_arch = "riscv64",
-    target_arch = "loongarch64",
-    target_arch = "mips64",
-    target_arch = "powerpc",
-    target_arch = "powerpc64",
-    target_arch = "sparc64"
-)))]
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SavedUserFrame {
-    pub r15: u64,
-    pub r14: u64,
-    pub r13: u64,
-    pub r12: u64,
-    pub r11: u64,
-    pub r10: u64,
-    pub r9: u64,
-    pub r8: u64,
-    pub rbp: u64,
-    pub rdi: u64,
-    pub rsi: u64,
-    pub rdx: u64,
-    pub rcx: u64,
-    pub rbx: u64,
-    pub rax: u64,
-    pub rip: u64,
-    pub cs: u64,
-    pub rflags: u64,
-    pub rsp: u64,
-    pub ss: u64,
-}
-
-#[cfg(target_arch = "x86_64")]
-const _: () = assert!(core::mem::offset_of!(SavedUserFrame, rip) == 120);
-
-#[cfg(target_arch = "aarch64")]
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SavedUserFrame {
-    /// x0..x30; the syscall return value travels in x[0], the syscall
-    /// number in x[8].
-    pub x: [u64; 31],
-    pub pc: u64,
-    pub pstate: u64,
-    pub sp: u64,
-    pub simd: [u128; 32],
-    pub fpsr: u64,
-    pub fpcr: u64,
-    pub exception: u64,
-}
-
-#[cfg(target_arch = "aarch64")]
-const _: () = {
-    assert!(core::mem::offset_of!(SavedUserFrame, exception) == 800);
-    assert!(core::mem::size_of::<SavedUserFrame>() == 816);
-};
-
-#[cfg(target_arch = "riscv64")]
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SavedUserFrame {
-    /// x0..x31; the syscall return value travels in x[10] (a0), the
-    /// syscall number in x[17] (a7).  x[2] doubles as the user sp.
-    pub x: [u64; 32],
-    pub pc: u64,
-    pub sstatus: u64,
-    pub sp: u64,
-    pub ie: u64,
-    pub cause: u64,
-    pub tval: u64,
-}
-
-/// LoongArch64 trap frame: `x[i]` = register $r(i+1), so x[2] = $r3 (the
-/// user sp), x[3] = $r4 (a0, syscall return value) and x[10] = $r11 (a7,
-/// syscall number).  `pc` is ERA and `prmd` the trapped PRMD — both at
-/// the trap-frame offsets `kernel_resume_user` reads (248 / 256).
-#[cfg(target_arch = "loongarch64")]
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SavedUserFrame {
-    /// $r1..$r31 ($r0 is the hard-wired zero register).
-    pub x: [u64; 31],
-    /// ERA (exception return address).
-    pub pc: u64,
-    /// PRMD as trapped (PPLV / PIE / PWE).
-    pub prmd: u64,
-    /// Duplicate of x[2] ($r3) for API parity with the other arches.
-    pub sp: u64,
-}
-
-#[cfg(target_arch = "mips64")]
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SavedUserFrame {
-    pub gpr: [u64; 32],
-    pub pc: u64,
-    pub status: u64,
-    pub hi: u64,
-    pub lo: u64,
-    pub cause: u64,
-    pub badvaddr: u64,
-    pub tlbvirt: u64,
-}
-
-impl SavedUserFrame {
-    #[cfg(target_arch = "riscv64")]
-    pub(crate) const ELF_NOTE_SIZE: usize = core::mem::offset_of!(Self, ie);
-    #[cfg(target_arch = "mips64")]
-    pub(crate) const ELF_NOTE_SIZE: usize = core::mem::offset_of!(Self, cause);
-    #[cfg(not(any(target_arch = "riscv64", target_arch = "mips64")))]
-    pub(crate) const ELF_NOTE_SIZE: usize = core::mem::size_of::<Self>();
-
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) const PROC_REGS_SIZE: usize = core::mem::offset_of!(Self, simd);
-    #[cfg(not(target_arch = "aarch64"))]
-    pub(crate) const PROC_REGS_SIZE: usize = Self::ELF_NOTE_SIZE;
-}
-
-#[cfg(target_arch = "mips64")]
-const _: () = assert!(core::mem::size_of::<SavedUserFrame>() == 312);
-
-#[cfg(target_arch = "mips64")]
-impl SavedUserFrame {
-    pub fn entry(&self) -> u64 { self.pc }
-    pub fn stack(&self) -> u64 { self.gpr[29] }
-    pub fn set_entry(&mut self, value: u64) {
-        self.pc = value;
-        self.gpr[25] = value;
-    }
-    pub fn set_arg(&mut self, value: u64) { self.gpr[4] = value; }
-    pub fn set_stack(&mut self, value: u64) { self.gpr[29] = value; }
-    pub fn set_ret(&mut self, value: u64) { self.gpr[2] = value; }
-    pub fn set_note_args(&mut self, registers: u64, message: u64) {
-        self.gpr[4] = registers;
-        self.gpr[5] = message;
-        self.gpr[31] = 0;
-    }
-    pub fn restore_mode_from(&mut self, original: &Self) { self.status = original.status; }
-}
-
-#[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SavedUserFrame {
-    pub gpr: [u64; 32],
-    pub pc: u64,
-    pub status: u64,
-    pub link: u64,
-    pub ctr: u64,
-    pub xer: u64,
-    pub cr: u64,
-}
-
-#[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
-const _: () = assert!(core::mem::size_of::<SavedUserFrame>() == 304);
-
-#[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
-impl SavedUserFrame {
-    pub fn entry(&self) -> u64 { self.pc }
-    pub fn stack(&self) -> u64 { self.gpr[1] }
-    pub fn cause(&self) -> u64 { self.cr >> 32 }
-    pub fn set_cause(&mut self, vector: u64) { self.cr = (vector << 32) | (self.cr & u64::from(u32::MAX)); }
-    pub fn set_entry(&mut self, value: u64) {
-        self.pc = value;
-        self.gpr[12] = value;
-    }
-    pub fn set_arg(&mut self, value: u64) { self.gpr[3] = value; }
-    pub fn set_stack(&mut self, value: u64) { self.gpr[1] = value; }
-    pub fn set_ret(&mut self, value: u64) {
-        #[cfg(target_arch = "powerpc")]
-        {
-            self.gpr[3] = value >> 32;
-            self.gpr[4] = u64::from(value as u32);
-        }
-        #[cfg(target_arch = "powerpc64")]
-        { self.gpr[3] = value; }
-    }
-    pub fn set_note_args(&mut self, registers: u64, message: u64) {
-        self.gpr[3] = registers;
-        self.gpr[4] = message;
-        self.link = 0;
-    }
-    pub fn restore_mode_from(&mut self, original: &Self) { self.status = original.status; }
-}
-
-#[cfg(target_arch = "sparc64")]
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SavedUserFrame {
-    pub globals: [u64; 8],
-    pub out: [u64; 8],
-    pub locals: [u64; 8],
-    pub ins: [u64; 8],
-    pub pc: u64,
-    pub npc: u64,
-    pub status: u64,
-    pub trap: u64,
-    pub y: u64,
-    pub window_address: u64,
-}
-
-#[cfg(target_arch = "sparc64")]
-const _: () = assert!(core::mem::size_of::<SavedUserFrame>() == 304);
-
-#[cfg(target_arch = "sparc64")]
-impl SavedUserFrame {
-    const NATIVE_ABI: u64 = 1 << 63;
-
-    pub fn set_native_abi(&mut self) { self.status |= Self::NATIVE_ABI; }
-    pub fn entry(&self) -> u64 { self.pc }
-    pub fn stack(&self) -> u64 {
-        if self.status & Self::NATIVE_ABI != 0 { self.globals[1] }
-        else { self.out[6].wrapping_add(plan9_arch::sparc64::cpu::STACK_BIAS) }
-    }
-    pub fn set_entry(&mut self, value: u64) {
-        self.pc = value;
-        self.npc = value.wrapping_add(4);
-    }
-    pub fn set_arg(&mut self, value: u64) {
-        if self.status & Self::NATIVE_ABI != 0 { self.globals[1] = value; }
-        else { self.out[0] = value; }
-    }
-    pub fn set_stack(&mut self, value: u64) {
-        if self.status & Self::NATIVE_ABI != 0 { self.globals[1] = value; }
-        else { self.out[6] = value.wrapping_sub(plan9_arch::sparc64::cpu::STACK_BIAS); }
-    }
-    pub fn set_ret(&mut self, value: u64) {
-        if self.status & Self::NATIVE_ABI != 0 { self.globals[7] = value as u32 as u64; }
-        else { self.out[0] = value; }
-    }
-    pub fn set_note_args(&mut self, registers: u64, message: u64) {
-        self.out[0] = registers;
-        self.out[1] = message;
-        self.out[7] = 0;
-    }
-    pub fn restore_mode_from(&mut self, original: &Self) {
-        const CCR: u64 = 0xff << 32;
-        self.status = (self.status & CCR) | (original.status & !CCR);
-    }
-}
-
-impl SavedUserFrame {
-    pub(crate) fn set_abi_ret(&mut self, _native: bool, value: u64) {
-        #[cfg(target_arch = "mips64")]
-        if _native {
-            self.gpr[1] = value;
-            return;
-        }
-        #[cfg(target_arch = "riscv64")]
-        if _native {
-            self.x[8] = value;
-            return;
-        }
-        self.set_ret(value);
-    }
-}
-
-#[cfg(not(any(target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
-impl SavedUserFrame {
-    /// User resume address (RIP / PC).
-    #[inline]
-    pub fn entry(&self) -> u64 {
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")))]
-        { self.rip }
-        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
-        { self.pc }
-    }
-
-    /// User stack pointer (RSP / SP).
-    #[inline]
-    pub fn stack(&self) -> u64 {
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")))]
-        { self.rsp }
-        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
-        { self.sp }
-    }
-
-    /// Set the user resume address.
-    #[inline]
-    pub fn set_entry(&mut self, v: u64) {
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")))]
-        { self.rip = v; }
-        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
-        { self.pc = v; }
-    }
-
-    pub fn set_arg(&mut self, value: u64) {
-        #[cfg(target_arch = "x86_64")]
-        { self.rdi = value; }
-        #[cfg(target_arch = "aarch64")]
-        { self.x[0] = value; }
-        #[cfg(target_arch = "riscv64")]
-        { self.x[10] = value; }
-        #[cfg(target_arch = "loongarch64")]
-        { self.x[3] = value; }
-        #[cfg(target_arch = "x86")]
-        { self.rdi = value & u64::from(u32::MAX); }
-    }
-
-    /// Set the user stack pointer.
-    #[inline]
-    pub fn set_stack(&mut self, v: u64) {
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")))]
-        { self.rsp = v; }
-        #[cfg(target_arch = "aarch64")]
-        { self.sp = v; }
-        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-        {
-            // x[2] doubles as the user sp in the trap-frame layout the
-            // resume asm reads (offset 16), so keep both slots in sync.
-            self.sp = v;
-            self.x[2] = v;
-        }
-    }
-
-    /// Set the syscall return value (RAX / x0 / a0).
-    #[inline]
-    pub fn set_ret(&mut self, v: u64) {
-        #[cfg(target_arch = "x86")]
-        { self.rax = v & u64::from(u32::MAX); self.rdx = v >> 32; }
-        #[cfg(target_arch = "x86_64")]
-        { self.rax = v; }
-        #[cfg(target_arch = "aarch64")]
-        { self.x[0] = v; }
-        #[cfg(target_arch = "riscv64")]
-        { self.x[10] = v; }
-        #[cfg(target_arch = "loongarch64")]
-        { self.x[3] = v; }
-    }
-
-    pub fn set_note_args(&mut self, registers: u64, message: u64) {
-        #[cfg(target_arch = "x86_64")]
-        { self.rdi = registers; self.rsi = message; }
-        #[cfg(target_arch = "aarch64")]
-        { self.x[0] = registers; self.x[1] = message; self.x[30] = 0; }
-        #[cfg(target_arch = "riscv64")]
-        { self.x[10] = registers; self.x[11] = message; self.x[1] = 0; }
-        #[cfg(target_arch = "loongarch64")]
-        { self.x[3] = registers; self.x[4] = message; self.x[0] = 0; }
-    }
-
-    pub fn restore_mode_from(&mut self, original: &Self) {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        {
-            const USER_FLAGS: u64 = 0xCD5;
-            self.cs = original.cs;
-            self.ss = original.ss;
-            self.rflags = (self.rflags & USER_FLAGS) | (original.rflags & !USER_FLAGS);
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            const NZCV: u64 = 0xf000_0000;
-            self.pstate = (self.pstate & NZCV) | (original.pstate & !NZCV);
-            self.fpcr = original.fpcr;
-            self.fpsr = original.fpsr;
-        }
-        #[cfg(target_arch = "riscv64")]
-        { self.sstatus = original.sstatus; }
-        #[cfg(target_arch = "loongarch64")]
-        { self.prmd = original.prmd; }
-        self.set_stack(self.stack());
-    }
-}
+pub use crate::arch::userframe::SavedUserFrame;
 
 #[derive(Debug, Clone, Copy)]
 pub struct NoteFrame {
@@ -917,65 +535,7 @@ pub struct NoteFrame {
     pub note: Note,
 }
 
-/// Label for context switching (setjmp/longjmp style)
-/// Stores the minimal state needed to restore execution
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Label {
-    #[cfg(target_arch = "powerpc")]
-    pub power32: Option<plan9_arch::power32::context::Context>,
-    #[cfg(target_arch = "powerpc64")]
-    pub power64: Option<plan9_arch::power64::context::Context>,
-    #[cfg(target_arch = "sparc64")]
-    pub sparc64: Option<plan9_arch::sparc64::context::Context>,
-    /// Stack pointer
-    pub sp: u64,
-    /// Program counter
-    pub pc: u64,
-    /// Callee-saved registers
-    pub rbx: u64,
-    pub rbp: u64,
-    pub r12: u64,
-    pub r13: u64,
-    pub r14: u64,
-    pub r15: u64,
-    /// AArch64-only callee-saved registers x25-x28 (ignored on x86_64,
-    /// where these fields remain 0).
-    pub r25: u64,
-    pub r26: u64,
-    pub r27: u64,
-    pub r28: u64,
-}
-
-impl Label {
-    /// Create a new empty label
-    pub const fn new() -> Self {
-        Self {
-            #[cfg(target_arch = "powerpc")]
-            power32: None,
-            #[cfg(target_arch = "powerpc64")]
-            power64: None,
-            #[cfg(target_arch = "sparc64")]
-            sparc64: None,
-            sp: 0,
-            pc: 0,
-            rbx: 0,
-            rbp: 0,
-            r12: 0,
-            r13: 0,
-            r14: 0,
-            r15: 0,
-            r25: 0,
-            r26: 0,
-            r27: 0,
-            r28: 0,
-        }
-    }
-
-    /// Check if label is set (has valid context)
-    pub fn is_set(&self) -> bool {
-        self.sp != 0 || self.pc != 0
-    }
-}
+pub use crate::arch::context::Label;
 
 // ============================================================================
 // File Descriptor Group (Fgrp)
@@ -984,8 +544,19 @@ impl Label {
 /// File descriptor group - manages open files for a process
 #[derive(Clone)]
 pub struct Fgrp {
-    /// Array of open file channels (index = fd number)
-    channels: Arc<Spinlock<[Option<Descriptor>; NFD]>>,
+    channels: Arc<Spinlock<DescriptorTable>>,
+}
+
+struct DescriptorTable {
+    slots: [Option<Descriptor>; NFD],
+    reserved: [bool; NFD],
+}
+
+impl DescriptorTable {
+    fn free_slots(&self) -> impl Iterator<Item = usize> + '_ {
+        self.slots.iter().zip(&self.reserved).enumerate()
+            .filter_map(|(index, (entry, reserved))| (entry.is_none() && !reserved).then_some(index))
+    }
 }
 
 struct Descriptor {
@@ -995,7 +566,7 @@ struct Descriptor {
 
 impl core::fmt::Debug for Fgrp {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let open_count = self.channels.lock().iter().filter(|channel| channel.is_some()).count();
+        let open_count = self.channels.lock().slots.iter().filter(|channel| channel.is_some()).count();
         f.debug_struct("Fgrp")
             .field("open_count", &open_count)
             .finish()
@@ -1005,7 +576,10 @@ impl core::fmt::Debug for Fgrp {
 impl Fgrp {
     /// Create a new file descriptor group
     pub(crate) fn try_new() -> Result<Self> {
-        let channels = Arc::try_new(Spinlock::new([const { None }; NFD])).map_err(|_| Error::Enomem)?;
+        let channels = Arc::try_new(Spinlock::new(DescriptorTable {
+            slots: [const { None }; NFD],
+            reserved: [false; NFD],
+        })).map_err(|_| Error::Enomem)?;
         Ok(Self { channels })
     }
 
@@ -1026,41 +600,46 @@ impl Fgrp {
 
     pub(crate) fn try_alloc_fd_with_exec_mode(&self, chan: Box<dyn Chan>, close_on_exec: bool) -> crate::syscall::Result<i32> {
         let mut chan = SharedChan::try_wrap(chan)?;
-        for (i, slot) in self.channels.lock().iter_mut().enumerate() {
-            if slot.is_none() {
-                chan.publish();
-                *slot = Some(Descriptor { channel: chan, close_on_exec });
-                return Ok(i as i32);
-            }
-        }
-        Ok(-1)
+        let mut channels = self.channels.lock();
+        let slot = channels.free_slots().next();
+        let Some(slot) = slot else { return Ok(-1) };
+        chan.publish();
+        channels.slots[slot] = Some(Descriptor { channel: chan, close_on_exec });
+        Ok(slot as i32)
     }
 
     pub(crate) fn alloc_fd_pair(&self, [first, second]: [Box<dyn Chan>; 2]) -> crate::syscall::Result<Option<[i32; 2]>> {
         let pair = [SharedChan::try_wrap(first)?, SharedChan::try_wrap(second)?];
         let mut channels = self.channels.lock();
-        let mut free = channels.iter().enumerate().filter_map(|(index, entry)| entry.is_none().then_some(index));
-        let (Some(first), Some(second)) = (free.next(), free.next()) else { return Ok(None) };
-        let slots = [first, second];
+        let slots = {
+            let mut free = channels.free_slots();
+            let (Some(first), Some(second)) = (free.next(), free.next()) else { return Ok(None) };
+            [first, second]
+        };
         for (slot, channel) in slots.into_iter().zip(pair) {
-            channels[slot] = Some(Descriptor { channel, close_on_exec: false });
+            channels.slots[slot] = Some(Descriptor { channel, close_on_exec: false });
         }
         Ok(Some(slots.map(|slot| slot as i32)))
     }
 
     /// Get channel by file descriptor.
     pub(crate) fn get_channel(&self, fd: i32) -> Result<Option<Box<dyn Chan>>> {
-        self.channels.lock().get(fd as usize).and_then(Option::as_ref)
+        self.channels.lock().slots.get(fd as usize).and_then(Option::as_ref)
             .map(|entry| entry.channel.try_dup()).transpose()
     }
 
     pub(crate) fn has_channel(&self, fd: i32) -> bool {
-        self.channels.lock().get(fd as usize).is_some_and(Option::is_some)
+        self.channels.lock().slots.get(fd as usize).is_some_and(Option::is_some)
     }
 
     /// Close and free a file descriptor
     pub fn close_fd(&self, fd: i32) -> Option<Box<dyn Chan>> {
-        self.channels.lock().get_mut(fd as usize)?.take().map(|entry| entry.channel)
+        let mut channels = self.channels.lock();
+        let slot = fd as usize;
+        if *channels.reserved.get(slot)? {
+            return None;
+        }
+        channels.slots[slot].take().map(|entry| entry.channel)
     }
 
     /// Install a channel at a specific file descriptor.  Returns false for an
@@ -1070,8 +649,13 @@ impl Fgrp {
             return false;
         }
         let mut chan = SharedChan::wrap(chan);
+        let mut channels = self.channels.lock();
+        if channels.reserved[fd as usize] {
+            return false;
+        }
         chan.publish();
-        let old = self.channels.lock()[fd as usize].replace(Descriptor { channel: chan, close_on_exec: false });
+        let old = channels.slots[fd as usize].replace(Descriptor { channel: chan, close_on_exec: false });
+        drop(channels);
         drop(old);
         true
     }
@@ -1079,12 +663,38 @@ impl Fgrp {
     pub(crate) fn replace_fd(&self, fd: i32, chan: Box<dyn Chan>, close_on_exec: bool) -> Result<i32> {
         let mut channel = SharedChan::try_wrap(chan).map_err(|_| Error::Enomem)?;
         let mut channels = self.channels.lock();
-        let descriptor = channels.get_mut(fd as usize).and_then(Option::as_mut).ok_or(Error::Ebadfd)?;
+        let slot = fd as usize;
+        if *channels.reserved.get(slot).ok_or(Error::Ebadfd)? {
+            return Err(Error::Eagain);
+        }
+        let descriptor = channels.slots[slot].as_mut().ok_or(Error::Ebadfd)?;
         channel.publish();
         let old = core::mem::replace(descriptor, Descriptor { channel, close_on_exec });
         drop(channels);
         drop(old);
         Ok(fd)
+    }
+
+    pub(crate) fn prepare_device_fd(&self, destination: Option<i32>) -> Result<PreparedDeviceFd> {
+        let file = Box::try_new_uninit().map_err(|_| Error::Enomem)?;
+        let state = Arc::try_new_uninit().map_err(|_| Error::Enomem)?;
+        let descriptor = Box::try_new_uninit().map_err(|_| Error::Enomem)?;
+        let mut channels = self.channels.lock();
+        let slot = if let Some(fd) = destination {
+            let slot = fd as usize;
+            channels.slots.get(slot).and_then(Option::as_ref).ok_or(Error::Ebadfd)?;
+            if channels.reserved[slot] {
+                return Err(Error::Eagain);
+            }
+            slot
+        } else {
+            channels.free_slots().next().ok_or(Error::Enofd)?
+        };
+        channels.reserved[slot] = true;
+        Ok(PreparedDeviceFd {
+            reservation: FdReservation { group: self.clone(), slot, active: true },
+            file, state, descriptor,
+        })
     }
 
     /// Install the three console descriptors together after preparing their owners.
@@ -1097,11 +707,14 @@ impl Fgrp {
             Box::try_new(shared).map_err(|_| crate::syscall::Error::Enomem)?,
         ];
         let mut channels = self.channels.lock();
+        if channels.reserved[..3].contains(&true) {
+            return Err(crate::syscall::Error::Eagain);
+        }
         let [stdin, stdout, stderr] = descriptors;
         let retired = [
-            channels[0].replace(Descriptor { channel: stdin, close_on_exec: false }),
-            channels[1].replace(Descriptor { channel: stdout, close_on_exec: false }),
-            channels[2].replace(Descriptor { channel: stderr, close_on_exec: false }),
+            channels.slots[0].replace(Descriptor { channel: stdin, close_on_exec: false }),
+            channels.slots[1].replace(Descriptor { channel: stdout, close_on_exec: false }),
+            channels.slots[2].replace(Descriptor { channel: stderr, close_on_exec: false }),
         ];
         drop(channels);
         drop(retired);
@@ -1111,14 +724,17 @@ impl Fgrp {
     /// Duplicate a file descriptor into `newfd` or the first free slot.
     pub fn dup(&self, fd: i32, newfd: i32) -> Result<i32> {
         let mut channels = self.channels.lock();
-        let source = channels.get(fd as usize).and_then(Option::as_ref).ok_or(Error::Ebadfd)?;
+        let source = channels.slots.get(fd as usize).and_then(Option::as_ref).ok_or(Error::Ebadfd)?;
         let slot = match newfd {
-            -1 => channels.iter().position(Option::is_none).ok_or(Error::Enofd)?,
-            0.. if (newfd as usize) < channels.len() => newfd as usize,
+            -1 => channels.free_slots().next().ok_or(Error::Enofd)?,
+            0.. if (newfd as usize) < NFD => newfd as usize,
             _ => return Err(Error::Ebadfd),
         };
+        if channels.reserved[slot] {
+            return Err(Error::Eagain);
+        }
         let duplicate = Descriptor { channel: source.channel.try_dup()?, close_on_exec: false };
-        let old = channels[slot].replace(duplicate);
+        let old = channels.slots[slot].replace(duplicate);
         drop(channels);
         drop(old);
         Ok(slot as i32)
@@ -1126,14 +742,14 @@ impl Fgrp {
 
     /// Close all file descriptors
     pub fn close_all(&self) {
-        let old = core::mem::replace(&mut *self.channels.lock(), [const { None }; NFD]);
+        let old = core::mem::replace(&mut self.channels.lock().slots, [const { None }; NFD]);
         drop(old);
     }
 
     pub fn close_exec(&self) {
         let mut channels = self.channels.lock();
         let closed: [_; NFD] = core::array::from_fn(|index| {
-            let slot = &mut channels[index];
+            let slot = &mut channels.slots[index];
             if slot.as_ref().is_some_and(|entry| entry.close_on_exec) {
                 slot.take()
             } else {
@@ -1149,7 +765,7 @@ impl Fgrp {
         let copy = Self::try_new()?;
         let channels = self.channels.lock();
         let mut slots = copy.channels.lock();
-        for (source, destination) in channels.iter().zip(slots.iter_mut()) {
+        for (source, destination) in channels.slots.iter().zip(slots.slots.iter_mut()) {
             if let Some(source) = source {
                 *destination = Some(Descriptor {
                     channel: source.channel.try_dup()?,
@@ -1160,6 +776,62 @@ impl Fgrp {
         drop(slots);
         drop(channels);
         Ok(copy)
+    }
+}
+
+struct FdReservation {
+    group: Fgrp,
+    slot: usize,
+    active: bool,
+}
+
+impl FdReservation {
+    fn install(mut self, mut channel: Box<dyn Chan>, close_on_exec: bool) -> i32 {
+        let old = {
+            let mut channels = self.group.channels.lock();
+            channel.publish();
+            channels.reserved[self.slot] = false;
+            self.active = false;
+            channels.slots[self.slot].replace(Descriptor { channel, close_on_exec })
+        };
+        drop(old);
+        self.slot as i32
+    }
+}
+
+impl Drop for FdReservation {
+    fn drop(&mut self) {
+        if self.active {
+            self.group.channels.lock().reserved[self.slot] = false;
+        }
+    }
+}
+
+/// A file descriptor slot and its storage, acquired before mutating a device.
+pub(crate) struct PreparedDeviceFd {
+    reservation: FdReservation,
+    file: Box<core::mem::MaybeUninit<crate::vfs::DevChanAdapter>>,
+    state: Arc<core::mem::MaybeUninit<SharedChanState>>,
+    descriptor: Box<core::mem::MaybeUninit<SharedChan>>,
+}
+
+impl PreparedDeviceFd {
+    pub(crate) fn install(self, file: crate::vfs::DevChanAdapter, close_on_exec: bool) -> i32 {
+        let file = Box::write(self.file, file);
+        let device = file.dev();
+        let mut state = self.state;
+        Arc::get_mut(&mut state).unwrap().write(SharedChanState {
+            channel: Spinlock::new(OwnedChan(file)),
+            mount_state: Spinlock::new(None),
+        });
+        // The unpublished Arc is unique and its value was initialized above.
+        let state = unsafe { state.assume_init() };
+        let descriptor = Box::write(self.descriptor, SharedChan(state, device));
+        self.reservation.install(descriptor, close_on_exec)
+    }
+
+    pub(crate) fn install_other(self, file: Box<dyn Chan>, close_on_exec: bool) -> crate::syscall::Result<i32> {
+        Ok(self.reservation.install(SharedChan::try_wrap(file)?, close_on_exec))
     }
 }
 
@@ -1948,7 +1620,7 @@ pub struct Proc {
     pub edf: Option<EdfInfo>,
     pub(crate) user_edf: Option<crate::useredf::Reservation>,
     #[cfg(not(target_arch = "aarch64"))]
-    pub(crate) user_fp: crate::userfp::State,
+    pub(crate) user_fp: crate::arch::userfp::State,
 
     // === Alarm ===
     /// Alarm state
@@ -2092,7 +1764,7 @@ impl Proc {
             edf: None,
             user_edf: None,
             #[cfg(not(target_arch = "aarch64"))]
-            user_fp: crate::userfp::initial_state(),
+            user_fp: crate::arch::userfp::initial_state(),
             alarm: AlarmState::new(),
             waitr: Rendez::new(),
             waitq_lock: Spinlock::new(()),
@@ -2629,6 +2301,11 @@ impl ProcTable {
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Proc> {
         self.processes.iter_mut().filter_map(Option::as_deref_mut)
     }
+
+    pub(crate) fn iter_from(&self, index: usize) -> impl Iterator<Item = &Proc> {
+        let (earlier, later) = self.processes.split_at(index);
+        later.iter().chain(earlier).filter_map(Option::as_deref)
+    }
 }
 
 /// Iterator over process table
@@ -2656,23 +2333,11 @@ impl<'a> Iterator for ProcTableIter<'a> {
 // Current Process Pointer
 // ============================================================================
 
-#[cfg(not(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64")))]
-static CURPROC: core::sync::atomic::AtomicPtr<Proc> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-
-#[cfg(target_arch = "mips64")]
-static CURPROCS: [core::sync::atomic::AtomicPtr<Proc>; plan9_arch::mips64::MAX_CPUS] =
-    [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; plan9_arch::mips64::MAX_CPUS];
-
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-static CURPROCS: [core::sync::atomic::AtomicPtr<Proc>; plan9_common::sync::MAX_CPUS] =
-    [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; plan9_common::sync::MAX_CPUS];
+static CURPROCS: [core::sync::atomic::AtomicPtr<Proc>; crate::arch::CPU_SLOTS] =
+    [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; crate::arch::CPU_SLOTS];
 
 fn curproc_slot() -> &'static core::sync::atomic::AtomicPtr<Proc> {
-    #[cfg(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64"))]
-    return &CURPROCS[crate::smp::current_cpu()];
-    #[cfg(not(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64")))]
-    &CURPROC
+    &CURPROCS[crate::smp::current_cpu()]
 }
 
 /// Get pointer to current process
@@ -3466,72 +3131,68 @@ impl PagerMessage {
 // ============================================================================
 
 /// Maximum number of CPUs supported
-pub const NCPU: usize = 16;
+pub const NCPU: usize = crate::arch::CPU_SLOTS;
+const CPU_MASK_WORDS: usize = NCPU.div_ceil(u64::BITS as usize);
 
 /// CPU mask type for affinity
 #[derive(Debug, Clone, Copy, Default)]
-pub struct CpuMask(u64);
+pub struct CpuMask([u64; CPU_MASK_WORDS]);
 
 impl CpuMask {
     /// Create an empty CPU mask
     pub fn empty() -> Self {
-        Self(0)
+        Self([0; CPU_MASK_WORDS])
     }
 
     /// Create a mask with all CPUs set
     pub fn all() -> Self {
-        Self(u64::MAX >> (64 - NCPU.min(64)))
+        let mut words = [u64::MAX; CPU_MASK_WORDS];
+        let unused = CPU_MASK_WORDS * u64::BITS as usize - NCPU;
+        words[CPU_MASK_WORDS - 1] >>= unused;
+        Self(words)
     }
 
     /// Create a mask with a single CPU
     pub fn single(cpu: usize) -> Self {
-        if cpu < NCPU {
-            Self(1 << cpu)
-        } else {
-            Self(0)
-        }
+        let mut mask = Self::empty();
+        mask.set(cpu);
+        mask
     }
 
     /// Check if a CPU is set in the mask
     pub fn contains(&self, cpu: usize) -> bool {
-        if cpu < NCPU {
-            (self.0 & (1 << cpu)) != 0
-        } else {
-            false
-        }
+        cpu < NCPU && self.0[cpu / 64] & (1 << (cpu % 64)) != 0
     }
 
     /// Set a CPU in the mask
     pub fn set(&mut self, cpu: usize) {
         if cpu < NCPU {
-            self.0 |= 1 << cpu;
+            self.0[cpu / 64] |= 1 << (cpu % 64);
         }
     }
 
     /// Clear a CPU from the mask
     pub fn clear(&mut self, cpu: usize) {
         if cpu < NCPU {
-            self.0 &= !(1 << cpu);
+            self.0[cpu / 64] &= !(1 << (cpu % 64));
         }
     }
 
-    /// Get the raw mask value
+    /// Get the raw mask for CPUs 0 through 63.
     pub fn bits(&self) -> u64 {
-        self.0
+        self.0[0]
     }
 
     /// Count of set CPUs
     pub fn count(&self) -> usize {
-        self.0.count_ones() as usize
+        self.0.iter().map(|word| word.count_ones() as usize).sum()
     }
 
     /// Get the first set CPU (least significant bit)
     pub fn first(&self) -> Option<usize> {
-        if self.0 == 0 {
-            None
-        } else {
-            Some(self.0.trailing_zeros() as usize)
-        }
+        self.0.iter().enumerate().find_map(|(index, word)| {
+            (*word != 0).then(|| index * 64 + word.trailing_zeros() as usize)
+        })
     }
 }
 
@@ -3562,7 +3223,7 @@ impl WiredInfo {
 
     /// Wire process to multiple CPUs
     pub fn wire_to_mask(&mut self, mask: CpuMask) {
-        if mask.bits() != 0 {
+        if mask.first().is_some() {
             self.wired = true;
             self.cpu_mask = mask;
         }

@@ -3,7 +3,7 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use super::cpu;
+use super::{booke, cpu};
 
 static FREQUENCY: AtomicU32 = AtomicU32::new(0);
 static BOOT_HIGH: AtomicU32 = AtomicU32::new(0);
@@ -62,7 +62,13 @@ pub fn reload() {
     let interval = FREQUENCY.load(Ordering::Acquire) / 100;
     assert!(interval != 0);
     // SAFETY: the decrementer is a supervisor SPR, with the period in ticks.
-    unsafe { cpu::write_spr::<22>(interval) };
+    unsafe {
+        if booke::active() {
+            cpu::write_spr::<336>(1 << 27); // TSR[DIS], write one to clear
+            cpu::write_spr::<340>(1 << 26); // TCR[DIE]
+        }
+        cpu::write_spr::<22>(interval);
+    }
 }
 
 pub use reload as init_timer;

@@ -12,8 +12,9 @@ extern "C" {
     static _bootstack_top: u8;
 }
 
-pub(super) unsafe fn init() {
-    crate::userfp::init_boot();
+pub(crate) unsafe fn init() {
+    plan9_common::sync::set_cpu_id_provider(plan9_arch::i386::cpu::cpu_id);
+    crate::arch::userfp::init_boot();
     interrupts::install((&raw const _bootstack_top) as u32, trap);
     let directory = addr_of_mut!(BOOT_DIRECTORY);
     for slot in 0..paging::PT_ENTRIES {
@@ -46,7 +47,7 @@ fn saved_user_frame(frame: &UserFrame) -> SavedUserFrame {
     }
 }
 
-pub(super) unsafe fn resume(saved: &SavedUserFrame, root: u64) -> ! {
+pub(crate) unsafe fn resume(saved: &SavedUserFrame, root: u64) -> ! {
     let frame = UserFrame {
         common: Frame {
             es: u32::from(switch_to_user::USER_DS),
@@ -66,38 +67,63 @@ pub(super) unsafe fn resume(saved: &SavedUserFrame, root: u64) -> ! {
         esp: saved.rsp as u32,
         ss: u32::from(switch_to_user::USER_DS),
     };
+    mmu::cr3_write(PhysAddr::new(root));
+    crate::smp::leave_kernel();
     switch_to_user::kernel_resume_user((&raw const frame) as u64, root)
 }
 
 extern "C" fn trap(frame: &mut Frame) {
-    if frame.vector == u32::from(interrupts::PIC_BASE) + 1 {
-        crate::trap::keyboard_interrupt();
+    let vector = frame.vector as u8;
+    if vector == interrupts::TLB_VECTOR {
+        crate::arch::smp::acknowledge_tlb();
         return;
     }
-    let is_timer = frame.vector == u32::from(interrupts::PIC_BASE);
-    if is_timer {
+    if vector == interrupts::APIC_SPURIOUS_VECTOR {
+        return;
+    }
+    if frame.vector == u32::from(interrupts::PIC_BASE) + 1 {
+        let scheduling = crate::arch::smp::scheduling();
+        if scheduling {
+            crate::smp::enter_kernel();
+        }
+        crate::arch::trap::keyboard_interrupt();
+        if scheduling {
+            crate::smp::leave_kernel();
+        }
+        return;
+    }
+    let pit = vector == interrupts::PIC_BASE;
+    let local_timer = vector == interrupts::APIC_TIMER_VECTOR;
+    if pit {
         timer::interrupt();
         crate::timer::increment_ticks();
-        crate::sched::scheduler().timer_tick();
+    } else if local_timer {
+        crate::arch::smp::acknowledge_lapic();
     }
     if !frame.from_user() {
-        if !is_timer {
+        if !pit && !local_timer {
             panic!("IA32 kernel trap {} at {:#x}, error {:#x}, cr2 {:#x}", frame.vector, frame.eip, frame.error, mmu::cr2_read());
         }
         return;
     }
 
+    let fault_address = (vector == 14).then(mmu::cr2_read);
+    crate::smp::enter_kernel();
     let user_frame = unsafe { &*(frame as *const Frame).cast::<UserFrame>() };
     let saved = saved_user_frame(user_frame);
-    unsafe { crate::userfp::capture() };
-    if is_timer {
+    unsafe { crate::arch::userfp::capture() };
+    if pit || local_timer {
+        if pit {
+            crate::sched::scheduler().timer_tick();
+        }
         syscall::user_tick(saved);
+        crate::smp::leave_kernel();
         return;
     }
     if frame.vector != u32::from(interrupts::SYSCALL_VECTOR) {
-        if frame.vector == 14 && frame.error & 9 == 0 {
+        if let Some(address) = fault_address.filter(|_| frame.error & 8 == 0) {
             if let Some(proc) = crate::proc::curproc_mut() {
-                if crate::usersegment::fault(proc, mmu::cr2_read(), frame.error & 2 != 0, false).is_ok() {
+                if crate::usersegment::hardware_fault(proc, address, frame.error & 2 != 0, false).is_ok() {
                     proc.user_frame = Some(saved);
                     syscall::resume_user(proc);
                 }
@@ -106,8 +132,8 @@ extern "C" fn trap(frame: &mut Frame) {
         let (reason, address) = match frame.vector {
             0 => ("divide error", None),
             3 => ("breakpoint", None),
-            14 if frame.error & 2 != 0 => ("fault write", Some(mmu::cr2_read())),
-            14 => ("fault read", Some(mmu::cr2_read())),
+            14 if frame.error & 2 != 0 => ("fault write", fault_address),
+            14 => ("fault read", fault_address),
             _ => ("illegal instruction", None),
         };
         syscall::user_fault(saved, reason, address);
@@ -119,6 +145,7 @@ extern "C" fn trap(frame: &mut Frame) {
     if !native {
         frame.edx = ((result as u64) >> 32) as u32;
     }
+    crate::smp::leave_kernel();
 }
 
 fn elf_syscall(proc: &crate::proc::Proc, saved: SavedUserFrame) -> syscall::Result<SyscallFrame> {

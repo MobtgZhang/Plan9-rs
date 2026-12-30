@@ -35,7 +35,7 @@ impl ContextArch for I386Arch {
 
 impl Arch for I386Arch {
     fn name(&self) -> &'static str { "i386" }
-    fn cpu_id(&self) -> usize { 0 }
+    fn cpu_id(&self) -> usize { cpu::cpu_id() }
 }
 
 pub fn early_init() { uart::init() }

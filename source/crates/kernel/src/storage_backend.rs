@@ -729,6 +729,14 @@ fn probe_sabre_ata(backends: &mut Vec<Arc<dyn StorageBackend>>) {
     }
 }
 
+unsafe fn storage_registers(base: u64, size: u64) -> *mut u8 {
+    #[cfg(target_arch = "powerpc")]
+    if plan9_arch::power32::booke::active() {
+        return plan9_arch::power32::pci::memory_address(base, size).unwrap_or(0) as *mut u8;
+    }
+    crate::vm::map_phys_range(base, size)
+}
+
 pub fn probe_ahci(device: &PciDeviceInfo) -> Vec<Arc<dyn StorageBackend>> {
     use plan9_drivers::ahci::AhciController;
     use plan9_drivers::pci::{pci_config_read, pci_config_write_word, PciConfigAddr};
@@ -738,7 +746,7 @@ pub fn probe_ahci(device: &PciDeviceInfo) -> Vec<Arc<dyn StorageBackend>> {
     let Some(bars) = crate::devpci::bar_resources(device) else { return out };
     let Some((base, size)) = bars[5].memory_range(0x100) else { return out };
     let size = size.min(0x1100);
-    let registers = unsafe { crate::vm::map_phys_range(base, size) };
+    let registers = unsafe { storage_registers(base, size) };
     if registers.is_null() {
         return out;
     }
@@ -804,7 +812,7 @@ pub fn probe_nvme(device: &PciDeviceInfo) -> Option<Arc<dyn StorageBackend>> {
         #[cfg(target_arch = "powerpc64")]
         let registers = crate::power64::pci::memory_address(base, size)? as *mut u8;
         #[cfg(not(target_arch = "powerpc64"))]
-        let registers = unsafe { crate::vm::map_phys_range(base, size) };
+        let registers = unsafe { storage_registers(base, size) };
         (!registers.is_null()).then_some(registers)
     };
     let registers = map_registers(0x1000)?;

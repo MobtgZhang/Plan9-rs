@@ -140,6 +140,7 @@ pub fn set_switch_frame(frame_phys: u64) {
 /// Early initialization — runs in the cached DMW0 window, straight
 /// after boot.S switched on paged translation.
 pub fn early_init() {
+    unsafe { plan9_common::sync::set_cpu_id_provider(cpu::hart_id) };
     uart::init();
     install_arch();
     timer::init_timer();

@@ -629,48 +629,11 @@ impl Scheduler {
                 // SAFETY: Save the current execution context into the process's sched field
                 unsafe {
                     let mut ctx = Context::default();
-                    let _resumed = crate::plan9_arch::hal::context::save_context(&mut ctx);
-                    #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
-                    if _resumed != 0 { return; }
-                    prev_proc.sched = crate::proc::Label {
-                        #[cfg(target_arch = "powerpc")]
-                        power32: Some(ctx),
-                        #[cfg(target_arch = "powerpc64")]
-                        power64: Some(ctx),
-                        #[cfg(target_arch = "sparc64")]
-                        sparc64: Some(ctx),
-                        sp: ctx.rsp as u64,
-                        pc: ctx.ret as u64,
-                        #[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
-                        rbx: ctx.rbx as u64,
-                        #[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
-                        rbp: ctx.rbp as u64,
-                        #[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
-                        r12: ctx.r12 as u64,
-                        #[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
-                        r13: ctx.r13 as u64,
-                        #[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
-                        r14: ctx.r14 as u64,
-                        #[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64")))]
-                        r15: ctx.r15 as u64,
-                        #[cfg(target_arch = "aarch64")]
-                        r25: ctx.r25,
-                        #[cfg(target_arch = "aarch64")]
-                        r26: ctx.r26,
-                        #[cfg(target_arch = "aarch64")]
-                        r27: ctx.r27,
-                        #[cfg(target_arch = "aarch64")]
-                        r28: ctx.r28,
-                        #[cfg(not(target_arch = "aarch64"))]
-                        r25: 0,
-                        #[cfg(not(target_arch = "aarch64"))]
-                        r26: 0,
-                        #[cfg(not(target_arch = "aarch64"))]
-                        r27: 0,
-                        #[cfg(not(target_arch = "aarch64"))]
-                        r28: 0,
-                        ..Default::default()
-                    };
+                    let resumed = crate::plan9_arch::hal::context::save_context(&mut ctx);
+                    if crate::arch::context::was_restored(resumed as u64) {
+                        return;
+                    }
+                    prev_proc.sched = crate::arch::context::Label::from_context(ctx);
                 }
             }
         }
@@ -689,54 +652,13 @@ impl Scheduler {
         // A saved kernel context (blocked syscall) takes precedence over a
         // saved user frame; otherwise resume ring-3 execution directly.
         if next.sched.is_set() {
-            // Convert proc Label to Context and switch
-            unsafe {
-                use crate::plan9_arch::hal::context::Label as ArchLabel;
-                use crate::proc::Label as ProcLabel;
-                let proc_label: &ProcLabel = &next.sched;
-                #[cfg(target_arch = "powerpc")]
-                if let Some(context) = &proc_label.power32 {
-                    crate::plan9_arch::hal::context::goto_context(context);
-                }
-                #[cfg(target_arch = "powerpc64")]
-                if let Some(context) = &proc_label.power64 {
-                    crate::plan9_arch::hal::context::goto_context(context);
-                }
-                #[cfg(target_arch = "sparc64")]
-                if let Some(context) = &proc_label.sparc64 {
-                    crate::plan9_arch::hal::context::goto_context(context);
-                }
-                let arch_label = ArchLabel {
-                    sp: proc_label.sp as _,
-                    pc: proc_label.pc as _,
-                    rbx: proc_label.rbx as _,
-                    rbp: proc_label.rbp as _,
-                    r12: proc_label.r12 as _,
-                    r13: proc_label.r13 as _,
-                    r14: proc_label.r14 as _,
-                    r15: proc_label.r15 as _,
-                    #[cfg(target_arch = "aarch64")]
-                    r25: proc_label.r25,
-                    #[cfg(target_arch = "aarch64")]
-                    r26: proc_label.r26,
-                    #[cfg(target_arch = "aarch64")]
-                    r27: proc_label.r27,
-                    #[cfg(target_arch = "aarch64")]
-                    r28: proc_label.r28,
-                    ..Default::default()
-                };
-                let ctx = Context::from_label(&arch_label);
-                // Restore the saved context: jump to the saved PC with the
-                // saved callee-saved registers and stack pointer (the arch
-                // crate's `goto_context` longjmp).
-                crate::plan9_arch::hal::context::goto_context(&ctx);
-            }
+            unsafe { next.sched.resume() }
         } else if next.user_frame.is_some() {
             // First run (or a non-blocked user process): resume its ring-3
             // frame directly.
             let pml4 = next.mmupdb.as_u64();
             if pml4 != 0 {
-                unsafe { crate::userfp::resume(next) }
+                unsafe { crate::arch::userfp::resume(next) }
             }
         }
         // If new process has no saved context, this is first run
@@ -886,6 +808,7 @@ impl Scheduler {
         proc.note_frames.extend_from_slice(&p.note_frames);
         proc.last_note = p.last_note;
         proc.private_memory = p.private_memory;
+        proc.thread_stack = p.thread_stack;
         proc.pri = p.basepri;
         proc.basepri = p.basepri;
         proc.fixedpri = p.fixedpri;
@@ -908,7 +831,11 @@ impl Scheduler {
                 if let Some(attachment) = &s.attachment {
                     let share = s.segtype == SegType::Shared || (flags & rfork::FLAGFMEM != 0
                         && matches!(s.segtype, SegType::Data | SegType::Bss));
-                    segment.attachment = Some(attachment.fork(share).ok_or(Error::Eagain)?);
+                    segment.attachment = Some(if share {
+                        attachment.share()
+                    } else {
+                        attachment.fork(p, s).ok_or(Error::Eagain)?
+                    });
                 }
             }
         }
@@ -920,12 +847,22 @@ impl Scheduler {
             return Err(Error::Eagain);
         }
         proc.mmupdb = child_root;
+        if let Some((start, end)) = proc.thread_stack.filter(|_| crate::arch::context::WIRED_REGISTER_WINDOWS) {
+            let size = crate::segment::PAGE_SIZE;
+            for address in ((start & !(size - 1))..end).step_by(size as usize) {
+                if crate::usersegment::is_attached(&proc, address.max(start))
+                    && crate::usersegment::fault(&proc, address.max(start), true, false).is_err()
+                {
+                    crate::init_loader::release_user_root(child_root);
+                    return Err(Error::Eagain);
+                }
+            }
+        }
 
         child_frame.set_abi_ret(p.native_plan9, 0);
         proc.user_frame = Some(child_frame);
         proc.kstack_size = KSTACK_SIZE;
-        #[cfg(not(target_arch = "aarch64"))]
-        proc.user_fp.data.copy_from_slice(&p.user_fp.data);
+        crate::arch::userfp::inherit(&mut proc, p);
 
         if let Err(error) = configure(&mut proc).and_then(|_| crate::syscall::prepare_exit_wait(&mut proc)) {
             crate::init_loader::release_user_root(child_root);

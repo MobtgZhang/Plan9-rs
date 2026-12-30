@@ -4,6 +4,7 @@ use plan9_common::Box;
 pub mod context;
 pub mod cpu;
 pub mod mmu;
+pub mod sun4v;
 #[path = "x86_64/paging.rs"]
 pub mod paging;
 pub mod switch_to_user;
@@ -29,7 +30,7 @@ impl ContextArch for Sparc64 {
 
 impl Arch for Sparc64 {
     fn name(&self) -> &'static str { "sparc64" }
-    fn cpu_id(&self) -> usize { 0 }
+    fn cpu_id(&self) -> usize { sun4v::cpu_id() }
 }
 
 pub fn early_init() {

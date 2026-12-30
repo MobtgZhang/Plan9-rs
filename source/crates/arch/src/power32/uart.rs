@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 const RX_READY: u8 = 1;
 const TX_READY: u8 = 4;
 const DATA_OFFSET: u32 = 16;
+static NS16550: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static CONTROL: AtomicU32 = AtomicU32::new(0);
 
 /// Install the physical address of a configured ESCC channel.
@@ -15,6 +16,17 @@ static CONTROL: AtomicU32 = AtomicU32::new(0);
 /// `control + 16` are the ESCC status and data registers.
 pub unsafe fn configure(control: u32) {
     CONTROL.store(control, Ordering::Relaxed);
+}
+
+/// Select an 8250-compatible UART with byte registers in an MMIO window.
+pub unsafe fn configure_ns16550(base: u32) {
+    let write = |offset, byte| ((base + offset) as *mut u8).write_volatile(byte);
+    write(1, 0);
+    write(3, 0x03);
+    write(2, 0x07);
+    write(4, 0x03);
+    NS16550.store(true, Ordering::Relaxed);
+    CONTROL.store(base, Ordering::Relaxed);
 }
 
 pub fn init() {}
@@ -35,12 +47,17 @@ fn read_byte(address: u32) -> u8 {
 
 pub fn try_putc(byte: u8) -> bool {
     let Some(control) = port() else { return false };
-    if read_byte(control) & TX_READY == 0 {
+    let (status, data, ready) = if NS16550.load(Ordering::Relaxed) {
+        (control + 5, control, 0x20)
+    } else {
+        (control, control + DATA_OFFSET, TX_READY)
+    };
+    if read_byte(status) & ready == 0 {
         return false;
     }
     // SAFETY: configure established that this is the channel's data port.
     unsafe {
-        ((control + DATA_OFFSET) as *mut u8).write_volatile(byte);
+        (data as *mut u8).write_volatile(byte);
         asm!("eieio", options(nostack));
     }
     true
@@ -57,7 +74,12 @@ pub fn putc(byte: u8) {
 
 pub fn getc() -> Option<u8> {
     let control = port()?;
-    (read_byte(control) & RX_READY != 0).then(|| read_byte(control + DATA_OFFSET))
+    let (status, data) = if NS16550.load(Ordering::Relaxed) {
+        (control + 5, control)
+    } else {
+        (control, control + DATA_OFFSET)
+    };
+    (read_byte(status) & RX_READY != 0).then(|| read_byte(data))
 }
 
 pub fn write_bytes(bytes: &[u8]) {

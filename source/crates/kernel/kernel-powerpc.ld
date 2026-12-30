@@ -8,12 +8,13 @@ PHDRS {
 
 SECTIONS {
     /* Leave room for the firmware-loaded root archive below the kernel. */
-    . = 0x02000000;
+    . = 0x03000000;
     _kernel_start = .;
     .text : {
         _text_start = .;
         KEEP(*(.text.entry))
         KEEP(*(.text.power32.trap))
+        KEEP(*(.text.power32.booke))
         *(.text .text.*)
         _text_end = .;
     } :text

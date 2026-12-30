@@ -1,12 +1,12 @@
 //! Secondary CPU bring-up on the QEMU virt GICv2 platform.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use plan9_arch::aarch64::{cpu, timer};
 
-use super::{CPUS_ONLINE, CPU_COUNT};
+use crate::smp::{CPUS_ONLINE, CPU_COUNT};
 
 // GICv2 supports up to eight CPUs on one virt affinity cluster.
-const MAX_CPUS: usize = 8;
+pub(super) const MAX_CPUS: usize = 8;
 const STACK_SIZE: usize = 256 * 1024;
 const FW_CFG: usize = 0x0902_0000;
 const PSCI_CPU_ON_64: u64 = 0xc400_0003;
@@ -20,35 +20,15 @@ struct Stacks([[u8; STACK_SIZE]; MAX_CPUS - 1]);
 
 static mut STACKS: Stacks = Stacks([[0; STACK_SIZE]; MAX_CPUS - 1]);
 static STATE: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(OFFLINE) }; MAX_CPUS];
-static NEXT_TICKET: AtomicUsize = AtomicUsize::new(0);
-static SERVING: AtomicUsize = AtomicUsize::new(0);
 static SCHEDULING: AtomicBool = AtomicBool::new(false);
 static CLOCK_PENDING: AtomicBool = AtomicBool::new(false);
-static QUANTUM: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+
+pub(super) fn current_cpu() -> usize {
+    cpu::cpu_id()
+}
 
 pub(super) fn is_online(id: usize) -> bool {
     STATE.get(id).is_some_and(|state| state.load(Ordering::Acquire) == ONLINE)
-}
-
-pub(crate) fn enter_kernel() {
-    let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
-    if SERVING.load(Ordering::Acquire) == ticket {
-        return;
-    }
-    let start = timer::counter();
-    while SERVING.load(Ordering::Acquire) != ticket {
-        core::hint::spin_loop();
-    }
-    super::record_lock_wait(timer::counter().wrapping_sub(start));
-}
-
-pub(crate) fn leave_kernel() {
-    SERVING.fetch_add(1, Ordering::Release);
-}
-
-pub(crate) fn advance_quantum() -> bool {
-    QUANTUM[cpu::cpu_id()].fetch_add(1, Ordering::Relaxed)
-        % crate::sched::SCHED_QUANTUM as usize == 0
 }
 
 pub(crate) fn idle() {
@@ -120,7 +100,7 @@ pub(crate) fn start_scheduling() {
     cpu::cli();
     // The read-only EL0 thread ID reports the CPU executing user code.
     plan9_arch::write_sysreg!("TPIDRRO_EL0", cpu::cpu_id());
-    enter_kernel();
+    crate::smp::enter_kernel();
     SCHEDULING.store(true, Ordering::Relaxed);
     STATE[cpu::cpu_id()].store(ONLINE, Ordering::Relaxed);
     let count = configured_cpus();
@@ -160,13 +140,13 @@ extern "C" fn aarch64_secondary_main() -> ! {
     unsafe { plan9_arch::aarch64::init_secondary_mmu() };
     plan9_arch::write_sysreg!("TPIDRRO_EL0", cpu::cpu_id());
     timer::init_timer();
-    crate::trap::init_local_interrupts_aarch64();
+    crate::arch::trap::init_local_interrupts_aarch64();
     timer::set_oneshot(1);
     let Some(state) = STATE.get(cpu::cpu_id()) else { cpu::hlt_loop() };
     if state.compare_exchange(STARTING, ONLINE, Ordering::Release, Ordering::Relaxed).is_err() {
         timer::init_timer();
         cpu::hlt_loop();
     }
-    enter_kernel();
+    crate::smp::enter_kernel();
     crate::syscall::resume_next(None)
 }

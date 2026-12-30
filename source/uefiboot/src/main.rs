@@ -1843,15 +1843,40 @@ unsafe fn handoff(kernel_entry: u64, mb2_info: u64) -> ! {
 /// a0 instead, which fails the magic check and selects the fallback
 /// bring-up path, so both entry paths stay compatible).
 #[cfg(target_arch = "riscv64")]
-unsafe fn handoff(kernel_entry: u64, mb2_info: u64) -> ! {
+fn boot_hart_id() -> usize {
+    #[repr(C)]
+    struct BootProtocol {
+        revision: u64,
+        get_hart_id: efi_fn!(fn(*const BootProtocol, *mut usize) -> usize),
+    }
+    const GUID: EfiGuid =
+        EfiGuid::new(0xccd15fec, 0x6f73, 0x4eec, [0x83, 0x95, 0x3e, 0x69, 0xe4, 0xb9, 0x40, 0xbf]);
+    let locate: efi_fn!(fn(*const EfiGuid, *const u8, *mut *const BootProtocol) -> usize) =
+        bs_call(SLOT_LOCATE_PROTOCOL);
+    let mut protocol = core::ptr::null();
+    let mut hart = usize::MAX;
+    unsafe {
+        if locate(&GUID, core::ptr::null(), &mut protocol) != EFI_SUCCESS
+            || protocol.is_null()
+            || ((*protocol).get_hart_id)(protocol, &mut hart) != EFI_SUCCESS
+        {
+            return usize::MAX;
+        }
+    }
+    hart
+}
+
+#[cfg(target_arch = "riscv64")]
+unsafe fn handoff(kernel_entry: u64, mb2_info: u64, boot_hart: usize) -> ! {
     asm!(
         "sfence.vma",
         "csrw satp, zero",
         "sfence.vma",
-        "jr a2",
+        "jr a3",
         in("a0") MB2_BOOTLOADER_MAGIC as u64,
         in("a1") mb2_info,
-        in("a2") kernel_entry,
+        in("a2") boot_hart,
+        in("a3") kernel_entry,
         options(noreturn)
     );
 }
@@ -2164,6 +2189,9 @@ fn efi_main_impl(image_handle: EfiHandle, system_table: *const SystemTable) -> u
         );
         drop(random_seed);
 
+        #[cfg(target_arch = "riscv64")]
+        let boot_hart = boot_hart_id();
+
         // Re-fetch the memory map QUIETLY right before ExitBootServices:
         // console output can change the memory map and invalidate the
         // earlier key.  There must be zero console output between this
@@ -2198,7 +2226,9 @@ fn efi_main_impl(image_handle: EfiHandle, system_table: *const SystemTable) -> u
             Some(tables) => ia32::handoff(entry as u32, info as u32, tables),
             None => ia32::handoff_native(entry as u32, info as u32),
         }
-        #[cfg(not(target_arch = "x86"))]
+        #[cfg(target_arch = "riscv64")]
+        handoff(entry, info, boot_hart);
+        #[cfg(not(any(target_arch = "x86", target_arch = "riscv64")))]
         handoff(entry, info);
     }
 }

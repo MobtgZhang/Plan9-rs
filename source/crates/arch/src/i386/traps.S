@@ -29,6 +29,18 @@ i386_reload_segments:
     vector \number
 .endr
 
+.macro apic_entry name, number
+.global \name
+\name:
+    push 0
+    push \number
+    jmp .Lsave_trap
+.endm
+
+apic_entry i386_apic_timer, 0x41
+apic_entry i386_tlb_ipi, 0x42
+apic_entry i386_apic_spurious, 0xff
+
 .global i386_syscall_entry
 i386_syscall_entry:
     push 0

@@ -224,6 +224,7 @@ pub struct SdUnit {
     /// Lock for I/O operations
     io_lock: Spinlock<()>,
     filesystem_owned: AtomicBool,
+    swap_owned: AtomicBool,
 }
 
 impl SdUnit {
@@ -241,6 +242,7 @@ impl SdUnit {
             backend: Spinlock::new(None),
             io_lock: Spinlock::new(()),
             filesystem_owned: AtomicBool::new(false),
+            swap_owned: AtomicBool::new(false),
         }
     }
     
@@ -423,7 +425,7 @@ impl SdUnit {
         let (mut lba, mut within, length) = self.byte_window(start, end, offset, buf.len())?;
         if length == 0 { return Ok(0); }
         let _guard = self.io_lock.lock();
-        if self.filesystem_owned.load(Ordering::Acquire) {
+        if self.filesystem_owned.load(Ordering::Acquire) || self.swap_owned.load(Ordering::Acquire) {
             return Err(SdError::WriteProtected);
         }
         let backend = self.backend.lock();
@@ -479,7 +481,17 @@ impl SdUnit {
 
     pub(crate) fn reserve_filesystem(&self) -> bool {
         let _guard = self.io_lock.lock();
-        !self.filesystem_owned.swap(true, Ordering::AcqRel)
+        !self.swap_owned.load(Ordering::Acquire) && !self.filesystem_owned.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn reserve_swap(&self) -> bool {
+        let _guard = self.io_lock.lock();
+        !self.filesystem_owned.load(Ordering::Acquire) && !self.swap_owned.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn release_swap(&self) {
+        let _guard = self.io_lock.lock();
+        self.swap_owned.store(false, Ordering::Release);
     }
 
     pub(crate) fn release_filesystem(&self) {
@@ -700,6 +712,12 @@ impl Dev for SdDev {
         if !sd_qid::is_dir(ch.qid.path) && crate::proc::curproc().is_some_and(|process| process.uid != 0) {
             return Err(DevError::Eperm);
         }
+        if matches!(ch.qid.path & 0xf, sd_qid::QRAW | sd_qid::QPART)
+            && self.get_unit(sd_qid::unit(ch.qid.path))
+                .is_some_and(|unit| unit.swap_owned.load(Ordering::Acquire))
+        {
+            return Err(DevError::Eperm);
+        }
         if matches!(mode & 3, 1 | 2)
             && matches!(ch.qid.path & 0xf, sd_qid::QRAW | sd_qid::QPART)
             && self.get_unit(sd_qid::unit(ch.qid.path))
@@ -772,6 +790,9 @@ impl Dev for SdDev {
                 Ok(slice.len())
             }
             sd_qid::QRAW | sd_qid::QPART => {
+                if unit_ref.swap_owned.load(Ordering::Acquire) {
+                    return Err(DevError::Eperm);
+                }
                 let (start, end) = unit_ref.file_range(qid.path)?;
                 unit_ref.read_bytes(start, end, offset, buf).map_err(DevError::from)
             }

@@ -1,6 +1,28 @@
 //! i386 CPU control (32-bit protected mode).
 #![allow(dead_code)]
 
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+static LAPIC: AtomicUsize = AtomicUsize::new(0);
+static CPU_IDS: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
+
+pub fn set_local_apic(address: usize) {
+    LAPIC.store(address, Ordering::Release);
+}
+
+pub fn set_cpu_id(apic: u8, logical: u8) {
+    CPU_IDS[usize::from(apic)].store(logical, Ordering::Release);
+}
+
+pub fn cpu_id() -> usize {
+    let base = LAPIC.load(Ordering::Acquire);
+    if base == 0 {
+        return 0;
+    }
+    let apic = unsafe { ((base + 0x20) as *const u32).read_volatile() } >> 24;
+    usize::from(CPU_IDS[apic as usize].load(Ordering::Acquire))
+}
+
 #[inline(always)]
 pub fn cli() {
     unsafe { core::arch::asm!("cli", options(nostack, preserves_flags)) }

@@ -20,20 +20,6 @@ extern "C" {
     static _bootstack_top: u8;
 }
 
-/// These pools must stay accessible under the boot and process page tables.
-fn mapped_limit() -> u64 {
-    #[cfg(target_arch = "x86")]
-    return crate::USER_BASE;
-    #[cfg(target_arch = "x86_64")]
-    return vm::PHYS_MAP_LIMIT;
-    #[cfg(target_arch = "aarch64")]
-    return plan9_arch::aarch64::MAPPED_PHYS_END;
-    #[cfg(target_arch = "riscv64")]
-    return plan9_arch::riscv64::MAPPED_PHYS_END;
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
-    return u64::MAX;
-}
-
 fn merge(ranges: &mut Vec<Range<u64>>) {
     ranges.sort_unstable_by_key(|range| range.start);
     ranges.dedup_by(|next, current| {
@@ -99,7 +85,7 @@ pub(crate) unsafe fn frame_init_from_bootinfo(boot: &BootInfo) -> Result<()> {
     let mut reserved = Vec::new();
     for entry in boot.memory_map.iter() {
         let end = entry.base.checked_add(entry.length).ok_or(Error::Einval)?;
-        let range = entry.base..end.min(mapped_limit());
+        let range = entry.base..end.min(crate::arch::memory::frame_limit());
         if range.start < range.end {
             if entry.is_available() {
                 ram.push(range);

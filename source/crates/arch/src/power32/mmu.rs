@@ -5,7 +5,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 use plan9_common::types::{PhysAddr, VirtAddr};
 
-use super::{cpu, paging};
+use super::{booke, cpu, paging};
 
 const PAGE_SIZE: u32 = 4096;
 const GROUPS: u32 = 1024;
@@ -114,6 +114,7 @@ static VICTIM: AtomicU32 = AtomicU32::new(0);
 /// # Safety
 /// The caller must be in supervisor real mode on the A1103's only CPU.
 pub unsafe fn init() {
+    if booke::active() { return; }
     assert_eq!(cpu::msr() & (cpu::MSR_IR | cpu::MSR_DR | cpu::MSR_EE), 0);
     // SAFETY: real mode is active and the old firmware translation state is
     // no longer needed, so it is safe to replace the BATs, SRs and SDR1.
@@ -143,10 +144,12 @@ pub unsafe fn init() {
 }
 
 pub fn cr3_read() -> PhysAddr {
+    if booke::active() { return booke::root(); }
     PhysAddr::new(u64::from(ROOT.load(Ordering::Relaxed)))
 }
 
 pub fn cr3_write(root: PhysAddr) {
+    if booke::active() { return booke::switch_root(root); }
     let root = u32::try_from(root.as_u64()).expect("PPC32 software page table above 4 GiB");
     with_table(|table| {
         if ROOT.swap(root, Ordering::Relaxed) != root {
@@ -159,6 +162,7 @@ pub use cr3_write as switch_page_table;
 pub use cr3_write as switch_page_table_safe;
 
 pub fn cr2_read() -> u64 {
+    if booke::active() { return u64::from(unsafe { cpu::read_spr::<61>() }); }
     // SAFETY: this is the data address register, read from supervisor mode.
     u64::from(unsafe { cpu::read_spr::<19>() })
 }
@@ -176,6 +180,7 @@ fn with_table<T>(update: impl FnOnce(&mut HashTable) -> T) -> T {
 }
 
 pub fn flush_tlb() {
+    if booke::active() { return booke::flush_user(); }
     with_table(clear);
 }
 
@@ -204,6 +209,7 @@ fn clear(table: &mut HashTable) {
 }
 
 pub fn invlpg(virt: VirtAddr) {
+    if booke::active() { return booke::flush_user(); }
     let Ok(address) = u32::try_from(virt.as_u64()) else {
         return;
     };
@@ -227,6 +233,7 @@ pub fn invlpg(virt: VirtAddr) {
 
 /// Refill a translation on a data or instruction storage exception.
 pub fn refill(address: u64, write: bool, execute: bool) -> bool {
+    if booke::active() { return booke::refill(address, write, execute); }
     let root = cr3_read();
     if root.is_null() || !(paging::USER_VIRT_BASE..=paging::USER_VIRT_END).contains(&address) {
         return false;

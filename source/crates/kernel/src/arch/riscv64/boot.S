@@ -9,9 +9,9 @@
  *   All general registers otherwise unspecified.
  *
  * This stub:
- *   1. Saves the hart id into `tp` (the kernel's per-CPU convention).
+ *   1. Saves the firmware hart ID and sets logical CPU 0 in `tp`.
  *   2. Installs the supervisor trap entry (`stvec`) and points `sscratch`
- *      at the user trap frame — the pair makes user-mode syscalls and
+ *      at zero until user entry — the pair makes user-mode syscalls and
  *      faults routable before the first `sret` into U-mode.
  *   3. Loads the boot stack pointer from the linker script.
  *   4. Calls kstart(magic, info).
@@ -20,8 +20,14 @@
     .section .text._start, "ax"
     .global _start
 _start:
-    /* Save the hart id (a0) before it is reused for the C call. */
-    mv      tp, a0
+    li      t0, 0x36d76289         /* Multiboot2 bootloader magic */
+    beq     a0, t0, .Lboot_hart
+    mv      a2, a0
+.Lboot_hart:
+    la      t0, riscv_boot_hart
+    sd      a2, 0(t0)
+    li      tp, 0
+    csrci   sstatus, 2
 
     /* The firmware may leave S-mode interrupt sources enabled (EDK2 sets
      * SSIE/STIE/SEIE in `sie` and can leave a timer armed, so STIP stays
@@ -42,14 +48,26 @@ _start:
      * in a0 and the info pointer in a1; forward them unchanged.  When
      * booted via OpenSBI (-bios fw_dynamic) a0 holds the hart id instead,
      * which fails the magic check inside kstart and selects the
-     * architecture bring-up fallback path.  The hart id was already
-     * saved into tp above. */
+     * architecture bring-up fallback path. */
     call    kstart
 
     /* kstart never returns. */
 hang:
     wfi
     j       hang
+
+    .balign 4
+    .global riscv_secondary_start
+riscv_secondary_start:
+    csrci   sstatus, 2
+    csrw    sie, zero
+    csrw    sscratch, zero
+    la      t0, _user_trap
+    csrw    stvec, t0
+    mv      sp, a1                 /* SBI opaque argument is our trap frame */
+    ld      tp, 0(sp)
+    fence.i
+    call    virt_secondary_main
 
 /* ----------------------------------------------------------------------------
  * User-mode trap entry (stvec target).
@@ -70,17 +88,6 @@ hang:
  *
  * The supervisor timer can interrupt U-mode. S-mode keeps interrupts masked.
  * -------------------------------------------------------------------------- */
-
-    .section .bss.user_trap, "aw", @nobits
-    .balign 4096
-    .global _user_trap_area
-_user_trap_area:
-    .space  65536 - 34*8
-    .global _user_trap_frame
-_user_trap_frame:
-    .space  34*8
-    .global _user_trap_end
-_user_trap_end:
 
     .section .text.user_trap, "ax"
     .balign 4
@@ -130,6 +137,10 @@ _user_trap:
     sd      t0, 32*8(sp)
     csrr    t0, sstatus
     sd      t0, 33*8(sp)
+    andi    t0, t0, (1 << 8)       /* Leave tp alone on supervisor faults. */
+    bnez    t0, 2f
+    ld      tp, 0(sp)              /* User x4 is TLS, saved above. */
+2:
 
     /* Let the supervisor dereference user pointers (syscall arguments). */
     li      t0, (1 << 18)           /* sstatus.SUM */
@@ -183,4 +194,5 @@ _user_trap:
     ld      x31, 31*8(sp)
     /* User sp from the x2 slot — the last load relative to the frame. */
     ld      sp, 2*8(sp)
+    fence.i
     sret

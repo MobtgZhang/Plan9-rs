@@ -1,14 +1,16 @@
-//! Book III-S 32-bit support for the Mac mini G4 (A1103).
+//! 32-bit PowerPC support for the Mac mini G4 and Freescale Book E.
 
 extern crate alloc;
 
 use crate::arch_trait::{self, Arch, ContextArch, InterruptControl, TimerArch};
 
+pub mod booke;
 pub mod context;
 pub mod cpu;
 pub mod mmu;
 #[path = "../x86_64/paging.rs"]
 pub mod paging;
+pub mod pci;
 pub mod probe;
 pub mod switch_to_user;
 pub mod timer;
