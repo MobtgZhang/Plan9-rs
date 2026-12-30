@@ -1,7 +1,7 @@
 if(flag p) path=/bin
 if not {
     finit
-    if(~ $#path 0) path=(. /bin)
+    if(~ $#path 0) path=(. /bin /usr/bin /usr/sbin)
 }
 if(flag l) {
     . /rc/lib/login

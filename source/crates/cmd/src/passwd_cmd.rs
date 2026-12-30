@@ -112,21 +112,49 @@ pub fn login(argc: usize, argv: *const *const u8) -> i32 {
 }
 
 pub(crate) fn read_secret(prompt: &str, buf: &mut [u8; 128]) -> Option<()> {
+    syscall::write_all(1, prompt.as_bytes());
+    let result = read_input_line(0, buf, stdin_is_console(), false);
+    syscall::write_all(1, b"\n");
+    result.map(|_| ())
+}
+
+pub fn stdin_is_console() -> bool {
+    is_console(0)
+}
+
+pub fn is_console(fd: i64) -> bool {
     let mut stat = [0; 256];
-    let stat_size = syscall::fstat(0, &mut stat);
-    let console = stat_size >= 43 && stat[2..4] == u16::from(b'c').to_le_bytes()
-        && stat[13..21] == 1u64.to_le_bytes();
-    crate::out_str(prompt);
-    let result = read_secret_line(buf, console);
-    crate::out(b"\n");
+    let stat_size = syscall::fstat(fd, &mut stat);
+    stat_size >= 43
+        && stat[2..4] == u16::from(b'c').to_le_bytes()
+        && stat[13..21] == 1u64.to_le_bytes()
+}
+
+/// Read without echo from the local console and write the prompt to stderr.
+pub fn read_console_secret(prompt: &str, buf: &mut [u8; 128]) -> Option<usize> {
+    read_console_line(0, prompt, buf, false)
+}
+
+/// Read and echo a short printable response on the local console.
+pub fn read_console_response(prompt: &str, buf: &mut [u8; 128]) -> Option<usize> {
+    read_console_line(0, prompt, buf, true)
+}
+
+pub fn read_console_line(fd: i64, prompt: &str, buf: &mut [u8; 128], echo: bool) -> Option<usize> {
+    if !is_console(fd) {
+        return None;
+    }
+    syscall::write_all(2, prompt.as_bytes());
+    let result = read_input_line(fd, buf, true, echo);
+    syscall::write_all(2, b"\n");
     result
 }
 
-fn read_secret_line(buf: &mut [u8; 128], console: bool) -> Option<()> {
+fn read_input_line(fd: i64, buf: &mut [u8; 128], console: bool, echo: bool) -> Option<usize> {
     let mut len = 0usize;
     let mut byte = Zeroizing::new(0u8);
     loop {
-        match syscall::read(0, &mut *byte, 1) {
+        match syscall::read(fd, &mut *byte, 1) {
             1 => {}
             0 if console => {
                 syscall::yield_cpu();
@@ -136,18 +164,25 @@ fn read_secret_line(buf: &mut [u8; 128], console: bool) -> Option<()> {
             _ => return None,
         }
         match *byte {
-            b'\n' | b'\r' => return (1..buf.len()).contains(&len).then_some(()),
+            b'\n' | b'\r' => return (1..buf.len()).contains(&len).then_some(len),
             0 | 3 | 4 => return None,
             0x7f | 0x08 if len != 0 => {
                 len -= 1;
                 if len < buf.len() {
                     buf[len] = 0;
                 }
+                if echo && len < buf.len() - 1 {
+                    syscall::write_all(2, b"\x08 \x08");
+                }
             }
             0x7f | 0x08 => {}
+            value if echo && !(value.is_ascii_graphic() || value == b' ') => return None,
             value => {
                 if len < buf.len() - 1 {
                     buf[len] = value;
+                    if echo {
+                        syscall::write_all(2, &[value]);
+                    }
                 }
                 len = len.saturating_add(1);
             }

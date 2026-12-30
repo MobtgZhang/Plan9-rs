@@ -93,6 +93,8 @@ pub use plan9_elf_abi::rfork::*;
 
 pub use plan9_elf_abi::error::{ENOENT, ENOTSUP};
 pub const ENOMEM: i64 = -2;
+pub const EPERM: i64 = -6;
+pub const EEXIST: i64 = -7;
 pub const EINTR: i64 = -13;
 pub const EAGAIN: i64 = -14;
 pub const EBUSY: i64 = -25;
@@ -103,6 +105,7 @@ pub const OWRITE: u32 = 1;
 pub const ORDWR: u32 = 2;
 pub const OEXEC: u32 = 3;
 pub const OCEXEC: u32 = 0x20;
+pub const ORCLOSE: u32 = 0x40;
 pub const OEXCL: u32 = 0x1000;
 
 /// Plan 9 create-permission bit: create a directory instead of a file.

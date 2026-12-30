@@ -373,7 +373,14 @@ impl RootFsDev {
         }
         if home.initialize {
             let lib = self.new_node(parent, "lib", true, 0o40755, Vec::new(), &owner);
-            let profile = self.new_node(lib.id, "profile", false, 0o100644, b"path=(. /bin)\n".to_vec(), &owner);
+            let profile = self.new_node(
+                lib.id,
+                "profile",
+                false,
+                0o100644,
+                b"path=(. /bin /usr/bin /usr/sbin)\n".to_vec(),
+                &owner,
+            );
             additions.extend([lib, profile]);
         }
         Ok(additions)

@@ -47,7 +47,7 @@ pub fn main(argc: usize, argv: *const *const u8) -> i32 {
             crate::out(b":\n");
         }
         if dir_only {
-            print_entry(path, long);
+            print_entry(path, display_path(path), long);
             continue;
         }
         if !list_one(path, long) {
@@ -75,39 +75,32 @@ fn list_one(path: &str, long: bool) -> bool {
         return false;
     }
     if !is_dir {
-        print_entry(path, long);
+        print_entry(path, display_path(path), long);
         return true;
     }
-    let mut buf = [0u8; 4096];
-    let n = crate::list_dir(path, &mut buf);
-    if n < 0 {
+    let fd = crate::open_read(path);
+    if fd < 0 {
         return false;
     }
-    let text = &buf[..n as usize];
-    let mut start = 0usize;
-    while start < text.len() {
-        let end = text[start..].iter().position(|&b| b == b'\n').map(|p| start + p).unwrap_or(text.len());
-        let name_bytes = &text[start..end];
-        start = end + 1;
-        if name_bytes.is_empty() {
-            continue;
+    let mut reader = crate::DirReader::new(fd);
+    while let Some(name) = reader.next_name() {
+        let Ok(name) = core::str::from_utf8(name) else { continue };
+        if path == "." {
+            print_entry(name, name, long);
+        } else {
+            let joined = String8::from_two(path, name);
+            print_entry(joined.as_str(), display_path(joined.as_str()), long);
         }
-        let name = unsafe { core::str::from_utf8_unchecked(name_bytes) };
-        let joined = join(path, name);
-        print_entry(joined.as_str(), long);
     }
+    crate::syscall::close(fd);
     true
 }
 
-/// Join directory path and entry name into a display path.
-fn join(dir: &str, name: &str) -> String8 {
-    let mut s = String8::new();
-    s.push_str(dir);
-    if !dir.ends_with('/') {
-        s.push(b'/');
+fn display_path(mut path: &str) -> &str {
+    while let Some(rest) = path.strip_prefix("./").filter(|rest| !rest.is_empty()) {
+        path = rest;
     }
-    s.push_str(name);
-    s
+    path
 }
 
 /// Small fixed-size string to build joined paths without allocation.
@@ -145,14 +138,14 @@ impl String8 {
         }
     }
     pub fn as_str(&self) -> &str {
-        unsafe { core::str::from_utf8_unchecked(&self.buf[..self.len]) }
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
     }
 }
 
 /// Render one entry, optionally in long form.
-fn print_entry(path: &str, long: bool) {
+fn print_entry(path: &str, display: &str, long: bool) {
     if !long {
-        crate::out_str(path);
+        crate::out_str(display);
         crate::out(b"\n");
         return;
     }
@@ -184,7 +177,7 @@ fn print_entry(path: &str, long: bool) {
     let mut lb = [0u8; 20];
     out.push_str(crate::utoa(length, &mut lb));
     out.push(b' ');
-    out.push_str(path);
+    out.push_str(display);
     crate::out_str(out.as_str());
     crate::out(b"\n");
 }

@@ -20,6 +20,7 @@ pub enum Expansion {
 #[derive(Clone, Debug)]
 pub enum Word {
     Literal(String, bool),
+    DoubleQuoted(Vec<QuotePart>),
     List(Vec<Word>),
     Variable(String, Expansion, Option<Vec<Word>>),
     Indirect(Box<Word>, Expansion, Option<Vec<Word>>),
@@ -31,11 +32,17 @@ pub enum Word {
 impl Word {
     fn joins_adjacent(&self) -> bool {
         match self {
-            Self::Literal(..) | Self::Variable(_, _, None) => true,
+            Self::Literal(..) | Self::DoubleQuoted(_) | Self::Variable(_, _, None) => true,
             Self::Indirect(name, _, None) => name.joins_adjacent(),
             _ => false,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum QuotePart {
+    Text(String),
+    Parameter(String),
 }
 
 #[derive(Clone, Debug)]
@@ -54,6 +61,7 @@ pub enum Command {
     Negate(Box<Command>),
     Subshell(Box<Command>),
     If(Box<Command>, Box<Command>),
+    BashIf(Vec<(Command, Command)>, Option<Box<Command>>),
     Otherwise(Box<Command>),
     While(Box<Command>, Box<Command>),
     For(Word, Option<Vec<Word>>, Box<Command>),
@@ -86,6 +94,7 @@ pub enum Error {
 #[derive(Clone, Debug, PartialEq)]
 enum Token {
     Literal(String, bool),
+    DoubleQuoted(Vec<QuotePart>),
     Variable(String, Expansion),
     Open,
     Close,
@@ -109,6 +118,7 @@ enum Token {
 struct Lexer<'a> {
     source: &'a str,
     separated: bool,
+    bash: bool,
 }
 
 pub(super) fn variable_name_len(source: &str) -> usize {
@@ -144,10 +154,58 @@ impl<'a> Lexer<'a> {
             let quote = self.source.find('\'').ok_or(Error::Incomplete)?;
             text.push_str(self.consume(quote));
             self.consume(1);
-            if !self.take("'") {
+            if self.bash || !self.take("'") {
                 return Ok(text);
             }
             text.push('\'');
+        }
+    }
+
+    fn bash_parameter(&mut self) -> Result<Option<String>, Error> {
+        let braced = self.take("{");
+        let length = match self.source.as_bytes().first() {
+            Some(b'?' | b'$' | b'*' | b'@' | b'#') => 1,
+            Some(b'0'..=b'9') if braced => self.source.bytes().take_while(u8::is_ascii_digit).count(),
+            Some(b'0'..=b'9') => 1,
+            Some(b'a'..=b'z' | b'A'..=b'Z' | b'_') => self.source.bytes()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_').count(),
+            _ => 0,
+        };
+        let name = self.consume(length);
+        if braced && (name.is_empty() || !self.take("}")) {
+            return Err(Error::Invalid("unsupported parameter expansion"));
+        }
+        Ok((!name.is_empty()).then(|| String::from(name)))
+    }
+
+    fn double_quoted(&mut self) -> Result<Vec<QuotePart>, Error> {
+        let mut parts = Vec::new();
+        let mut literal = String::new();
+        loop {
+            let character = self.source.chars().next().ok_or(Error::Incomplete)?;
+            self.consume(character.len_utf8());
+            match character {
+                '"' => {
+                    parts.push(QuotePart::Text(literal));
+                    return Ok(parts);
+                }
+                '$' => {
+                    if let Some(name) = self.bash_parameter()? {
+                        parts.push(QuotePart::Text(core::mem::take(&mut literal)));
+                        parts.push(QuotePart::Parameter(name));
+                    } else {
+                        literal.push('$');
+                    }
+                }
+                '\\' if self.source.starts_with(['$', '"', '\\', '\x60', '\n']) => {
+                    let escaped = self.source.chars().next().unwrap();
+                    self.consume(1);
+                    if escaped != '\n' {
+                        literal.push(escaped);
+                    }
+                }
+                _ => literal.push(character),
+            }
         }
     }
 
@@ -179,10 +237,20 @@ impl<'a> Lexer<'a> {
             b'}' => Token::EndBrace,
             b'\n' => Token::Newline,
             b';' => Token::Semi,
+            b'=' if self.bash && self.separated => Token::Literal(String::from("="), false),
             b'=' => Token::Equals,
             b'^' => Token::Concat,
             b'`' => Token::Backquote,
             b'\'' => Token::Literal(self.quoted()?, true),
+            b'"' if self.bash => Token::DoubleQuoted(self.double_quoted()?),
+            b'\\' if self.bash => {
+                let escaped = self.source.chars().next().ok_or(Error::Incomplete)?;
+                Token::Literal(String::from(self.consume(escaped.len_utf8())), true)
+            }
+            b'$' if self.bash => match self.bash_parameter()? {
+                Some(name) => Token::Variable(name, Expansion::List),
+                None => Token::Literal(String::from("$"), true),
+            },
             b'$' => {
                 let kind = if self.take("#") { Expansion::Count }
                     else if self.take("\"") { Expansion::Join }
@@ -239,7 +307,8 @@ impl<'a> Lexer<'a> {
             _ => {
                 let bytes = self.source.as_bytes();
                 let length = bytes.iter().enumerate().take_while(|(index, byte)| {
-                    !b" \t\r\n'(){};=&|<>^`$#".contains(byte)
+                    !(self.bash && matches!(**byte, b'"' | b'\\'))
+                        && !b" \t\r\n'(){};=&|<>^`$#".contains(byte)
                         && !(**byte == b'\\' && bytes.get(index + 1) == Some(&b'\n'))
                 }).count();
                 let mut word = String::new();
@@ -275,8 +344,12 @@ struct Parser<'a> {
 }
 
 pub fn parse(source: &str, previous_if: bool) -> Result<Command, Error> {
+    parse_shell(source, previous_if, false)
+}
+
+pub fn parse_shell(source: &str, previous_if: bool, bash: bool) -> Result<Command, Error> {
     let mut parser = Parser {
-        lexer: Lexer { source, separated: true },
+        lexer: Lexer { source, separated: true, bash },
         token: Token::End,
         depth: 0,
         previous_if,
@@ -345,13 +418,19 @@ impl Parser<'_> {
     }
 
     fn sequence(&mut self, cases: bool) -> Result<Command, Error> {
+        self.sequence_until(cases, &[])
+    }
+
+    fn sequence_until(&mut self, cases: bool, stop: &[&str]) -> Result<Command, Error> {
         let mut commands = Vec::new();
         let mut previous_if = self.depth == 0 && self.previous_if;
         loop {
             while matches!(self.token, Token::Newline | Token::Semi) {
                 self.separator()?;
             }
-            if matches!(self.token, Token::End | Token::EndBrace | Token::Close) || (cases && self.is("case")) {
+            if matches!(self.token, Token::End | Token::EndBrace | Token::Close)
+                || (cases && self.is("case")) || stop.iter().any(|word| self.is(word))
+            {
                 return Ok(Command::Sequence(commands));
             }
             let mut command = self.command_after_if(1, previous_if)?;
@@ -409,12 +488,47 @@ impl Parser<'_> {
         Ok(command)
     }
 
+    fn bash_block(&mut self, stop: &[&str]) -> Result<Command, Error> {
+        let command = self.sequence_until(false, stop)?;
+        if !stop.iter().any(|word| self.is(word)) {
+            return Err(self.fail("missing Bash compound command keyword"));
+        }
+        if matches!(&command, Command::Sequence(commands) if commands.is_empty()) {
+            return Err(Error::Invalid("empty Bash compound command list"));
+        }
+        Ok(command)
+    }
+
+    fn bash_if(&mut self) -> Result<Command, Error> {
+        let mut branches = Vec::new();
+        loop {
+            self.bump()?;
+            let condition = self.bash_block(&["then"])?;
+            self.bump()?;
+            let body = self.bash_block(&["elif", "else", "fi"])?;
+            branches.push((condition, body));
+            if !self.is("elif") {
+                break;
+            }
+        }
+        let otherwise = if self.is("else") {
+            self.bump()?;
+            Some(Box::new(self.bash_block(&["fi"])?))
+        } else {
+            None
+        };
+        self.bump()?;
+        Ok(Command::BashIf(branches, otherwise))
+    }
+
     fn prefix(&mut self, previous_if: bool) -> Result<Command, Error> {
         let command = if matches!(self.token, Token::File(..) | Token::Dup(..)) {
             let redirects = self.redirects()?;
             return Ok(Self::redirected(redirects, self.command(2)?));
         } else if matches!(self.token, Token::End | Token::Newline | Token::EndBrace | Token::Close | Token::Semi) {
             Command::Simple(Vec::new())
+        } else if self.lexer.bash && self.is("if") {
+            self.bash_if()?
         } else if self.is("if") {
             self.bump()?;
             if self.is("not") {
@@ -486,7 +600,7 @@ impl Parser<'_> {
                 Some(Rc::new(Function { body, source: String::from(&source[..length]) }))
             } else { None };
             Command::Function(names, body)
-        } else if self.is("~") {
+        } else if !self.lexer.bash && self.is("~") {
             self.bump()?;
             Command::Match(self.word()?, self.words()?)
         } else if self.is("!") || self.is("@") {
@@ -513,15 +627,23 @@ impl Parser<'_> {
                 continue;
             }
             let word = self.word()?;
-            if self.token == Token::Equals && words.is_empty() {
+            if self.token == Token::Equals && words.is_empty() && (!self.lexer.bash || !self.lexer.separated) {
                 self.bump()?;
-                assigned.push((word, self.word()?));
+                let value = if self.lexer.bash && (self.lexer.separated || !self.starts_word()) {
+                    self.bash_equals(Word::Literal(String::new(), true))?
+                } else {
+                    let value = self.word()?;
+                    self.bash_equals(value)?
+                };
+                assigned.push((word, value));
                 if matches!(self.token, Token::Brace | Token::File(..) | Token::Dup(..))
                     || ["if", "while", "for", "switch", "fn", "!", "@", "~"].iter().any(|keyword| self.is(keyword))
                 {
                     let command = Self::redirected(redirects, self.command(2)?);
                     return Ok(Command::Assigned(assigned, Box::new(command)));
                 }
+            } else if self.lexer.bash && self.token == Token::Equals && !self.lexer.separated {
+                words.push(self.bash_equals(word)?);
             } else {
                 words.push(word);
             }
@@ -536,6 +658,17 @@ impl Parser<'_> {
             let command = self.continue_command(command, 2)?;
             Ok(Command::Assigned(assigned, Box::new(command)))
         }
+    }
+
+    fn bash_equals(&mut self, mut word: Word) -> Result<Word, Error> {
+        while self.lexer.bash && self.token == Token::Equals && !self.lexer.separated {
+            self.bump()?;
+            word = Word::Concat(Box::new(word), Box::new(Word::Literal(String::from("="), true)));
+            if !self.lexer.separated && self.starts_word() {
+                word = Word::Concat(Box::new(word), Box::new(self.word()?));
+            }
+        }
+        Ok(word)
     }
 
     fn redirected(redirects: Vec<Redirect>, command: Command) -> Command {
@@ -572,7 +705,7 @@ impl Parser<'_> {
     }
 
     fn starts_word(&self) -> bool {
-        matches!(self.token, Token::Literal(..) | Token::Variable(..) | Token::Open | Token::Backquote | Token::PipeFile(_))
+        matches!(self.token, Token::Literal(..) | Token::DoubleQuoted(_) | Token::Variable(..) | Token::Open | Token::Backquote | Token::PipeFile(_))
     }
 
     fn words(&mut self) -> Result<Vec<Word>, Error> {
@@ -596,7 +729,7 @@ impl Parser<'_> {
                 } else if joins_adjacent && !parser.lexer.separated {
                     match parser.token {
                         Token::Open => return Err(Error::Invalid("unexpected ( after word")),
-                        Token::Literal(..) | Token::Variable(..) | Token::Backquote => {}
+                        Token::Literal(..) | Token::DoubleQuoted(_) | Token::Variable(..) | Token::Backquote => {}
                         _ => break,
                     }
                 } else {
@@ -616,6 +749,7 @@ impl Parser<'_> {
     fn atom(&mut self) -> Result<Word, Error> {
         Ok(match self.bump()? {
             Token::Literal(text, quoted) => Word::Literal(text, quoted),
+            Token::DoubleQuoted(parts) => Word::DoubleQuoted(parts),
             Token::Variable(name, style) if name.is_empty() => {
                 if !self.starts_word() {
                     return Err(self.fail("missing variable name"));

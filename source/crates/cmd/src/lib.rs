@@ -35,7 +35,6 @@ pub mod head;
 pub mod hostname;
 pub mod id;
 pub mod kill;
-pub mod lineedit;
 pub mod ls;
 pub mod mkdir;
 pub mod mv;
@@ -286,6 +285,10 @@ impl DirReader {
     }
 
     pub fn next_name(&mut self) -> Option<&[u8]> {
+        self.next_entry().map(|(name, _)| name)
+    }
+
+    pub fn next_entry(&mut self) -> Option<(&[u8], u32)> {
         if self.pos == self.end {
             let count = syscall::read(self.fd, self.buf.as_mut_ptr(), self.buf.len());
             if count <= 0 {
@@ -296,9 +299,11 @@ impl DirReader {
         }
         let (size, _) = self.buf.get(self.pos..self.end)?.split_first_chunk::<2>()?;
         let end = self.pos + 2 + u16::from_le_bytes(*size) as usize;
-        let name = stat_name(self.buf.get(self.pos..self.end)?.get(..end - self.pos)?)?;
+        let record = self.buf.get(self.pos..self.end)?.get(..end - self.pos)?;
+        let mode = u32::from_le_bytes(record.get(21..25)?.try_into().ok()?);
+        let name = stat_name(record)?;
         self.pos = end;
-        Some(name)
+        Some((name, mode))
     }
 }
 

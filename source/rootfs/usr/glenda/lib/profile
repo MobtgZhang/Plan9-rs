@@ -1,1 +1,1 @@
-path=(. /bin)
+path=(. /bin /usr/bin /usr/sbin)

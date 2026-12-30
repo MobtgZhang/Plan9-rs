@@ -1,0 +1,2 @@
+# Bash-compatible login environment. Native rc uses /rc/lib/login.
+export PATH=/bin:/usr/bin:/usr/sbin:/rc/bin

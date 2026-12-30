@@ -6,98 +6,19 @@
 //!
 //! * echo of typed characters,
 //! * `DEL`/`BS` erase one character,
-//! * `TAB` completes command names from `/bin` and `/rc/bin`,
+//! * `TAB` completes command names from the shell search path,
 //! * `UP`/`DOWN` walk the command history, and
 //! * `Ctrl-A/E/U/K/W/L` provide the usual line-editing shortcuts.
 //!
 //! Escape sequences use the ANSI/VT100 forms (`ESC [ A` …), which is what
 //! QEMU's serial console and the PS/2 keyboard driver both produce.
 
-use crate::syscall;
+use alloc::{collections::BTreeSet, string::String, vec::Vec};
+use cmd::{hostname::system_name, syscall, DirReader};
+use super::history::History;
 
 /// Maximum length of one edited line.
 pub const MAX_LINE: usize = 512;
-/// Number of remembered history entries.
-const HIST_MAX: usize = 32;
-
-/// Fixed-capacity history ring (no allocator in user space).
-pub struct History {
-    entries: [[u8; MAX_LINE]; HIST_MAX],
-    lens: [usize; HIST_MAX],
-    /// Index of the oldest entry.
-    head: usize,
-    /// Number of valid entries.
-    len: usize,
-    /// Position while browsing; `== len` means "the line being edited".
-    cursor: usize,
-}
-
-impl History {
-    pub const fn new() -> Self {
-        Self {
-            entries: [[0u8; MAX_LINE]; HIST_MAX],
-            lens: [0usize; HIST_MAX],
-            head: 0,
-            len: 0,
-            cursor: 0,
-        }
-    }
-
-    /// Append a line, ignoring empty lines and immediate duplicates.
-    pub fn push(&mut self, line: &[u8]) {
-        if line.is_empty() {
-            return;
-        }
-        if self.len > 0 {
-            let last = (self.head + self.len - 1) % HIST_MAX;
-            if &self.entries[last][..self.lens[last]] == line {
-                return;
-            }
-        }
-        let slot = (self.head + self.len) % HIST_MAX;
-        let n = line.len().min(MAX_LINE);
-        self.entries[slot][..n].copy_from_slice(&line[..n]);
-        self.lens[slot] = n;
-        if self.len == HIST_MAX {
-            self.head = (self.head + 1) % HIST_MAX;
-        } else {
-            self.len += 1;
-        }
-        self.cursor = self.len;
-    }
-
-    /// Entry `i`, oldest first.
-    pub fn at(&self, i: usize) -> Option<&[u8]> {
-        if i >= self.len {
-            return None;
-        }
-        let slot = (self.head + i) % HIST_MAX;
-        Some(&self.entries[slot][..self.lens[slot]])
-    }
-
-    /// Move back in time; returns the entry to display.
-    pub fn older(&mut self) -> Option<&[u8]> {
-        if self.len == 0 || self.cursor == 0 {
-            return None;
-        }
-        self.cursor -= 1;
-        let slot = (self.head + self.cursor) % HIST_MAX;
-        Some(&self.entries[slot][..self.lens[slot]])
-    }
-
-    /// Move forward in time; returns `Some(&[])` for the edited line.
-    pub fn newer(&mut self) -> Option<&[u8]> {
-        if self.len == 0 || self.cursor >= self.len {
-            return None;
-        }
-        self.cursor += 1;
-        if self.cursor == self.len {
-            return Some(&[]);
-        }
-        let slot = (self.head + self.cursor) % HIST_MAX;
-        Some(&self.entries[slot][..self.lens[slot]])
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Console output helpers
@@ -119,213 +40,114 @@ fn erase_left(n: usize) {
 // ---------------------------------------------------------------------------
 
 /// Read one byte from the console, blocking until it arrives.
-fn read_byte() -> Option<u8> {
+fn read_byte(console: bool) -> Option<u8> {
     let mut b = 0u8;
     loop {
         let n = syscall::read(0, &mut b, 1);
         if n == 1 {
             return Some(b);
         }
-        if n < 0 {
+        if matches!(n, syscall::EINTR | syscall::EAGAIN) {
+            continue;
+        }
+        if n < 0 || !console {
             return None;
         }
         syscall::yield_cpu();
     }
-}
-
-/// Try to read a byte without blocking for long, returning `None` when the
-/// console has nothing queued.  A short spin covers the case where the bytes
-/// of an escape sequence arrive a few cycles apart.
-fn read_byte_now() -> Option<u8> {
-    let mut b = 0u8;
-    for _ in 0..200_000 {
-        let n = syscall::read(0, &mut b, 1);
-        if n == 1 {
-            return Some(b);
-        }
-        if n < 0 {
-            return None;
-        }
-        syscall::yield_cpu();
-    }
-    None
 }
 
 // ---------------------------------------------------------------------------
 // TAB completion
 // ---------------------------------------------------------------------------
 
-/// Candidate buffer size: enough for every command plus separators.
-const CAND_BUF: usize = 1024;
-
-/// Collect command names from `/bin` and `/rc/bin` into `out`.
-///
-/// The names are returned NUL-terminated so that a caller can iterate over
-/// them without counting.
-fn collect_commands(out: &mut [u8]) -> usize {
-    let mut n = 0usize;
-    for dir in ["/bin", "/rc/bin"] {
-        let mut cpath = [0u8; 64];
-        let dlen = dir.len().min(63);
-        cpath[..dlen].copy_from_slice(dir.as_bytes());
-
-        let mut buf = [0u8; 2048];
-        let rc = syscall::list(cpath.as_ptr(), buf.as_mut_ptr(), buf.len());
-        if rc <= 0 {
-            continue;
-        }
-        for name in buf[..rc as usize].split(|&b| b == b'\n') {
-            if name.is_empty() {
-                continue;
-            }
-            if n + name.len() + 1 > out.len() {
-                return n;
-            }
-            out[n..n + name.len()].copy_from_slice(name);
-            n += name.len();
-            out[n] = 0;
-            n += 1;
-        }
-    }
-    n
-}
-
-/// Longest common prefix of two byte strings.
-fn common_prefix<'a>(a: &'a [u8], b: &[u8]) -> &'a [u8] {
-    let mut i = 0usize;
-    while i < a.len() && i < b.len() && a[i] == b[i] {
-        i += 1;
-    }
-    &a[..i]
-}
-
-/// Attempt command completion for `line[..len]` at the cursor.
-///
-/// Returns the number of bytes appended to the line.  When several
-/// candidates share a prefix, that prefix is inserted and the list is
-/// printed; a unique candidate is completed with a trailing space.
-fn complete(line: &mut [u8], len: usize, prompt: &[u8]) -> usize {
-    // Only complete the first word as a command name; other words are
-    // completed as filesystem paths.
+/// Complete a command or path from the same namespace used for execution.
+fn complete(
+    line: &mut [u8],
+    len: usize,
+    prompt: &[u8],
+    paths: &[String],
+    builtins: &[&str],
+) -> usize {
     let word_start = line[..len]
         .iter()
-        .rposition(|&b| b == b' ' || b == b'\t')
-        .map(|p| p + 1)
-        .unwrap_or(0);
-    if word_start >= len {
-        return 0;
-    }
-    // Copy the word out so the line can be mutated below.
-    let mut prefix_buf = [0u8; MAX_LINE];
-    let plen = len - word_start;
-    prefix_buf[..plen].copy_from_slice(&line[word_start..len]);
-    let prefix = &prefix_buf[..plen];
-    let is_command = word_start == 0;
+        .rposition(|byte| byte.is_ascii_whitespace() || b";|&".contains(byte))
+        .map_or(0, |position| position + 1);
+    let Ok(prefix) = core::str::from_utf8(&line[word_start..len]) else { return 0 };
+    let before = &line[..word_start];
+    let is_command = before.iter().rev().find(|byte| !byte.is_ascii_whitespace())
+        .is_none_or(|byte| b";|&".contains(byte));
 
-    let mut cands = [0u8; CAND_BUF];
-    let cand_len = if is_command {
-        collect_commands(&mut cands)
+    let mut candidates = BTreeSet::new();
+    if is_command && !prefix.contains('/') {
+        candidates.extend(builtins.iter().filter(|name| name.starts_with(prefix)).map(|name| String::from(*name)));
+        candidates.extend(command_names(paths, prefix));
     } else {
-        complete_path(prefix, &mut cands)
-    };
-    if cand_len == 0 {
-        return 0;
+        let (directory, base) = prefix.rfind('/').map_or(("", prefix), |slash| prefix.split_at(slash + 1));
+        collect_entries(directory, directory, base, false, &mut candidates);
     }
-
-    // Count the matches and their longest common prefix.
-    let mut matches = 0usize;
-    let mut lcp = [0u8; MAX_LINE];
-    let mut lcp_len = 0usize;
-    for name in cands[..cand_len].split(|&b| b == 0) {
-        if name.is_empty() || !name.starts_with(prefix) || name == prefix {
-            continue;
-        }
-        matches += 1;
-        if matches == 1 {
-            lcp_len = name.len().min(MAX_LINE);
-            lcp[..lcp_len].copy_from_slice(&name[..lcp_len]);
-        } else {
-            let common = common_prefix(&lcp[..lcp_len], name);
-            let n = common.len();
-            lcp_len = n;
-        }
-    }
-
-    if matches == 0 {
-        return 0;
-    }
-
-    let mut appended = 0usize;
-    if lcp_len > prefix.len() {
-        let extension = &lcp[prefix.len()..lcp_len];
-        let room = MAX_LINE - len;
-        let n = extension.len().min(room);
-        line[len..len + n].copy_from_slice(&extension[..n]);
-        put(&extension[..n]);
-        appended += n;
-    }
-    if matches == 1 && len + appended < MAX_LINE {
-        line[len + appended] = b' ';
-        put(b" ");
-        appended += 1;
-    } else if matches > 1 && lcp_len == prefix.len() {
-        // Nothing new to insert and several possibilities: show them.
+    let Some(first) = candidates.first() else { return 0 };
+    let common_length = candidates.iter().skip(1).fold(first.len(), |length, name| {
+        first.bytes().take(length).zip(name.bytes()).take_while(|(a, b)| a == b).count()
+    });
+    let extension = &first.as_bytes()[prefix.len()..common_length];
+    if candidates.len() > 1 && extension.is_empty() {
         put(b"\r\n");
-        for name in cands[..cand_len].split(|&b| b == 0) {
-            if name.is_empty() || !name.starts_with(prefix) || name == prefix {
-                continue;
-            }
-            put(name);
+        for candidate in &candidates {
+            put(candidate.as_bytes());
             put(b"  ");
         }
         put(b"\r\n");
         put(prompt);
         put(&line[..len]);
     }
-    appended
+    let mut count = extension.len().min(line.len() - len);
+    while !first.is_char_boundary(prefix.len() + count) {
+        count -= 1;
+    }
+    line[len..len + count].copy_from_slice(&extension[..count]);
+    put(&extension[..count]);
+    if candidates.len() == 1 && count == extension.len() && !first.ends_with('/') && len + count < line.len() {
+        line[len + count] = b' ';
+        put(b" ");
+        count += 1;
+    }
+    count
 }
 
-/// `prefix` may name a directory: list it and return entries as candidates.
-fn complete_path(prefix: &[u8], out: &mut [u8]) -> usize {
-    let (dir, base): (&[u8], &[u8]) = match prefix.iter().rposition(|&b| b == b'/') {
-        Some(pos) => (&prefix[..=pos], &prefix[pos + 1..]),
-        None => (b"." as &[u8], prefix),
-    };
-
-    let mut cpath = [0u8; 256];
-    let dlen = dir.len().min(255);
-    cpath[..dlen].copy_from_slice(&dir[..dlen]);
-    // Trailing slash is harmless for LIST but an empty name is not.
-    if dlen == 0 {
-        cpath[0] = b'.';
+pub fn command_names(paths: &[String], prefix: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for path in paths {
+        collect_entries(path, "", prefix, true, &mut names);
     }
+    names
+}
 
-    let mut buf = [0u8; 2048];
-    let rc = syscall::list(cpath.as_ptr(), buf.as_mut_ptr(), buf.len());
-    if rc <= 0 {
-        return 0;
+fn collect_entries(directory: &str, prefix: &str, base: &str, commands: bool, out: &mut BTreeSet<String>) {
+    let directory = if directory.is_empty() { "." } else { directory };
+    let fd = cmd::open_read(directory);
+    if fd < 0 {
+        return;
     }
-
-    let mut n = 0usize;
-    for name in buf[..rc as usize].split(|&b| b == b'\n') {
-        if name.is_empty() || !name.starts_with(base) {
+    let mut reader = DirReader::new(fd);
+    while let Some((name, mode)) = reader.next_entry() {
+        let Ok(name) = core::str::from_utf8(name) else { continue };
+        if !name.starts_with(base) || (name.starts_with('.') && !base.starts_with('.')) {
             continue;
         }
-        // Candidates are full prefixes again so the LCP logic works.
-        let total = dir.len() + name.len() + 1;
-        if n + total > out.len() {
-            break;
+        let is_dir = mode & syscall::DMDIR != 0;
+        if commands && (is_dir || mode & 0o111 == 0) {
+            continue;
         }
-        n += dir.len();
-        out[n - dir.len()..n].copy_from_slice(dir);
-        out[n..n + name.len()].copy_from_slice(name);
-        n += name.len();
-        out[n] = 0;
-        n += 1;
+        let mut entry = String::from(prefix);
+        entry.push_str(name);
+        if is_dir {
+            entry.push('/');
+        }
+        out.insert(entry);
     }
-    n
+    syscall::close(fd);
 }
-
 
 // ---------------------------------------------------------------------------
 // Line editing
@@ -335,6 +157,8 @@ fn complete_path(prefix: &[u8], out: &mut [u8]) -> usize {
 pub enum Edit {
     /// A complete line was entered (length in bytes).
     Line(usize),
+    /// Ctrl-C canceled the current command.
+    Interrupt,
     /// End of input: the console will deliver nothing more.
     Eof,
 }
@@ -343,15 +167,41 @@ pub enum Edit {
 ///
 /// Characters are echoed as they are typed; the returned length excludes
 /// the terminating newline.
-pub fn edit_line(line: &mut [u8], hist: &mut History) -> Edit {
+pub fn edit_line(
+    line: &mut [u8],
+    hist: &History,
+    prompt: &[u8],
+    paths: &[String],
+    builtins: &[&str],
+    console: bool,
+) -> Edit {
     let mut len = 0usize;
-    let mut hist_pos = hist.len;
+    let mut hist_pos = hist.len();
+    let mut draft = Vec::new();
+    let mut escape = Escape::Ground;
 
     loop {
-        let b = match read_byte() {
-            Some(b) => b,
-            None => return Edit::Eof,
+        let Some(mut b) = read_byte(console) else {
+            return Edit::Eof;
         };
+
+        // A serial terminal or SSH connection can deliver each byte of
+        // a single key in a different read.
+        let previous = core::mem::replace(&mut escape, Escape::Ground);
+        match (previous, b) {
+            (_, 0x1b) => {
+                escape = Escape::Start;
+                continue;
+            }
+            (Escape::Start, b'[' | b'O') | (Escape::Sequence, 0x20..=0x3f) => {
+                escape = Escape::Sequence;
+                continue;
+            }
+            (Escape::Sequence, b'A') => b = 0x10, // Ctrl-P
+            (Escape::Sequence, b'B') => b = 0x0e, // Ctrl-N
+            (Escape::Sequence, 0x40..=0x7e) => continue,
+            _ => {}
+        }
 
         match b {
             b'\n' | b'\r' => {
@@ -366,14 +216,12 @@ pub fn edit_line(line: &mut [u8], hist: &mut History) -> Edit {
                 }
             }
             b'\t' => {
-                let (prompt, plen) = current_prompt();
-                len += complete(line, len, &prompt[..plen]);
+                len += complete(line, len, prompt, paths, builtins);
             }
             // Ctrl-C: abandon the line.
             0x03 => {
                 put(b"^C\r\n");
-                hist.cursor = hist.len;
-                return Edit::Line(0);
+                return Edit::Interrupt;
             }
             // Ctrl-D: end of input on an empty line.
             0x04 => {
@@ -412,42 +260,29 @@ pub fn edit_line(line: &mut [u8], hist: &mut History) -> Edit {
             // Ctrl-L: clear the screen, keep the line.
             0x0C => {
                 put(b"\x1b[2J\x1b[H");
-                let (p, pn) = current_prompt();
-                put(&p[..pn]);
+                put(prompt);
                 put(&line[..len]);
             }
-            // Escape sequences: history and cursor keys.
-            0x1b => match read_escape() {
-                Esc::Up => {
-                    if hist_pos > 0 {
-                        hist_pos -= 1;
-                        if let Some(entry) = hist.at(hist_pos) {
-                            erase_left(len);
-                            let n = entry.len().min(line.len());
-                            let mut tmp = [0u8; MAX_LINE];
-                            tmp[..n].copy_from_slice(&entry[..n]);
-                            line[..n].copy_from_slice(&tmp[..n]);
-                            len = n;
-                            put(&line[..len]);
-                        }
-                    }
+            0x10 | 0x0e => {
+                let next = if b == 0x10 {
+                    hist_pos.saturating_sub(1)
+                } else {
+                    (hist_pos + 1).min(hist.len())
+                };
+                if next == hist_pos {
+                    continue;
                 }
-                Esc::Down => {
-                    if hist_pos < hist.len {
-                        hist_pos += 1;
-                        erase_left(len);
-                        if hist_pos == hist.len {
-                            len = 0;
-                        } else if let Some(entry) = hist.at(hist_pos) {
-                            let n = entry.len().min(line.len());
-                            line[..n].copy_from_slice(&entry[..n]);
-                            len = n;
-                            put(&line[..len]);
-                        }
-                    }
+                if hist_pos == hist.len() {
+                    draft.clear();
+                    draft.extend_from_slice(&line[..len]);
                 }
-                Esc::Left | Esc::Right | Esc::Ignore => {}
-            },
+                hist_pos = next;
+                let entry = hist.at(hist_pos).unwrap_or(&draft);
+                erase_left(len);
+                len = entry.len().min(line.len());
+                line[..len].copy_from_slice(&entry[..len]);
+                put(&line[..len]);
+            }
             // Printable ASCII (and UTF-8 continuation bytes, echoed raw).
             _ => {
                 if len < line.len() {
@@ -460,68 +295,34 @@ pub fn edit_line(line: &mut [u8], hist: &mut History) -> Edit {
     }
 }
 
-enum Esc {
-    Up,
-    Down,
-    Left,
-    Right,
-    Ignore,
-}
-
-/// Decode a VT100 escape sequence after the leading ESC.
-fn read_escape() -> Esc {
-    match read_byte_now() {
-        Some(b'[') => {}
-        // Lone ESC: treat as a no-op.
-        _ => return Esc::Ignore,
-    }
-    match read_byte_now() {
-        Some(b'A') => Esc::Up,
-        Some(b'B') => Esc::Down,
-        Some(b'C') => Esc::Right,
-        Some(b'D') => Esc::Left,
-        Some(_) | None => Esc::Ignore,
-    }
+enum Escape {
+    Ground,
+    Start,
+    Sequence,
 }
 
 // ---------------------------------------------------------------------------
 // Prompt
 // ---------------------------------------------------------------------------
 
-/// Render `user@host:/cwd>` into a stack buffer, returning the buffer and
-/// the number of bytes that belong to the prompt.
-fn current_prompt() -> ([u8; 320], usize) {
-    let mut out = [0u8; 320];
-    let mut n = 0usize;
-
-    // Login name from the kernel.
-    let mut user = [0u8; 32];
-    let ulen = syscall::getuser(&mut user);
-    let user: &[u8] = if ulen > 0 { &user[..ulen as usize] } else { b"glenda" };
-
-    // Working directory.
-    let mut cwd = [0u8; 256];
-    let clen = syscall::getcwd(&mut cwd);
-    let cwd: &[u8] = if clen > 0 { &cwd[..clen as usize] } else { b"/" };
-
-    for part in [user, b"@" as &[u8], hostname(), b":", cwd, b"> "] {
-        for &b in part {
-            if n < out.len() {
-                out[n] = b;
-                n += 1;
-            }
-        }
-    }
-    (out, n)
-}
-
-/// Print the interactive prompt: `user@host:/cwd>`.
-pub fn prompt() {
-    let (buf, n) = current_prompt();
-    put(&buf[..n]);
-}
-
-/// Short system name, in the spirit of Plan 9's `/dev/sysname`.
-pub fn hostname() -> &'static [u8] {
-    b"plan9"
+/// Render the default prompt using the effective user and the shell's home.
+pub fn current_prompt(home: &str) -> String {
+    let mut user = [0; 32];
+    let count = syscall::getuser(&mut user).max(0) as usize;
+    let user = core::str::from_utf8(user.get(..count).unwrap_or_default()).unwrap_or("?");
+    let mut cwd = [0; 256];
+    let count = syscall::getcwd(&mut cwd).max(0) as usize;
+    let cwd = core::str::from_utf8(cwd.get(..count).unwrap_or_default()).unwrap_or("/");
+    let mut host = [0; 128];
+    let host = system_name(&mut host);
+    let path = if !home.is_empty() && cwd == home {
+        String::from("~")
+    } else if let Some(suffix) = cwd.strip_prefix(home.trim_end_matches('/')).filter(|_| !home.is_empty())
+        .filter(|suffix| suffix.starts_with('/'))
+    {
+        alloc::format!("~{suffix}")
+    } else {
+        String::from(cwd)
+    };
+    alloc::format!("{user}@{host}:{path}$ ")
 }

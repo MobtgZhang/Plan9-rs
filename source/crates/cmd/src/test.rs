@@ -2,79 +2,70 @@
 //! primaries; this port covers file tests, string and integer compares).
 
 pub fn main(argc: usize, argv: *const *const u8) -> i32 {
-    if argc < 2 {
-        return 1;
-    }
-    let r = eval(argc, argv);
-    if r {
-        0
-    } else {
-        1
-    }
+    i32::from(!eval(argc.saturating_sub(1), |i| crate::arg(argc, argv, i + 1).unwrap_or("")))
 }
 
-fn eval(argc: usize, argv: *const *const u8) -> bool {
-    let a = |i: usize| crate::arg(argc, argv, i).unwrap_or("");
-
-    // Single argument: true when non-empty.
-    if argc == 2 {
-        return !a(1).is_empty();
+pub fn bash(mut args: &[impl AsRef<str>]) -> bool {
+    let mut negated = false;
+    while let [first, rest @ ..] = args {
+        if first.as_ref() != "!" || rest.is_empty() || matches!(rest, [op, _]
+            if matches!(op.as_ref(), "=" | "==" | "!=" | "-eq" | "-ne" | "-gt" | "-lt" | "-ge" | "-le"))
+        {
+            break;
+        }
+        negated = !negated;
+        args = rest;
     }
+    eval(args.len(), |i| args[i].as_ref()) != negated
+}
 
-    match a(1) {
-        "-e" => return stat_exists(a(2)),
-        "-f" => return stat_kind(a(2)) == Some(false),
-        "-d" => return stat_kind(a(2)) == Some(true),
-        "-n" => return !a(2).is_empty(),
-        "-z" => return a(2).is_empty(),
-        _ => {},
-    }
-
-    if argc == 3 {
-        return false; // unknown primary
-    }
-
-    // Three-argument binary operators.
-    if argc == 4 {
-        let l = a(1);
-        let op = a(2);
-        let r = a(3);
-        return match op {
-            "=" => l == r,
-            "!=" => l != r,
-            "-eq" => num(l) == num(r),
-            "-ne" => num(l) != num(r),
-            "-gt" => num(l) > num(r),
-            "-lt" => num(l) < num(r),
-            "-ge" => num(l) >= num(r),
-            "-le" => num(l) <= num(r),
+fn eval<'a>(count: usize, arg: impl Fn(usize) -> &'a str) -> bool {
+    match count {
+        1 => !arg(0).is_empty(),
+        2 => match arg(0) {
+            "-e" => stat_mode(arg(1)).is_some(),
+            "-f" => stat_mode(arg(1)).is_some_and(|mode| mode & crate::syscall::DMDIR == 0),
+            "-d" => stat_mode(arg(1)).is_some_and(|mode| mode & crate::syscall::DMDIR != 0),
+            "-r" => {
+                let fd = crate::open_read(arg(1));
+                if fd < 0 { return false; }
+                crate::syscall::close(fd);
+                true
+            }
+            "-n" => !arg(1).is_empty(),
+            "-z" => arg(1).is_empty(),
             _ => false,
-        };
+        },
+        3 => {
+            let (left, right) = (arg(0), arg(2));
+            match arg(1) {
+                "=" | "==" => left == right,
+                "!=" => left != right,
+                op => {
+                    let (Some(left), Some(right)) = (crate::parse_i64(left), crate::parse_i64(right)) else {
+                        return false;
+                    };
+                    match op {
+                        "-eq" => left == right,
+                        "-ne" => left != right,
+                        "-gt" => left > right,
+                        "-lt" => left < right,
+                        "-ge" => left >= right,
+                        "-le" => left <= right,
+                        _ => false,
+                    }
+                }
+            }
+        }
+        _ => false,
     }
-
-    false
 }
 
-fn num(s: &str) -> i64 {
-    crate::parse_i64(s).unwrap_or(0)
-}
-
-/// Some(true) when the path is a directory; None when missing.
-fn stat_kind(path: &str) -> Option<bool> {
-    let mut sb = [0u8; 256];
-    let n = crate::stat_text(path, &mut sb)?;
-    let text = &sb[..n];
-    let mut fields = text.split(|&b| b == b' ' || b == b'\n');
-    let _name = fields.next();
-    let mode = fields
-        .next()
-        .and_then(|f| core::str::from_utf8(f).ok())
-        .and_then(crate::parse_u64)
-        .unwrap_or(0);
-    Some(mode & 0x4000_0000 != 0)
-}
-
-fn stat_exists(path: &str) -> bool {
-    let mut sb = [0u8; 256];
-    crate::stat_text(path, &mut sb).is_some()
+fn stat_mode(path: &str) -> Option<u32> {
+    let mut c_path = [0; 256];
+    let used = c_path.get_mut(..=path.len())?;
+    used[..path.len()].copy_from_slice(path.as_bytes());
+    let mut stat = [0; 512];
+    let size = usize::try_from(crate::syscall::stat(c_path.as_ptr(), stat.as_mut_ptr(), stat.len())).ok()?;
+    Some(u32::from_le_bytes(stat.get(..size)?.get(21..25)?.try_into().ok()?))
 }

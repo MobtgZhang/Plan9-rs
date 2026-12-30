@@ -1,15 +1,21 @@
-use alloc::{collections::BTreeMap, format, rc::Rc, string::String, vec, vec::Vec};
+use alloc::{collections::{BTreeMap, BTreeSet}, format, rc::Rc, string::String, vec, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use cmd::{env, lineedit, syscall};
+use cmd::{env, syscall};
+
+#[path = "rc/history.rs"]
+mod history;
+#[path = "lineedit.rs"]
+mod lineedit;
 
 #[path = "rc/syntax.rs"]
 mod syntax;
-use syntax::{Command, Error, Expansion, FileMode, Function, Redirect, Word};
+use syntax::{Command, Error, Expansion, FileMode, Function, QuotePart, Redirect, Word};
 
-const DEFAULT_PATH: &[u8] = b".\0/bin\0";
+const DEFAULT_PATH: &[u8] = b".\0/bin\0/usr/bin\0/usr/sbin\0";
 const SOURCE_LIMIT: usize = 24 * 1024;
 const BUILTINS: &[&str] = &[".", "builtin", "cd", "eval", "exec", "exit", "flag", "help", "rfork", "shift", "wait", "whatis"];
+const BASH_BUILTINS: &[&str] = &["[", ":", "export", "history", "source", "test", "unset"];
 const FLAGS: &[u8] = b"deiIlprsvxcm";
 const NOTES: &[(&[u8], &str)] = &[
     (b"hangup", "sighup"),
@@ -40,16 +46,6 @@ extern "C" fn handle_note(_registers: *mut u8, message: *const u8) {
     syscall::noted(1);
     syscall::exit(1);
 }
-
-const COMMANDS: &[&str] = &[
-    "basename", "bind", "cat", "chmod", "chown", "clear", "cmp", "cp", "cut", "date",
-    "dc", "diff", "dirname", "du", "echo", "ed", "env", "expr", "false", "fortune",
-    "grep", "group", "head", "hostname", "id", "ipconfig", "kill", "ln", "ls",
-    "mkdir", "more", "mount", "mv", "netcat", "newns", "nl", "passwd", "ping", "plumb", "printf", "ps", "pwd",
-    "rc", "rm", "rmdir", "seq", "sleep", "snap", "snoopy", "sort", "stat", "su", "tail", "tee",
-    "test", "time", "touch", "tr", "traceroute", "true", "tty", "uname", "uniq", "units",
-    "unmount", "uptime", "useradd", "usermod", "wc", "who", "whoami", "yes",
-];
 
 type Result<T> = core::result::Result<T, &'static str>;
 
@@ -82,6 +78,10 @@ impl Value {
 
 #[derive(Default)]
 struct Shell {
+    bash: bool,
+    history: history::History,
+    history_owner: Option<i64>,
+    locals: BTreeMap<String, Vec<String>>,
     functions: BTreeMap<String, Rc<Function>>,
     args: Vec<String>,
     zero: String,
@@ -142,7 +142,7 @@ impl Shell {
             && matches!(command, Command::Simple(_) | Command::Match(..) | Command::Subshell(_))
             && !succeeded(&status)
         {
-            syscall::exits(&self.exit_status(status));
+            self.terminate(status);
         }
         status
     }
@@ -182,6 +182,15 @@ impl Shell {
         status
     }
 
+    fn terminate(&mut self, status: String) -> ! {
+        let status = self.exit_status(status);
+        self.flush_history();
+        if self.bash {
+            syscall::exit(bash_status(&status));
+        }
+        syscall::exits(&status)
+    }
+
     fn run(&mut self, command: &Command) -> Result<String> {
         match command {
             Command::Sequence(commands) => {
@@ -208,6 +217,14 @@ impl Shell {
                 let result = if matched { self.execute(body) } else { status };
                 self.condition = Some(matched);
                 Ok(result)
+            }
+            Command::BashIf(branches, otherwise) => {
+                for (condition, body) in branches {
+                    if succeeded(&self.test(condition)) {
+                        return Ok(self.execute(body));
+                    }
+                }
+                Ok(otherwise.as_ref().map_or_else(String::new, |body| self.execute(body)))
             }
             Command::Otherwise(body) => match self.condition.take() {
                 Some(false) => Ok(self.execute(body)),
@@ -364,13 +381,45 @@ impl Shell {
     fn set(&mut self, name: &str, words: &[String]) -> Result<()> {
         if name == "*" {
             self.args = words.to_vec();
-        } else if !env::set_value(name, &encode_words(words)) {
+        } else if self.bash && read_env(name).is_none() {
+            self.locals.insert(String::from(name), words.to_vec());
+        } else {
+            self.export(name, words)?;
+        }
+        Ok(())
+    }
+
+    fn export(&mut self, name: &str, words: &[String]) -> Result<()> {
+        if self.bash && !bash_name(name) {
+            return Err("invalid environment variable name");
+        }
+        if !env::set_value(name, &encode_words(words)) {
             return Err("cannot set environment variable");
+        }
+        self.locals.remove(name);
+        if self.bash && name == "PATH" {
+            let path = words.first().map_or("", String::as_str);
+            let entries: Vec<_> = path.split(':').map(String::from).collect();
+            if !env::set_value("path", &encode_words(&entries)) {
+                return Err("cannot synchronize path");
+            }
         }
         Ok(())
     }
 
     fn variable(&self, name: &str) -> Vec<String> {
+        if self.bash {
+            match name {
+                "@" => return self.args.clone(),
+                "#" => return vec![self.args.len().to_string()],
+                "?" => return vec![bash_status(&self.status).to_string()],
+                "$" => return vec![syscall::getpid().to_string()],
+                _ => {}
+            }
+            if let Some(value) = self.locals.get(name) {
+                return value.clone();
+            }
+        }
         match name {
             "*" => self.args.clone(),
             "0" => vec![self.zero.clone()],
@@ -388,8 +437,33 @@ impl Shell {
 
     fn expand(&mut self, word: &Word) -> Result<Vec<Value>> {
         match word {
-            Word::Literal(text, quoted) => Ok(vec![Value::new(text.clone(), *quoted)]),
+            Word::Literal(text, quoted) => {
+                if self.bash && !quoted {
+                    if let Some(suffix) = text.strip_prefix('~').filter(|suffix| suffix.is_empty() || suffix.starts_with('/')) {
+                        if let Some(home) = self.variable("HOME").first() {
+                            let home = if suffix.is_empty() { home } else { home.trim_end_matches('/') };
+                            return Ok(vec![Value::literal(home).concat(&Value::new(String::from(suffix), false))]);
+                        }
+                    }
+                }
+                Ok(vec![Value::new(text.clone(), *quoted)])
+            },
             Word::List(words) => self.expand_words(words),
+            Word::DoubleQuoted(parts) => {
+                if let [QuotePart::Text(start), QuotePart::Parameter(name), QuotePart::Text(end)] = parts.as_slice() {
+                    if start.is_empty() && name == "@" && end.is_empty() {
+                        return Ok(self.args.iter().cloned().map(|arg| Value::new(arg, true)).collect());
+                    }
+                }
+                let mut text = String::new();
+                for part in parts {
+                    match part {
+                        QuotePart::Text(literal) => text.push_str(literal),
+                        QuotePart::Parameter(name) => text.push_str(&self.variable(name).join(" ")),
+                    }
+                }
+                Ok(vec![Value::new(text, true)])
+            }
             Word::Variable(name, style, indices) => {
                 self.expand_variable(name, *style, indices.as_deref())
             }
@@ -405,6 +479,16 @@ impl Shell {
                 let right = self.expand(right)?;
                 let left = self.expand(left)?;
                 let count = left.len().max(right.len());
+                if self.bash {
+                    let concatenate = |values: Vec<Value>| {
+                        values.into_iter().reduce(|mut value, next| {
+                            value.text.push(' ');
+                            value.meta.push(false);
+                            value.concat(&next)
+                        }).unwrap_or_else(|| Value::new(String::new(), true))
+                    };
+                    return Ok(vec![concatenate(left).concat(&concatenate(right))]);
+                }
                 if left.is_empty() != right.is_empty() {
                     return Err("null list in concatenation");
                 }
@@ -484,10 +568,13 @@ impl Shell {
 
     fn restore_variable(&mut self, name: &str, old: Option<Vec<String>>) {
         if let Some(old) = old {
-            let _ = self.set(name, &old);
+            let _ = if self.bash && name != "*" { self.export(name, &old) } else { self.set(name, &old) };
         } else {
             let path = format!("/env/{name}\0");
             syscall::remove(path.as_ptr());
+            if self.bash && name == "PATH" {
+                syscall::remove(c"/env/path".as_ptr().cast());
+            }
         }
     }
 
@@ -502,16 +589,32 @@ impl Shell {
         let result = (|| {
             for (name, value) in pairs {
                 let name = self.variable_name(name)?;
-                let values = self.arguments(core::slice::from_ref(value))?;
-                if !persistent {
-                    restore.push((name.clone(), self.save_variable(&name)));
+                if self.bash && !bash_name(&name) {
+                    return Err("invalid environment variable name");
                 }
-                self.set(&name, &values)?;
+                let values = if self.bash {
+                    vec![self.match_subject(value)?]
+                } else {
+                    self.arguments(core::slice::from_ref(value))?
+                };
+                if !persistent {
+                    let previous = self.save_variable(&name);
+                    let local = self.locals.remove(&name);
+                    restore.push((name.clone(), previous, local));
+                }
+                if self.bash && !persistent {
+                    self.export(&name, &values)?;
+                } else {
+                    self.set(&name, &values)?;
+                }
             }
-            Ok(if persistent { self.status.clone() } else { self.execute(body) })
+            Ok(if persistent && !self.bash { self.status.clone() } else { self.execute(body) })
         })();
-        for (name, old) in restore.into_iter().rev() {
+        for (name, old, local) in restore.into_iter().rev() {
             self.restore_variable(&name, old);
+            if let Some(local) = local {
+                self.locals.insert(name, local);
+            }
         }
         result
     }
@@ -536,17 +639,19 @@ impl Shell {
             return Ok(status);
         }
         match program.as_str() {
-            "." => {
+            "." | "source" if program == "." || self.bash => {
                 let interactive = args.first().is_some_and(|arg| arg == "-i");
                 let args = &args[usize::from(interactive)..];
                 let script = args.first().ok_or("usage: . [-i] file [args]")?;
-                let fd = command_paths(script).into_iter().find_map(|candidate| {
+                let fd = self.command_paths(script).into_iter().find_map(|candidate| {
                     let path = c_string(candidate).ok()?;
                     let fd = syscall::open(path.as_ptr(), syscall::OREAD | syscall::OCEXEC);
                     (fd >= 0).then_some(fd)
                 }).ok_or("cannot read script")?;
-                let old_zero = core::mem::replace(&mut self.zero, script.clone());
-                let old = core::mem::replace(&mut self.args, args[1..].to_vec());
+                let old_zero = self.zero.clone();
+                let old = self.args.clone();
+                if !self.bash { self.zero = script.clone(); }
+                if !self.bash || args.len() > 1 { self.args = args[1..].to_vec(); }
                 let result = self.run_command_fd(fd, interactive);
                 syscall::close(fd);
                 self.args = old;
@@ -555,7 +660,7 @@ impl Shell {
             }
             "cd" => {
                 let candidates = match args {
-                    [] => vec![(self.variable("home").into_iter().next().ok_or("no home directory")?, false)],
+                    [] => vec![(self.variable(if self.bash { "HOME" } else { "home" }).into_iter().next().ok_or("no home directory")?, false)],
                     [directory] => search_paths(directory, self.variable("cdpath")),
                     _ => return Err("usage: cd [directory]"),
                 };
@@ -570,7 +675,38 @@ impl Shell {
                 }
                 Err("can't cd")
             }
-            "exit" => syscall::exits(&self.exit_status(args.first().unwrap_or(&self.status).clone())),
+            "exit" => {
+                self.terminate(args.first().unwrap_or(&self.status).clone())
+            }
+            "history" if self.bash => self.history_builtin(args),
+            ":" if self.bash => Ok(String::new()),
+            "[" | "test" if self.bash => {
+                let test_args = if program == "[" {
+                    let Some((close, rest)) = args.split_last() else { return Err("[: missing ]") };
+                    if close != "]" { return Err("[: missing ]"); }
+                    rest
+                } else {
+                    args
+                };
+                Ok(if cmd::test::bash(test_args) { String::new() } else { String::from("1") })
+            }
+            "export" if self.bash => {
+                for argument in args {
+                    let (name, value) = argument.split_once('=').map_or((argument.as_str(), None),
+                        |(name, value)| (name, Some(String::from(value))));
+                    let words = value.map_or_else(|| self.variable(name), |value| vec![value]);
+                    self.export(name, &words)?;
+                }
+                Ok(String::new())
+            }
+            "unset" if self.bash => {
+                for name in args {
+                    if !bash_name(name) { return Err("invalid environment variable name"); }
+                    self.locals.remove(name);
+                    self.restore_variable(name, None);
+                }
+                Ok(String::new())
+            }
             "shift" => {
                 let count = args.first().map_or(Ok(1), |value| value.parse::<usize>()).map_err(|_| "invalid shift count")?;
                 if count > self.args.len() {
@@ -628,18 +764,22 @@ impl Shell {
                 if syscall::rfork(flags) < 0 { Err("rfork failed") } else { Ok(String::new()) }
             }
             "eval" => self.evaluate(&args.join(" ")),
-            "exec" if !args.is_empty() => exec(args),
+            "exec" if !args.is_empty() => {
+                self.flush_history();
+                self.exec(args)
+            }
             "exec" => Ok(String::new()),
             "help" => {
-                help();
+                self.help();
                 Ok(String::new())
             }
             _ => {
                 let pid = spawn(0)?;
                 if pid == 0 {
-                    let result = exec(words);
+                    let result = self.exec(words);
                     let error = result.unwrap_err();
                     report(&format!("{program}: {error}"));
+                    if self.bash { syscall::exit(127); }
                     syscall::exits(error);
                 }
                 Ok(self.wait(pid))
@@ -661,9 +801,9 @@ impl Shell {
             if let Some(function) = function {
                 cmd::outln(&format!("fn {} {{{}}}", quote(name), function.source));
             } else if values.is_none() {
-                if BUILTINS.contains(&name.as_str()) {
+                if self.builtins().any(|builtin| builtin == name) {
                     cmd::outln(&format!("builtin {}", quote(name)));
-                } else if let Some(path) = command_paths(name).into_iter().find(|path| {
+                } else if let Some(path) = self.command_paths(name).into_iter().find(|path| {
                     let mut stat = [0; 320];
                     cmd::stat_text(path, &mut stat).and_then(|count| {
                         core::str::from_utf8(&stat[..count]).ok()?.trim_end().rsplit(' ').nth(2)?.parse::<u32>().ok()
@@ -920,7 +1060,7 @@ impl Shell {
 
     fn execute_input(&mut self, source: &[u8]) -> Result<Option<String>> {
         let source = core::str::from_utf8(source).map_err(|_| "invalid UTF-8 input")?;
-        match syntax::parse(source, self.condition.is_some()) {
+        match syntax::parse_shell(source, self.condition.is_some(), self.bash) {
             Ok(command) => {
                 if self.flag(b'r') {
                     syscall::write_all(2, format!("{command:?}\n").as_bytes());
@@ -953,6 +1093,172 @@ impl Shell {
         result
     }
 
+    fn exec(&self, words: &[String]) -> Result<String> {
+        if words.len() > 64 || words.iter().any(|word| word.len() > 254 || word.as_bytes().contains(&0)) {
+            return Err("arguments exceed exec limit");
+        }
+        let strings: Vec<_> = words.iter().map(|word| format!("{word}\0")).collect();
+        let mut pointers: Vec<_> = strings.iter().map(|word| word.as_ptr()).collect();
+        pointers.push(core::ptr::null());
+        for path in self.command_paths(&words[0]) {
+            if let Ok(path) = c_string(path) {
+                syscall::exec(path.as_ptr(), pointers.as_ptr());
+            }
+        }
+        Err("not found")
+    }
+
+    fn paths(&self) -> Vec<String> {
+        if self.bash {
+            return self.variable("PATH").first().map(|path| path.split(':').map(String::from).collect())
+                .unwrap_or_default();
+        }
+        read_env("path").unwrap_or_else(|| vec![String::from("."), String::from("/bin"), String::from("/rc/bin")])
+    }
+
+    fn command_paths(&self, program: &str) -> Vec<String> {
+        let paths = self.paths();
+        if self.bash && paths.is_empty() && !program.contains('/') && !program.starts_with('#') {
+            return Vec::new();
+        }
+        search_paths(program, paths).into_iter().map(|(candidate, _)| candidate).collect()
+    }
+
+    fn builtins(&self) -> impl Iterator<Item = &'static str> {
+        BUILTINS.iter().copied().chain(if self.bash { BASH_BUILTINS } else { &[] }.iter().copied())
+    }
+
+    fn help(&self) {
+        let builtins: Vec<_> = self.builtins().collect();
+        let mut commands = lineedit::command_names(&self.paths(), "");
+        commands.extend(self.functions.keys().cloned());
+        let commands: Vec<_> = commands.iter().map(String::as_str).collect();
+        cmd::out_str(&format!("builtins: {}\n\ncommands:\n", builtins.join(" ")));
+        for row in commands.chunks(6) {
+            cmd::out_str("  ");
+            cmd::outln(&row.join("  "));
+        }
+        cmd::outln("\nredirection: < > >>    pipelines: cmd | cmd    lists: cmd ; cmd");
+    }
+
+    fn bash_identity(&mut self) -> Result<()> {
+        let mut user = [0; 32];
+        let count = usize::try_from(syscall::getuser(&mut user)).map_err(|_| "cannot read login user")?;
+        let user = user.get(..count).and_then(|text| core::str::from_utf8(text).ok()).ok_or("invalid login user")?;
+        let account = cmd::passwd::lookup_name(user);
+        let home = account.as_ref().map_or("/", |account| account.home_str());
+        for (name, value) in [("HOME", home), ("USER", user), ("LOGNAME", user), ("SHELL", "/bin/bash")] {
+            if read_env(name).is_none() {
+                self.export(name, &[String::from(value)])?;
+            }
+        }
+        if read_env("PATH").is_none() {
+            self.export("PATH", &[String::from("/bin:/usr/bin:/usr/sbin:/rc/bin")])?;
+        }
+        Ok(())
+    }
+
+    fn bash_history_defaults(&mut self) -> Result<()> {
+        let home = self.variable("HOME");
+        if let Some(home) = home.first() {
+            if !home.is_empty() && self.variable("HISTFILE").is_empty() {
+                self.set("HISTFILE", &[format!("{}/.bash_history", home.trim_end_matches('/'))])?;
+            }
+        }
+        for name in ["HISTSIZE", "HISTFILESIZE"] {
+            if self.variable(name).is_empty() {
+                self.set(name, &[history::DEFAULT_SIZE.to_string()])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn history_limit(&self, name: &str) -> usize {
+        self.variable(name).first().and_then(|size| size.parse::<usize>().ok())
+            .unwrap_or(history::MAX_ENTRIES).min(history::MAX_ENTRIES)
+    }
+
+    fn history_file(&self) -> Option<String> {
+        self.variable("HISTFILE").into_iter().next()
+            .filter(|path| !path.is_empty() && path != "/dev/null")
+    }
+
+    fn flush_history(&mut self) {
+        if self.history_owner == Some(syscall::getpid()) {
+            if let Some(path) = self.history_file() {
+                let limit = self.history_limit("HISTFILESIZE");
+                if let Err(error) = self.history.save(&path, limit, false) {
+                    report(&format!("history: {path}: {error}"));
+                }
+            }
+        }
+    }
+
+    fn history_builtin(&mut self, args: &[String]) -> Result<String> {
+        self.history.trim(self.history_limit("HISTSIZE"));
+        match args {
+            [] => self.history.show(self.history.len()),
+            [option] if option == "-c" => self.history.clear(),
+            [count] if !count.starts_with('-') => {
+                self.history.show(count.parse().map_err(|_| "invalid history count")?);
+            }
+            [option] | [option, _] if matches!(option.as_str(), "-a" | "-r" | "-w") => {
+                let path = args.get(1).cloned().or_else(|| self.history_file());
+                if let Some(path) = path.filter(|path| !path.is_empty() && path != "/dev/null") {
+                    if option == "-r" {
+                        let limit = self.history_limit("HISTSIZE");
+                        self.history.read(&path, limit, false)?;
+                    } else {
+                        let limit = self.history_limit("HISTFILESIZE");
+                        self.history.save(&path, limit, option == "-w")?;
+                    }
+                }
+            }
+            _ => return Err("usage: history [n] | -c | -a|-r|-w [file]"),
+        }
+        Ok(String::new())
+    }
+
+    fn bash_profiles(&mut self, interactive: bool, login: bool) -> Result<()> {
+        if login {
+            self.source("/etc/profile", true)?;
+            let fd = cmd::open_read("/etc/profile.d");
+            if fd >= 0 {
+                let mut reader = cmd::DirReader::new(fd);
+                let mut fragments = BTreeSet::new();
+                while let Some((name, mode)) = reader.next_entry() {
+                    if mode & syscall::DMDIR == 0 && !name.starts_with(b".") {
+                        if let Ok(name) = core::str::from_utf8(name) {
+                            fragments.insert(String::from(name));
+                        }
+                    }
+                }
+                syscall::close(fd);
+                for name in fragments {
+                    self.source(&format!("/etc/profile.d/{name}"), false)?;
+                }
+            }
+        }
+        if let Some(home) = self.variable("HOME").first() {
+            if login {
+                for name in [".bash_profile", ".bash_login", ".profile"] {
+                    let path = format!("{home}/{name}");
+                    let fd = cmd::open_read(&path);
+                    if fd >= 0 {
+                        let result = self.run_fd(fd);
+                        syscall::close(fd);
+                        result?;
+                        break;
+                    }
+                }
+            }
+            if interactive {
+                self.source(&format!("{home}/.bashrc"), true)?;
+            }
+        }
+        Ok(())
+    }
+
     fn login(&mut self, startup: &str) -> Result<()> {
         let mut cputype = [0; 32];
         if let Some(count) = env::read_path("#ec/cputype", &mut cputype) {
@@ -976,16 +1282,32 @@ impl Shell {
             }
         }
         self.set("home", &[home])?;
-        self.source(startup, false)?;
-        if let Some(home) = self.variable("home").first() {
-            self.source(&format!("{home}/lib/profile"), true)?;
-        }
+        let bash = core::mem::replace(&mut self.bash, false);
+        let result = (|| {
+            self.source(startup, false)?;
+            if let Some(home) = self.variable("home").first() {
+                self.source(&format!("{home}/lib/profile"), true)?;
+            }
+            Ok(())
+        })();
+        self.bash = bash;
+        result?;
         self.status.clear();
         Ok(())
     }
 }
 
 use alloc::string::ToString;
+
+fn bash_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn bash_status(status: &str) -> i32 {
+    if succeeded(status) { 0 } else { status.parse::<i32>().map_or(1, |code| code & 255) }
+}
 
 fn report(error: &str) {
     syscall::write_all(2, format!("rc: {error}\n").as_bytes());
@@ -1084,26 +1406,6 @@ fn restore_descriptor(target: i64, original: i64) {
         syscall::dup2(original, target);
         syscall::close(original);
     }
-}
-
-fn exec(words: &[String]) -> Result<String> {
-    if words.len() > 64 || words.iter().any(|word| word.len() > 254 || word.as_bytes().contains(&0)) {
-        return Err("arguments exceed exec limit");
-    }
-    let strings: Vec<_> = words.iter().map(|word| format!("{word}\0")).collect();
-    let mut pointers: Vec<_> = strings.iter().map(|word| word.as_ptr()).collect();
-    pointers.push(core::ptr::null());
-    for path in command_paths(&words[0]) {
-        if let Ok(path) = c_string(path) {
-            syscall::exec(path.as_ptr(), pointers.as_ptr());
-        }
-    }
-    Err("not found")
-}
-
-fn command_paths(program: &str) -> Vec<String> {
-    let path = read_env("path").unwrap_or_else(|| vec![String::from("."), String::from("/bin")]);
-    search_paths(program, path).into_iter().map(|(candidate, _)| candidate).collect()
 }
 
 fn search_paths(name: &str, paths: Vec<String>) -> Vec<(String, bool)> {
@@ -1210,18 +1512,9 @@ fn glob(value: Value) -> Vec<String> {
     if paths.is_empty() { vec![value.text] } else { paths.sort_unstable(); paths }
 }
 
-fn help() {
-    cmd::out_str(&format!("builtins: {}\n\ncommands:\n", BUILTINS.join(" ")));
-    for row in COMMANDS.chunks(6) {
-        cmd::out_str("  ");
-        cmd::outln(&row.join("  "));
-    }
-    cmd::outln("\nredirection: < > >>    pipelines: cmd | cmd    lists: cmd ; cmd");
-}
-
-pub fn main(argc: usize, argv: *const *const u8) -> i32 {
+pub fn main(argc: usize, argv: *const *const u8, bash: bool) -> i32 {
     syscall::notify(Some(handle_note));
-    let mut shell = Shell::default();
+    let mut shell = Shell { bash, ..Shell::default() };
     let mut position = 1;
     let mut expression = None;
     let mut startup = None;
@@ -1230,6 +1523,11 @@ pub fn main(argc: usize, argv: *const *const u8) -> i32 {
         let _ = shell.set_flag(b'l', true);
     }
     while let Some(option) = cmd::arg(argc, argv, position) {
+        if bash && option == "--login" {
+            let _ = shell.set_flag(b'l', true);
+            position += 1;
+            continue;
+        }
         let Some(options) = option.strip_prefix('-').filter(|options| !options.is_empty()) else { break };
         position += 1;
         if options == "-" {
@@ -1271,8 +1569,9 @@ pub fn main(argc: usize, argv: *const *const u8) -> i32 {
         env::set_value("path", DEFAULT_PATH);
     }
     let script = if expression.is_none() { cmd::arg(argc, argv, position) } else { None };
-    shell.zero = String::from(script.unwrap_or(invocation));
-    shell.args = (position + usize::from(script.is_some())..argc)
+    let zero = if bash && expression.is_some() { cmd::arg(argc, argv, position) } else { script };
+    shell.zero = String::from(zero.unwrap_or(invocation));
+    shell.args = (position + usize::from(zero.is_some())..argc)
         .filter_map(|index| cmd::arg(argc, argv, index)).map(String::from).collect();
     if let Some(expression) = expression {
         let _ = shell.set("cflag", &[String::from(expression)]);
@@ -1291,7 +1590,17 @@ pub fn main(argc: usize, argv: *const *const u8) -> i32 {
     let mut stat = [0; 128];
     let terminal = usize::try_from(syscall::fstat(0, &mut stat)).ok()
         .and_then(|count| stat.get(..count)).and_then(cmd::stat_name) == Some(b"cons");
-    let interactive = !shell.flag(b'I') && (shell.flag(b'i') || terminal);
+    let interactive = !shell.flag(b'I')
+        && (shell.flag(b'i') || (terminal && (expression.is_none() && script.is_none() || !bash)));
+    if bash {
+        let startup = shell.bash_identity()
+            .and_then(|()| shell.bash_history_defaults())
+            .and_then(|()| shell.bash_profiles(interactive, login));
+        if let Err(error) = startup {
+            report(error);
+            return 1;
+        }
+    }
     let result = if let Some(expression) = expression {
         Some(shell.evaluate(expression))
     } else if let Some(script) = script {
@@ -1306,39 +1615,67 @@ pub fn main(argc: usize, argv: *const *const u8) -> i32 {
         if shell.flag(b's') && !status.is_empty() {
             syscall::write_all(2, format!("{status}\n").as_bytes());
         }
-        syscall::exits(&shell.exit_status(status));
+        let status = shell.exit_status(status);
+        if bash { return bash_status(&status); }
+        syscall::exits(&status);
     }
-    cmd::out_str("\nPlan 9 from Outer Space — Rust kernel\nrc (Rust) — type `help` for a list of commands\n\n");
+    if bash {
+        shell.history_owner = Some(syscall::getpid());
+        if let Some(path) = shell.history_file() {
+            if let Err(error) = shell.history.read(&path, shell.history_limit("HISTSIZE"), true) {
+                report(&format!("history: {path}: {error}"));
+            }
+        }
+    }
+    cmd::out_str(if bash { "\nPlan 9 Bash-compatible shell\n\n" } else { "\nPlan 9 from Outer Space — Rust kernel\nrc (Rust) — type `help` for a list of commands\n\n" });
     let mut line = [0; lineedit::MAX_LINE];
-    let mut history = lineedit::History::new();
     let mut source = String::new();
     loop {
         shell.dispatch_notes();
-        if let Some(prompt) = read_env("prompt").and_then(|values| values.get(usize::from(!source.is_empty())).cloned()) {
-            cmd::out_str(&prompt);
-        } else if source.is_empty() { lineedit::prompt(); } else { cmd::out_str("\t"); }
-        let count = match lineedit::edit_line(&mut line, &mut history) {
+        let limit = if bash { shell.history_limit("HISTSIZE") } else { 32 };
+        shell.history.trim(limit);
+        let prompt = read_env("prompt")
+            .and_then(|values| values.get(usize::from(!source.is_empty())).cloned())
+            .unwrap_or_else(|| {
+                if source.is_empty() {
+                    let home = shell.variable(if bash { "HOME" } else { "home" });
+                    lineedit::current_prompt(home.first().map_or("", String::as_str))
+                } else {
+                    String::from("\t")
+                }
+            });
+        cmd::out_str(&prompt);
+        let mut names: Vec<&str> = shell.builtins().collect();
+        names.extend(shell.functions.keys().map(String::as_str));
+        let paths = shell.paths();
+        let count = match lineedit::edit_line(&mut line, &shell.history, prompt.as_bytes(), &paths, &names, terminal) {
             lineedit::Edit::Line(count) => count,
-            lineedit::Edit::Eof => {
+            lineedit::Edit::Interrupt => {
                 source.clear();
-                syscall::sleep_ms(50);
+                if bash { shell.status = String::from("130"); }
                 continue;
             }
+            lineedit::Edit::Eof => shell.terminate(shell.status.clone()),
         };
         if count == 0 && source.is_empty() { continue; }
-        history.push(&line[..count]);
         let Ok(text) = core::str::from_utf8(&line[..count]) else { report("invalid UTF-8 input"); continue };
         if source.len() + text.len() >= SOURCE_LIMIT {
             report("input exceeds shell limit");
             source.clear();
             continue;
         }
+        let first_line = source.is_empty();
         source.push_str(text);
         source.push('\n');
         if shell.flag(b'v') {
             syscall::write_all(2, format!("{text}\n").as_bytes());
         }
-        match syntax::parse(&source, shell.condition.is_some()) {
+        let parsed = syntax::parse_shell(&source, shell.condition.is_some(), bash);
+        if !bash || (first_line && !matches!(parsed, Err(Error::Incomplete))) {
+            let control = if bash { shell.variable("HISTCONTROL") } else { Vec::new() };
+            shell.history.record(text, limit, control.first().map_or(if bash { "" } else { "ignoredups" }, String::as_str));
+        }
+        match parsed {
             Err(Error::Incomplete) => continue,
             Err(Error::Invalid(error)) => { report(error); shell.status = String::from(error); }
             Ok(command) => {

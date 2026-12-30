@@ -18,5 +18,5 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
     unsafe {
         ALLOCATOR.lock().init(core::ptr::addr_of_mut!(HEAP).cast(), 512 * 1024);
     }
-    cmd::syscall::exit(rc::main(argc as usize, argv as *const *const u8))
+    cmd::syscall::exit(rc::main(argc as usize, argv as *const *const u8, false))
 }
