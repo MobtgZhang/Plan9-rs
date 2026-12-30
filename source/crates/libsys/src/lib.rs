@@ -498,6 +498,16 @@ pub fn read(fd: i64, buf: *mut u8, len: usize) -> i64 {
     retry_io(|| unsafe { syscall3(SYS_READ, fd as u64, buf as u64, len as u64) })
 }
 
+/// Read from a pipe or network data channel, returning EAGAIN at the deadline.
+pub fn read_timeout(fd: i64, output: &mut [u8], ms: u64) -> i64 {
+    unsafe { syscall4(nr::READ_TIMEOUT, fd as u64, output.as_mut_ptr() as u64, output.len() as u64, ms) }
+}
+
+/// Write to a pipe or network data channel, returning progress or EAGAIN at the deadline.
+pub fn write_timeout(fd: i64, input: &[u8], ms: u64) -> i64 {
+    unsafe { syscall4(nr::WRITE_TIMEOUT, fd as u64, input.as_ptr() as u64, input.len() as u64, ms) }
+}
+
 pub fn pread(fd: i64, output: &mut [u8], offset: u64) -> i64 {
     retry_io(|| unsafe {
         syscall4(SYS_PREAD, fd as u64, output.as_mut_ptr() as u64, output.len() as u64, offset)
@@ -598,6 +608,10 @@ pub fn tsemacquire(count: &core::sync::atomic::AtomicI32, timeout_ms: u32) -> i6
 
 pub fn wait(pid: i32) -> i64 {
     unsafe { syscall1(SYS_WAIT, pid as u64) }
+}
+
+pub fn wait_nonblock(pid: i32) -> i64 {
+    unsafe { syscall1(nr::WAIT_NONBLOCK, pid as u64) }
 }
 
 pub fn wait_status(pid: i32, output: &mut [u8]) -> i64 {

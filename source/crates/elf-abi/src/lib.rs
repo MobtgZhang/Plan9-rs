@@ -169,7 +169,13 @@ pub mod nr {
     pub const THREADWAIT: usize = 86;
     /// rename - move an entry on the same filesystem without replacing an existing name
     pub const RENAME: usize = 87;
-    pub const NUM: usize = RENAME + 1;
+    /// Reap an exited child, or return EAGAIN while a matching child is live.
+    pub const WAIT_NONBLOCK: usize = 88;
+    /// Read from a pipe or network data channel with a deadline in milliseconds (arg3).
+    pub const READ_TIMEOUT: usize = 89;
+    /// Write to a pipe or network data channel with a deadline in milliseconds (arg3).
+    pub const WRITE_TIMEOUT: usize = 90;
+    pub const NUM: usize = WRITE_TIMEOUT + 1;
 }
 
 /// Plan 9 rfork ABI flags supported by this kernel.

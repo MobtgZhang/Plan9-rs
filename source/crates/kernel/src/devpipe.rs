@@ -245,20 +245,21 @@ pub(crate) struct PendingIo {
     size: usize,
     done: usize,
     write: bool,
+    deadline: Option<u64>,
     position: Option<u64>,
     buffer: Vec<u8>,
 }
 
 impl PendingIo {
     pub(crate) fn start(
-        channel: Box<dyn File>, address: u64, size: usize, write: bool,
+        channel: Box<dyn File>, address: u64, size: usize, write: bool, deadline: Option<u64>,
     ) -> syscall::Result<Result<Self, Box<dyn File>>> {
         let Some(end) = channel.io_device_chan().and_then(|chan| chan.aux)
             .and_then(|aux| aux.downcast::<OpenEnd>().ok()) else {
             return Ok(Err(channel));
         };
         let buffer = syscall::allocate_io_buffer(size.min(MAX_ATOMIC))?;
-        Ok(Ok(Self { channel, end, address, size, done: 0, write, position: None, buffer }))
+        Ok(Ok(Self { channel, end, address, size, done: 0, write, deadline, position: None, buffer }))
     }
 
     pub(crate) fn poll(&mut self, proc: &mut Proc) -> Option<syscall::Result<usize>> {
@@ -266,8 +267,19 @@ impl PendingIo {
     }
 
     fn progress(&mut self, proc: &mut Proc) -> syscall::Result<Option<usize>> {
-        if proc.has_pending_signals() {
-            return Err(SysError::Eintr);
+        let interruption = if proc.has_pending_signals() {
+            Some(SysError::Eintr)
+        } else if syscall::io_timed_out(self.deadline) {
+            Some(SysError::Eagain)
+        } else {
+            None
+        };
+        if let Some(error) = interruption {
+            // Retrying a timed write must only send the bytes still unqueued.
+            if self.deadline.is_some() && self.done != 0 {
+                return Ok(Some(self.done));
+            }
+            return Err(error);
         }
         if !self.write {
             return match self.channel.read(&mut self.buffer) {

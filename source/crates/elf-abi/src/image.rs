@@ -197,7 +197,7 @@ impl Format {
             }
         }
         let eager = load == Load::Library
-            || interpreter.as_ref().is_some_and(|path| &data[path.clone()] == dynamic::INTERPRETER);
+            || interpreter.as_ref().is_some_and(|path| dynamic::is_eager_interpreter(&data[path.clone()]));
         if eager && (tls || dynamic.is_none()) {
             return None;
         }

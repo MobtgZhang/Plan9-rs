@@ -62,6 +62,32 @@ pub struct RamNode {
 }
 
 impl RamNode {
+    fn new(
+        id: u64,
+        parent: u64,
+        name: String,
+        is_dir: bool,
+        perm: u32,
+        data: impl Into<Cow<'static, [u8]>>,
+        owner: &Caller,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            parent: Some(parent),
+            is_dir,
+            is_symlink: false,
+            perm,
+            uid: owner.uid,
+            gid: owner.gid,
+            atime: 0,
+            mtime: 0,
+            acl: Vec::new(),
+            data: data.into(),
+            mappings: 0,
+        }
+    }
+
     fn writable_data(&mut self, length: usize) -> Result<&mut Vec<u8>, DevError> {
         if let Cow::Borrowed(contents) = self.data {
             let mut owned = Vec::new();
@@ -88,6 +114,13 @@ impl RamNode {
         }
         Ok(())
     }
+}
+
+fn copy_name(name: &str) -> Result<String, DevError> {
+    let mut copy = String::new();
+    copy.try_reserve_exact(name.len()).map_err(|_| DevError::Enomem)?;
+    copy.push_str(name);
+    Ok(copy)
 }
 
 pub(crate) struct RootFileUpdate<'a> {
@@ -356,14 +389,25 @@ impl RootFsDev {
             positions[index] = position;
         }
         let root = Caller { uid: 0, gid: 0, groups: Vec::new() };
+        let mut live_next_id = self.next_id.lock();
+        let mut next_id = *live_next_id;
         let new_home = match home {
-            Some(home) => self.prepare_account_home(&nodes, home, &root)?,
+            Some(home) => Self::prepare_account_home(&nodes, home, &root, &mut next_id)?,
             None => Vec::new(),
         };
         if new_home.iter().any(|node| node.parent == Some(parent) && changes.iter().any(|change| change.name == node.name)) {
             return Err(DevError::Eexists);
         }
-        for (change, position) in changes.into_iter().zip(positions) {
+        let mut new_names = [const { None }; COUNT];
+        let mut new_files = 0;
+        for ((change, position), name) in changes.iter().zip(positions).zip(&mut new_names) {
+            if position.is_none() && change.replacement.is_some() {
+                *name = Some(copy_name(change.name)?);
+                new_files += 1;
+            }
+        }
+        nodes.try_reserve(new_home.len() + new_files).map_err(|_| DevError::Enomem)?;
+        for ((change, position), name) in changes.into_iter().zip(positions).zip(new_names) {
             let Some((data, perm)) = change.replacement else { continue };
             if let Some(position) = position {
                 let node = &mut nodes[position];
@@ -371,15 +415,22 @@ impl RootFsDev {
                 node.perm = 0o100000 | perm;
                 node.gid = 0;
                 node.acl.clear();
-            } else {
-                nodes.push(self.new_node(parent, change.name, false, 0o100000 | perm, data, &root));
+            } else if let Some(name) = name {
+                nodes.push(RamNode::new(next_id, parent, name, false, 0o100000 | perm, data, &root));
+                next_id += 1;
             }
         }
         nodes.extend(new_home);
+        *live_next_id = next_id;
         Ok(())
     }
 
-    fn prepare_account_home(&self, nodes: &[RamNode], home: AccountHome<'_>, root: &Caller) -> Result<Vec<RamNode>, DevError> {
+    fn prepare_account_home(
+        nodes: &[RamNode],
+        home: AccountHome<'_>,
+        root: &Caller,
+        next_id: &mut u64,
+    ) -> Result<Vec<RamNode>, DevError> {
         let mut components = home.path.split('/').filter(|part| !part.is_empty()).peekable();
         if !home.path.starts_with('/') || components.peek().is_none() {
             return Err(DevError::Einval);
@@ -405,41 +456,35 @@ impl RootFsDev {
                 parent = node.id;
                 continue;
             }
-            let node = self.new_node(parent, name, true, 0o40755, Vec::new(), if last { &owner } else { root });
+            additions.try_reserve(1).map_err(|_| DevError::Enomem)?;
+            let node = RamNode::new(
+                *next_id, parent, copy_name(name)?, true, 0o40755, Vec::new(),
+                if last { &owner } else { root },
+            );
+            *next_id += 1;
             parent = node.id;
             additions.push(node);
         }
         if home.initialize {
-            let lib = self.new_node(parent, "lib", true, 0o40755, Vec::new(), &owner);
-            let profile = self.new_node(
+            additions.try_reserve(2).map_err(|_| DevError::Enomem)?;
+            let lib = RamNode::new(*next_id, parent, copy_name("lib")?, true, 0o40755, Vec::new(), &owner);
+            let profile = RamNode::new(
+                *next_id + 1,
                 lib.id,
-                "profile",
+                copy_name("profile")?,
                 false,
                 0o100644,
-                b"path=(. /bin /usr/bin /usr/sbin)\n".to_vec(),
+                Cow::Borrowed(b"path=(. /bin /usr/bin /usr/sbin)\n".as_slice()),
                 &owner,
             );
+            *next_id += 2;
             additions.extend([lib, profile]);
         }
         Ok(additions)
     }
 
-    fn new_node(&self, parent: u64, name: &str, is_dir: bool, perm: u32, data: impl Into<Cow<'static, [u8]>>, owner: &Caller) -> RamNode {
-        RamNode {
-            id: self.new_id(),
-            name: name.to_string(),
-            parent: Some(parent),
-            is_dir,
-            is_symlink: false,
-            perm,
-            uid: owner.uid,
-            gid: owner.gid,
-            atime: 0,
-            mtime: 0,
-            acl: Vec::new(),
-            data: data.into(),
-            mappings: 0,
-        }
+    fn new_node(&self, parent: u64, name: String, is_dir: bool, perm: u32, data: impl Into<Cow<'static, [u8]>>, owner: &Caller) -> RamNode {
+        RamNode::new(self.new_id(), parent, name, is_dir, perm, data, owner)
     }
 
     /// Create every directory component of `path`.
@@ -486,7 +531,7 @@ impl RootFsDev {
             node.perm = bits | 0o100000;
             return node.id;
         }
-        let node = self.new_node(parent, name, false, bits | 0o100000, data, &who);
+        let node = self.new_node(parent, name.to_string(), false, bits | 0o100000, data, &who);
         let id = node.id;
         nodes.push(node);
         id
@@ -503,7 +548,7 @@ impl RootFsDev {
             }
             return node.id;
         }
-        let node = self.new_node(parent, name, true, bits | 0o40000, Vec::new(), &who);
+        let node = self.new_node(parent, name.to_string(), true, bits | 0o40000, Vec::new(), &who);
         let id = node.id;
         nodes.push(node);
         id
@@ -576,28 +621,31 @@ impl RootFsDev {
     pub fn set_acl(&self, id: u64, uid: u32, bits: u32) -> Result<(), DevError> {
         self.require_writable()?;
         let mut nodes = self.nodes.lock();
-        match nodes.iter_mut().find(|n| n.id == id) {
-            Some(n) => {
-                n.acl.retain(|e| e.uid != uid);
-                if bits & 0o7 != 0 {
-                    n.acl.push(AclEntry { uid, bits: bits & 0o7 });
-                }
-                Ok(())
-            }
-            None => Err(DevError::Enoent),
+        let node = nodes.iter_mut().find(|node| node.id == id).ok_or(DevError::Enoent)?;
+        let bits = bits & 0o7;
+        if bits != 0 && !node.acl.iter().any(|entry| entry.uid == uid) {
+            node.acl.try_reserve(1).map_err(|_| DevError::Enomem)?;
         }
+        node.acl.retain(|entry| entry.uid != uid);
+        if bits != 0 {
+            node.acl.push(AclEntry { uid, bits });
+        }
+        Ok(())
     }
 
-    /// Current ACL of a node.
-    pub fn acl_entries(&self, id: u64) -> Vec<AclEntry> {
-        Self::node(&self.nodes.lock(), id).map(|n| n.acl.clone()).unwrap_or_default()
+    /// Permissions explicitly granted to a user for this node.
+    pub fn acl_bits(&self, id: u64, uid: u32) -> u32 {
+        let nodes = self.nodes.lock();
+        Self::node(&nodes, id)
+            .and_then(|node| node.acl.iter().find(|entry| entry.uid == uid))
+            .map_or(0, |entry| entry.bits)
     }
 
-    fn dir_entry(&self, node: &RamNode) -> DirEntry {
+    fn dir_entry(&self, node: &RamNode) -> Result<DirEntry, DevError> {
         // Plan 9 marks directories with the CHDIR mode bit (0x40000000) so
         // `ls -l` can render the leading `d`.
         let mode = if node.is_dir { node.perm | 0x4000_0000 } else { node.perm };
-        DirEntry {
+        Ok(DirEntry {
             dev: devtype::ROOT,
             qid: crate::chan::Qid::new(node.id, 0, if node.is_symlink {
                 qidtype::LINK
@@ -610,10 +658,10 @@ impl RootFsDev {
             atime: node.atime,
             mtime: node.mtime,
             length: node.data.len() as u64,
-            name: node.name.as_bytes().to_vec(),
+            name: copy_name(&node.name)?.into_bytes(),
             uid: node.uid,
             gid: node.gid,
-        }
+        })
     }
 
     pub(crate) fn create_symlink(&self, parent_id: u64, name: &str, target: &[u8]) -> Result<(), DevError> {
@@ -633,7 +681,12 @@ impl RootFsDev {
         if nodes.iter().any(|node| node.parent == Some(parent_id) && node.name == name) {
             return Err(DevError::Eexists);
         }
-        let mut link = self.new_node(parent_id, name, false, 0o120777, target.to_vec(), &who);
+        let name = copy_name(name)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(target.len()).map_err(|_| DevError::Enomem)?;
+        data.extend_from_slice(target);
+        nodes.try_reserve(1).map_err(|_| DevError::Enomem)?;
+        let mut link = self.new_node(parent_id, name, false, 0o120777, data, &who);
         link.is_symlink = true;
         nodes.push(link);
         Ok(())
@@ -793,7 +846,10 @@ impl Dev for RootFsDev {
         // directory; strip it before storing the mode.
         let is_dir = perm & 0x8000_0000 != 0;
         let mode = (perm & 0x7FF) | 0o100000;
-        let child = self.new_node(node.id, name, is_dir, mode, Vec::new(), &who);
+        let parent = node.id;
+        let name = copy_name(name)?;
+        nodes.try_reserve(1).map_err(|_| DevError::Enomem)?;
+        let child = self.new_node(parent, name, is_dir, mode, Vec::new(), &who);
         ch.qid = crate::chan::Qid::new(child.id, 0, if is_dir { qidtype::DIR } else { qidtype::FILE });
         nodes.push(child);
         Ok(())
@@ -820,17 +876,19 @@ impl Dev for RootFsDev {
         // prototype renders the names as newline-separated text so that
         // `ls` and LIST can consume it directly.
         if node.is_dir {
-            let mut names: Vec<String> = nodes
-                .iter()
-                .filter(|n| n.parent == Some(node.id))
-                .map(|n| n.name.clone())
-                .collect();
+            let children = nodes.iter().filter(|n| n.parent == Some(node.id));
+            let mut names = Vec::new();
+            names.try_reserve_exact(children.clone().count()).map_err(|_| DevError::Enomem)?;
+            for child in children {
+                names.push(copy_name(&child.name)?);
+            }
             drop(nodes);
-            names.extend(crate::vfs::mount_children(ch));
-            names.sort();
+            crate::vfs::append_mount_children(ch, &mut names)?;
+            names.sort_unstable();
             names.dedup();
             let mut text = String::new();
             for name in names {
+                text.try_reserve(name.len() + 1).map_err(|_| DevError::Enomem)?;
                 text.push_str(&name);
                 text.push('\n');
             }
@@ -870,7 +928,7 @@ impl Dev for RootFsDev {
     fn stat(&mut self, ch: &mut Chan) -> Result<DirEntry, DevError> {
         let nodes = self.nodes.lock();
         let node = Self::node(&nodes, ch.qid.path).ok_or(DevError::Enoent)?;
-        Ok(self.dir_entry(node))
+        self.dir_entry(node)
     }
 
     fn truncate(&mut self, ch: &mut Chan) -> Result<(), DevError> {
@@ -933,6 +991,7 @@ impl Dev for RootFsDev {
             }
         }
 
+        let new_name = rename.then(|| copy_name(name)).transpose()?;
         let previous_length = node.data.len();
         drop(nodes);
         if length != previous_length {
@@ -942,8 +1001,8 @@ impl Dev for RootFsDev {
         let mut nodes = self.nodes.lock();
         let n = nodes.iter_mut().find(|node| node.id == ch.qid.path).ok_or(DevError::Enoent)?;
         n.resize_data(length)?;
-        if rename {
-            n.name = name.to_string();
+        if let Some(name) = new_name {
+            n.name = name;
         }
         // The mode field carries the type bits when it comes from `stat`;
         // keep only the low nine permission bits.
@@ -978,8 +1037,8 @@ impl Dev for RootFsDev {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cow, RootFsDev};
-    use crate::dev::Dev;
+    use super::{AccountHome, Cow, RootFileUpdate, RootFsDev};
+    use crate::{dev::{Dev, Error}, heap};
 
     #[test_case]
     fn boot_file_keeps_archive_bytes_until_written() {
@@ -1013,5 +1072,110 @@ mod tests {
         let mut target = [0; 32];
         let count = root.readlink(&mut link, &mut target).unwrap();
         assert_eq!(&target[..count], b"../target file");
+    }
+
+    #[test_case]
+    fn directory_mutations_fail_before_publishing_changes() {
+        let mut root = RootFsDev::new();
+        let node_count = {
+            let mut nodes = root.nodes.lock();
+            nodes.shrink_to_fit();
+            nodes.len()
+        };
+        let parent = root.attach(None).unwrap();
+        let next_id = *root.next_id.lock();
+        for allocation in 1..=2 {
+            let mut chan = parent.dup();
+            let result = heap::fail_allocation_on(allocation, || root.create(&mut chan, "file", 1, 0o600));
+            assert!(matches!(result, Err(Error::Enomem)));
+            assert_eq!(chan.qid.path, parent.qid.path);
+            assert_eq!(root.nodes.lock().len(), node_count);
+            assert_eq!(*root.next_id.lock(), next_id);
+        }
+        for allocation in 1..=3 {
+            let result = heap::fail_allocation_on(allocation, || root.create_symlink(0, "link", b"file"));
+            assert!(matches!(result, Err(Error::Enomem)));
+            assert_eq!(root.nodes.lock().len(), node_count);
+            assert_eq!(*root.next_id.lock(), next_id);
+        }
+        let mut file = parent.dup();
+        root.create(&mut file, "file", 1, 0o600).unwrap();
+        root.create_symlink(0, "link", b"file").unwrap();
+        let mut changes = root.stat(&mut file).unwrap();
+        changes.name = b"renamed".to_vec();
+        changes.length = 5;
+        for allocation in 1..=2 {
+            let result = heap::fail_allocation_on(allocation, || root.wstat(&mut file, &changes));
+            assert!(matches!(result, Err(Error::Enomem)));
+            let stat = root.stat(&mut file).unwrap();
+            assert_eq!(stat.name, b"file");
+            assert_eq!(stat.length, 0);
+        }
+        root.wstat(&mut file, &changes).unwrap();
+        let stat = root.stat(&mut file).unwrap();
+        assert_eq!(stat.name, b"renamed");
+        assert_eq!(stat.length, 5);
+    }
+
+    #[test_case]
+    fn acl_extension_fails_without_losing_grants() {
+        let root = RootFsDev::new();
+        root.set_acl(0, 10, 4).unwrap();
+        root.nodes.lock()[0].acl.shrink_to_fit();
+        let result = heap::fail_allocation_on(1, || root.set_acl(0, 20, 2));
+        assert!(matches!(result, Err(Error::Enomem)));
+        assert_eq!(root.acl_bits(0, 10), 4);
+        assert_eq!(root.acl_bits(0, 20), 0);
+        root.set_acl(0, 20, 2).unwrap();
+        assert_eq!(root.acl_bits(0, 20), 2);
+    }
+
+    #[test_case]
+    fn account_files_and_home_commit_together_after_allocation() {
+        let root = RootFsDev::new();
+        root.add_file("/etc/passwd", b"previous".to_vec());
+        let node_count = {
+            let mut nodes = root.nodes.lock();
+            nodes.shrink_to_fit();
+            nodes.len()
+        };
+        let next_id = *root.next_id.lock();
+        let update = || {
+            [
+                RootFileUpdate {
+                    name: "passwd",
+                    expected: Some(b"previous"),
+                    replacement: Some((b"updated".to_vec(), 0o644)),
+                },
+                RootFileUpdate {
+                    name: "shadow",
+                    expected: None,
+                    replacement: Some((b"new".to_vec(), 0o600)),
+                },
+            ]
+        };
+        let commit = |files| {
+            root.update_root_files_and_home(
+                "/etc",
+                files,
+                Some(AccountHome { path: "/p0-account-test/new", uid: 10, gid: 20, initialize: true }),
+            )
+        };
+        for allocation in 1..=7 {
+            let files = update();
+            let result = heap::fail_allocation_on(allocation, || commit(files));
+            assert!(matches!(result, Err(Error::Enomem)));
+            assert_eq!(root.read_file_data("/etc/passwd").unwrap(), b"previous");
+            assert!(root.lookup_path("/etc/shadow").is_none());
+            assert!(root.lookup_path("/p0-account-test").is_none());
+            assert_eq!(root.nodes.lock().len(), node_count);
+            assert_eq!(*root.next_id.lock(), next_id);
+        }
+        commit(update()).unwrap();
+        assert_eq!(root.read_file_data("/etc/passwd").unwrap(), b"updated");
+        assert_eq!(root.read_file_data("/etc/shadow").unwrap(), b"new");
+        let profile = root.lookup_path("/p0-account-test/new/lib/profile").unwrap();
+        assert_eq!(root.owner(profile), Some((10, 20)));
+        assert_eq!(*root.next_id.lock(), next_id + 5);
     }
 }

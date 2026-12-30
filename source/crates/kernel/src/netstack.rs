@@ -5,14 +5,14 @@ use alloc::{
     format,
     string::String,
     sync::{Arc, Weak},
-    vec,
     vec::Vec,
 };
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use plan9_common::sync::Spinlock;
 use smoltcp::{
-    iface::{Config, Interface, PollIngressSingleResult, Route, SocketHandle, SocketSet},
-    socket::{dhcpv4, dns, icmp, raw, tcp, udp},
+    iface::{Config, Interface, PollIngressSingleResult, Route, SocketHandle, SocketSet, SocketStorage},
+    socket::{dhcpv4, dns, icmp, raw, tcp, udp, AnySocket},
+    storage::{PacketBuffer, PacketMetadata},
     time::Instant,
     wire::{
         DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint,
@@ -23,6 +23,9 @@ use smoltcp::{
 use crate::{dev::Error, esp, netdrv::Link, netmux::Filter, rudp};
 
 const MAX_CONVERSATIONS: usize = 64;
+// A conversation uses at most one socket per interface. Leave room for
+// DHCP, a DNS query, and a traceroute reader alongside the conversations.
+const SOCKET_SLOTS: usize = MAX_CONVERSATIONS + 3;
 const MAX_USER_CONVERSATIONS: usize = 16;
 const TCP_BUFFER: usize = 8192;
 const PACKET_BUFFER: usize = 4096;
@@ -62,40 +65,46 @@ fn timestamp() -> Instant {
     Instant::from_millis(now() as i64)
 }
 
-pub fn init() {
+fn filled_vec<T: Clone>(count: usize, value: T) -> Result<Vec<T>, Error> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(count).map_err(|_| Error::Enomem)?;
+    values.resize(count, value);
+    Ok(values)
+}
+
+fn packet_buffer<H: Copy>() -> Result<PacketBuffer<'static, H>, Error> {
+    Ok(PacketBuffer::new(
+        filled_vec(PACKET_SLOTS, PacketMetadata::EMPTY)?,
+        filled_vec(PACKET_BUFFER, 0)?,
+    ))
+}
+
+fn socket_set(count: usize) -> Result<SocketSet<'static>, Error> {
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(count).map_err(|_| Error::Enomem)?;
+    slots.resize_with(count, || SocketStorage::EMPTY);
+    Ok(SocketSet::new(slots))
+}
+
+pub fn init() -> Result<(), Error> {
     #[cfg(target_arch = "x86_64")]
     plan9_arch::hal::timer::init_timer();
-    let ethernet = Link::ethernet().into_iter().map(|(mac, link)| {
-        let mut medium = Medium::new(HardwareAddress::Ethernet(EthernetAddress(mac)), link);
-        medium.dhcp = Some(medium.sockets.add(dhcpv4::Socket::new()));
-        medium
-    }).collect();
-    let mut local = Medium::new(HardwareAddress::Ip, Link::loopback());
+    let links = Link::ethernet();
+    let mut ethernet = Vec::new();
+    ethernet.try_reserve_exact(links.len()).map_err(|_| Error::Enomem)?;
+    for (mac, link) in links {
+        let mut medium = Medium::new(HardwareAddress::Ethernet(EthernetAddress(mac)), link)?;
+        medium.dhcp = Some(medium.insert_socket(dhcpv4::Socket::new())?);
+        ethernet.push(medium);
+    }
+    let mut local = Medium::new(HardwareAddress::Ip, Link::loopback())?;
     local.iface.update_ip_addrs(|addresses| {
         let _ = addresses.push(IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8));
         let _ = addresses.push(IpCidr::new(Ipv6Addr::LOCALHOST.into(), 128));
     });
-    *NETWORK.lock() = Some(Network {
-        ethernet,
-        local,
-        conversations: Vec::new(),
-        conversations_refused: 0,
-        socket_buffers_refused: 0,
-        packet_queues_refused: 0,
-        next_id: 0,
-        next_port: 49152 + (plan9_arch::hal::timer::counter() % 16384) as u16,
-        next_tcp_connect: 0,
-        stats: [Traffic::default(); 8],
-        next_spi: 256,
-        next_generation: (plan9_arch::hal::timer::counter() as u32).clamp(1, u32::MAX - 1),
-        forwarding: false,
-        forwarded: 0,
-        transit: VecDeque::new(),
-        transit_refused: 0,
-        transit_expired: 0,
-        last_forward_error: None,
-    });
+    *NETWORK.lock() = Some(Network::new(ethernet, local));
     poll();
+    Ok(())
 }
 
 pub fn poll() {
@@ -141,34 +150,43 @@ pub fn wait_io<T>(
 }
 
 pub fn resolve_dns(name: &str, query_type: DnsQueryType) -> Result<Vec<IpAddress>, Error> {
-    let configured = crate::netlookup::name_servers();
+    let configured = crate::netlookup::name_servers()?;
     let (interface, socket, query) = with_network(|network| {
-        let (interface, servers) = if configured.is_empty() {
+        let mut servers = Vec::new();
+        servers.try_reserve_exact(configured.len().max(3)).map_err(|_| Error::Enomem)?;
+        let interface = if configured.is_empty() {
             let index = network.ethernet.iter().position(|medium| medium.enabled && medium.dns.iter().any(Option::is_some))
                 .ok_or(Error::Enoent)?;
-            let servers = network.ethernet[index].dns.iter().flatten().copied().map(IpAddress::from).collect();
-            (nic_interface(index), servers)
+            servers.extend(network.ethernet[index].dns.iter().flatten().copied().map(IpAddress::from));
+            nic_interface(index)
         } else {
             let mut selected = None;
-            let mut servers = Vec::new();
             for address in configured.iter().copied().map(IpAddress::from) {
                 if let Some(interface) = network.select_interface(None, Some(address))? {
                     if *selected.get_or_insert(interface) == interface { servers.push(address); }
                 }
             }
-            (selected.ok_or(Error::Enoent)?, servers)
+            selected.ok_or(Error::Enoent)?
         };
         let medium = network.medium(interface)?;
-        let mut resolver = dns::Socket::new(&servers, vec![None]);
+        let mut queries = Vec::new();
+        queries.try_reserve_exact(1).map_err(|_| Error::Enomem)?;
+        queries.push(None);
+        let mut resolver = dns::Socket::new(&servers, queries);
         let query = resolver
             .start_query(medium.iface.context(), name, query_type)
             .map_err(|_| Error::Einval)?;
-        Ok((interface, medium.sockets.add(resolver), query))
+        Ok((interface, medium.insert_socket(resolver)?, query))
     })?;
     let result = wait(|network| {
         let medium = network.medium(interface)?;
         match medium.sockets.get_mut::<dns::Socket>(socket).get_query_result(query) {
-            Ok(addresses) => Ok(Some(addresses.into_iter().collect())),
+            Ok(addresses) => {
+                let mut output = Vec::new();
+                output.try_reserve_exact(addresses.len()).map_err(|_| Error::Enomem)?;
+                output.extend(addresses);
+                Ok(Some(output))
+            }
             Err(dns::GetQueryResultError::Pending) => Ok(None),
             Err(dns::GetQueryResultError::Failed) => Err(Error::Enoent),
         }
@@ -187,18 +205,19 @@ pub fn trace(destination: IpAddr, ttl: u8) -> Result<Option<(&'static str, IpAdd
     } else {
         (Protocol::Icmp, IpProtocol::Icmp, 8)
     };
-    let (binding, reader, probe, _reference) = with_network(|network| {
+    let (binding, reader, probe, _reference, local) = with_network(|network| {
         let (id, reference) = network.allocate(protocol)?;
         if !network.start(protocol, id, IpListenEndpoint::default(), Some(IpEndpoint::new(remote, 0)))? {
             return Err(Error::Enoent);
         }
         let binding = network.binding(protocol, id)?;
+        let local = binding.local.addr.ok_or(Error::Eio)?;
         let medium = network.medium(binding.interface)?;
-        let reader = medium.sockets.add(raw::Socket::new(
+        let reader = medium.insert_socket(raw::Socket::new(
             Some(remote.version()), Some(next_header),
-            raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; PACKET_SLOTS], vec![0; PACKET_BUFFER]),
+            packet_buffer()?,
             raw::PacketBuffer::new([], []),
-        ));
+        ))?;
         let sequence = (id as u16 ^ (now() as u16)).to_be_bytes();
         let mut probe = [0; 8];
         probe[0] = request;
@@ -210,9 +229,8 @@ pub fn trace(destination: IpAddr, ttl: u8) -> Result<Option<(&'static str, IpAdd
             medium.sockets.remove(reader);
             return Err(Error::Eio);
         }
-        Ok((binding, reader, probe, reference))
+        Ok((binding, reader, probe, reference, local))
     })?;
-    let local = binding.local.addr.ok_or(Error::Eio)?;
     let deadline = now().saturating_add(1_000);
     let result = loop {
         let received = with_network(|network| {
@@ -250,11 +268,11 @@ struct Medium {
 }
 
 impl Medium {
-    fn new(address: HardwareAddress, mut link: Link) -> Self {
-        Self {
+    fn new(address: HardwareAddress, mut link: Link) -> Result<Self, Error> {
+        Ok(Self {
             iface: Self::interface(address, &mut link),
-            sockets: SocketSet::new(Vec::new()),
-            raw_output: SocketSet::new(Vec::new()),
+            sockets: socket_set(SOCKET_SLOTS)?,
+            raw_output: socket_set(1)?,
             raw_sender: None,
             link,
             dhcp: None,
@@ -262,7 +280,7 @@ impl Medium {
             dns: [None; 3],
             enabled: true,
             claim: Weak::new(),
-        }
+        })
     }
 
     fn interface(address: HardwareAddress, link: &mut Link) -> Interface {
@@ -404,57 +422,58 @@ impl Medium {
     }
 
     fn send_raw(&mut self, bytes: &[u8]) -> Result<Option<usize>, Error> {
-        let handle = *self.raw_sender.get_or_insert_with(|| {
-            self.raw_output.add(raw::Socket::new(
-                None,
-                None,
-                raw::PacketBuffer::new(vec![], vec![]),
-                raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; PACKET_SLOTS], vec![0; PACKET_BUFFER]),
-            ))
-        });
+        let handle = match self.raw_sender {
+            Some(handle) => handle,
+            None => {
+                let sender = raw::Socket::new(
+                    None,
+                    None,
+                    raw::PacketBuffer::new([], []),
+                    packet_buffer()?,
+                );
+                let handle = self.raw_output.add(sender);
+                self.raw_sender = Some(handle);
+                handle
+            }
+        };
         let socket = self.raw_output.get_mut::<raw::Socket>(handle);
         if !socket.can_send() { return Ok(None); }
         socket.send_slice(bytes).map_err(|_| Error::Eio)?;
         Ok(Some(bytes.len()))
     }
 
-    fn add_socket(&mut self, protocol: Protocol) -> SocketHandle {
+    fn insert_socket(&mut self, socket: impl AnySocket<'static>) -> Result<SocketHandle, Error> {
+        if self.sockets.iter().count() == SOCKET_SLOTS {
+            return Err(Error::Enospace);
+        }
+        Ok(self.sockets.add(socket))
+    }
+
+    fn add_socket(&mut self, protocol: Protocol) -> Result<SocketHandle, Error> {
         match protocol {
-            Protocol::Tcp => self.sockets.add(tcp::Socket::new(
-                tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
-                tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+            Protocol::Tcp => self.insert_socket(tcp::Socket::new(
+                tcp::SocketBuffer::new(filled_vec(TCP_BUFFER, 0)?),
+                tcp::SocketBuffer::new(filled_vec(TCP_BUFFER, 0)?),
             )),
-            Protocol::Udp => self.sockets.add(udp::Socket::new(
-                udp::PacketBuffer::new(
-                    vec![udp::PacketMetadata::EMPTY; PACKET_SLOTS],
-                    vec![0; PACKET_BUFFER],
-                ),
-                udp::PacketBuffer::new(
-                    vec![udp::PacketMetadata::EMPTY; PACKET_SLOTS],
-                    vec![0; PACKET_BUFFER],
-                ),
+            Protocol::Udp => self.insert_socket(udp::Socket::new(
+                packet_buffer()?,
+                packet_buffer()?,
             )),
-            Protocol::Icmp | Protocol::Icmp6 => self.sockets.add(icmp::Socket::new(
-                icmp::PacketBuffer::new(
-                    vec![icmp::PacketMetadata::EMPTY; PACKET_SLOTS],
-                    vec![0; PACKET_BUFFER],
-                ),
-                icmp::PacketBuffer::new(
-                    vec![icmp::PacketMetadata::EMPTY; PACKET_SLOTS],
-                    vec![0; PACKET_BUFFER],
-                ),
+            Protocol::Icmp | Protocol::Icmp6 => self.insert_socket(icmp::Socket::new(
+                packet_buffer()?,
+                packet_buffer()?,
             )),
-            Protocol::Gre | Protocol::Rudp => self.sockets.add(raw::Socket::new(
+            Protocol::Gre | Protocol::Rudp => self.insert_socket(raw::Socket::new(
                 Some(IpVersion::Ipv4),
                 Some(if protocol == Protocol::Gre { GRE_PROTOCOL } else { rudp::PROTOCOL }),
-                raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; PACKET_SLOTS], vec![0; PACKET_BUFFER]),
-                raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; PACKET_SLOTS], vec![0; PACKET_BUFFER]),
+                packet_buffer()?,
+                packet_buffer()?,
             )),
-            Protocol::Esp => self.sockets.add(raw::Socket::new(
+            Protocol::Esp => self.insert_socket(raw::Socket::new(
                 None,
                 Some(esp::PROTOCOL),
-                raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; PACKET_SLOTS], vec![0; PACKET_BUFFER]),
-                raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; PACKET_SLOTS], vec![0; PACKET_BUFFER]),
+                packet_buffer()?,
+                packet_buffer()?,
             )),
             Protocol::Ipmux => unreachable!(),
         }
@@ -500,6 +519,7 @@ struct Binding {
     remote: Option<IpEndpoint>,
     announced: bool,
     udp_headers: bool,
+    tcp_accept_owner: Option<u32>,
 }
 
 struct Conversation {
@@ -620,6 +640,29 @@ enum TransitKind {
 }
 
 impl Network {
+    fn new(ethernet: Vec<Medium>, local: Medium) -> Self {
+        Self {
+            ethernet,
+            local,
+            conversations: Vec::new(),
+            conversations_refused: 0,
+            socket_buffers_refused: 0,
+            packet_queues_refused: 0,
+            next_id: 0,
+            next_port: 49152 + (plan9_arch::hal::timer::counter() % 16384) as u16,
+            next_tcp_connect: 0,
+            stats: [Traffic::default(); 8],
+            next_spi: 256,
+            next_generation: (plan9_arch::hal::timer::counter() as u32).clamp(1, u32::MAX - 1),
+            forwarding: false,
+            forwarded: 0,
+            transit: VecDeque::new(),
+            transit_refused: 0,
+            transit_expired: 0,
+            last_forward_error: None,
+        }
+    }
+
     fn poll(&mut self) {
         self.reap();
         let time = timestamp();
@@ -766,7 +809,10 @@ impl Network {
         let Some((interface, next_hop, IpAddress::Ipv4(source))) = self.transit_route(destination.into(), time) else { return; };
         let quote_len = (usize::from(packet.header_len()) + 8).min(usize::from(packet.total_len()));
         let repr = Ipv4Repr { src_addr: source, dst_addr: destination, next_header: IpProtocol::Icmp, payload_len: 8 + quote_len, hop_limit: 64 };
-        let mut bytes = vec![0; repr.buffer_len() + repr.payload_len];
+        let Ok(mut bytes) = filled_vec(repr.buffer_len() + repr.payload_len, 0) else {
+            self.transit_refused = self.transit_refused.saturating_add(1);
+            return;
+        };
         let mut response = Ipv4Packet::new_unchecked(bytes.as_mut_slice());
         repr.emit(&mut response, &smoltcp::phy::ChecksumCapabilities::default());
         let icmp = response.payload_mut();
@@ -812,7 +858,10 @@ impl Network {
             src_addr: source, dst_addr: destination, next_header: IpProtocol::Icmpv6,
             payload_len: 8 + quote.len(), hop_limit: 64,
         };
-        let mut bytes = vec![0; repr.buffer_len() + repr.payload_len];
+        let Ok(mut bytes) = filled_vec(repr.buffer_len() + repr.payload_len, 0) else {
+            self.transit_refused = self.transit_refused.saturating_add(1);
+            return;
+        };
         let mut response = Ipv6Packet::new_unchecked(bytes.as_mut_slice());
         repr.emit(&mut response);
         let icmp = response.payload_mut();
@@ -1117,7 +1166,10 @@ impl Network {
         })
     }
 
-    fn port_used(&self, protocol: Protocol, id: u32, interface: usize, local: IpListenEndpoint) -> bool {
+    fn port_used(
+        &self, protocol: Protocol, id: u32, interface: usize, local: IpListenEndpoint,
+        tcp_listener_owner: Option<u32>,
+    ) -> bool {
         self.conversations
             .iter()
             .filter(|conv| conv.protocol == protocol && conv.id != id)
@@ -1132,6 +1184,11 @@ impl Network {
                         && (binding.local.addr.is_none()
                             || local.addr.is_none()
                             || binding.local.addr == local.addr)
+                        // An accepted stream has its own remote endpoint. Permit the
+                        // service owner to replace the listener while it drains.
+                        && !tcp_listener_owner.is_some_and(|owner| {
+                            binding.tcp_accept_owner.is_some_and(|previous| owner == 0 || owner == previous)
+                        })
                 })
             })
     }
@@ -1143,7 +1200,7 @@ impl Network {
         }
         if local.addr.is_some() { self.select_interface(local.addr, None)?; }
         if self.conversations[index].binding.is_some() || self.conversations[index].reserved.is_some()
-            || (local.port != 0 && self.interface_ids().any(|interface| self.port_used(protocol, id, interface, local))) {
+            || (local.port != 0 && self.interface_ids().any(|interface| self.port_used(protocol, id, interface, local, None))) {
             return Err(Error::Eexists);
         }
         self.conversations[index].reserved = Some(local);
@@ -1218,8 +1275,10 @@ impl Network {
         }
         let mut additional = Vec::new();
         if remote.is_none() && local.addr.is_none() && matches!(protocol, Protocol::Tcp | Protocol::Udp | Protocol::Rudp) {
-            for candidate in self.interface_ids().collect::<Vec<_>>() {
-                if candidate != interface && self.medium(candidate).is_ok() {
+            for candidate in self.interface_ids() {
+                let enabled = nic_index(candidate).map_or(self.local.enabled, |nic| self.ethernet[nic].enabled);
+                if candidate != interface && enabled {
+                    additional.try_reserve(1).map_err(|_| Error::Enomem)?;
                     additional.push(candidate);
                 }
             }
@@ -1233,17 +1292,18 @@ impl Network {
                     self.next_port + 1
                 };
                 if !core::iter::once(interface).chain(additional.iter().copied())
-                    .any(|candidate| self.port_used(protocol, id, candidate, local)) {
+                    .any(|candidate| self.port_used(protocol, id, candidate, local, None)) {
                     break;
                 }
             }
         }
+        let owner = self.conversations[index].owner;
+        let tcp_listener_owner = (protocol == Protocol::Tcp && remote.is_none()).then_some(owner);
         if core::iter::once(interface).chain(additional.iter().copied())
-            .any(|candidate| self.port_used(protocol, id, candidate, local)) {
+            .any(|candidate| self.port_used(protocol, id, candidate, local, tcp_listener_owner)) {
             return Err(Error::Eexists);
         }
 
-        let owner = self.conversations[index].owner;
         self.require_socket_buffers(owner, protocol, 1 + additional.len())?;
         if protocol == Protocol::Rudp || (protocol == Protocol::Udp && remote.is_none()) {
             self.require_packet_queue(owner, protocol)?;
@@ -1251,7 +1311,7 @@ impl Network {
         let mut listeners: Vec<Binding> = Vec::new();
         listeners.try_reserve_exact(additional.len()).map_err(|_| Error::Enomem)?;
         let medium = self.medium(interface)?;
-        let handle = medium.add_socket(protocol);
+        let handle = medium.add_socket(protocol)?;
         let result = match (protocol, remote) {
             (Protocol::Tcp, Some(remote)) => medium
                 .sockets
@@ -1292,25 +1352,30 @@ impl Network {
             remote,
             announced: remote.is_none(),
             udp_headers: false,
+            tcp_accept_owner: None,
         };
-        for candidate in additional {
-            let medium = self.medium(candidate)?;
-            let handle = medium.add_socket(protocol);
-            let attached = if protocol == Protocol::Tcp {
-                medium.sockets.get_mut::<tcp::Socket>(handle).listen(local).is_ok()
-            } else if protocol == Protocol::Udp {
-                medium.sockets.get_mut::<udp::Socket>(handle).bind(local).is_ok()
-            } else {
-                true
-            };
-            if !attached {
-                medium.sockets.remove(handle);
-                for entry in listeners.into_iter().chain(core::iter::once(binding)) {
-                    self.medium(entry.interface)?.sockets.remove(entry.handle);
+        let attach_additional = (|| {
+            for candidate in additional {
+                let medium = self.medium(candidate)?;
+                let handle = medium.add_socket(protocol)?;
+                let attached = match protocol {
+                    Protocol::Tcp => medium.sockets.get_mut::<tcp::Socket>(handle).listen(local).is_ok(),
+                    Protocol::Udp => medium.sockets.get_mut::<udp::Socket>(handle).bind(local).is_ok(),
+                    _ => true,
+                };
+                if !attached {
+                    medium.sockets.remove(handle);
+                    return Err(Error::Eio);
                 }
-                return Err(Error::Eio);
+                listeners.push(Binding { interface: candidate, handle, ..binding });
             }
-            listeners.push(Binding { interface: candidate, handle, ..binding });
+            Ok(())
+        })();
+        if let Err(error) = attach_additional {
+            for entry in listeners.into_iter().chain(core::iter::once(binding)) {
+                self.medium(entry.interface)?.sockets.remove(entry.handle);
+            }
+            return Err(error);
         }
         self.conversations[index].binding = Some(binding);
         self.conversations[index].listeners = listeners;
@@ -1481,9 +1546,9 @@ impl Network {
         if !binding.announced {
             return Err(Error::Einval);
         }
-        let listeners = self.conversations[index].listeners.clone();
         let mut connection = None;
-        for (slot, listener) in core::iter::once(binding).chain(listeners).enumerate() {
+        for slot in 0..=self.conversations[index].listeners.len() {
+            let listener = if slot == 0 { binding } else { self.conversations[index].listeners[slot - 1] };
             let medium = self.medium(listener.interface)?;
             let socket = medium.sockets.get_mut::<tcp::Socket>(listener.handle);
             match socket.state() {
@@ -1501,9 +1566,8 @@ impl Network {
             return Ok(None);
         };
         self.require_socket_buffers(Self::current_owner(), Protocol::Tcp, 1)?;
-        let accepted = self.allocate(Protocol::Tcp)?;
         let medium = self.medium(binding.interface)?;
-        let listener = medium.add_socket(Protocol::Tcp);
+        let listener = medium.add_socket(Protocol::Tcp)?;
         if medium
             .sockets
             .get_mut::<tcp::Socket>(listener)
@@ -1513,7 +1577,15 @@ impl Network {
             medium.sockets.remove(listener);
             return Err(Error::Eio);
         }
+        let accepted = match self.allocate(Protocol::Tcp) {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                self.medium(binding.interface)?.sockets.remove(listener);
+                return Err(error);
+            }
+        };
         let replacement = Binding { handle: listener, ..binding };
+        let listener_owner = self.conversations[index].owner;
         if slot == 0 { self.conversations[index].binding = Some(replacement); }
         else { self.conversations[index].listeners[slot - 1] = replacement; }
         let child = self.index(Protocol::Tcp, accepted.0)?;
@@ -1524,6 +1596,7 @@ impl Network {
                 port: local.port,
             },
             announced: false,
+            tcp_accept_owner: Some(listener_owner),
             ..binding
         });
         Ok(Some(accepted))
@@ -1936,7 +2009,7 @@ impl Network {
             }
         };
         self.require_socket_buffers(self.conversations[index].owner, Protocol::Esp, 1)?;
-        let handle = self.medium(interface)?.add_socket(Protocol::Esp);
+        let handle = self.medium(interface)?.add_socket(Protocol::Esp)?;
         let conversation = &mut self.conversations[index];
         conversation.binding = Some(Binding {
             handle,
@@ -1945,6 +2018,7 @@ impl Network {
             remote: Some(IpEndpoint::new(peer, 0)),
             announced: false,
             udp_headers: false,
+            tcp_accept_owner: None,
         });
         conversation.esp = Some(esp::Association::new(local, peer, spi, incoming));
         Ok(Some(()))
@@ -2051,7 +2125,7 @@ impl Network {
         let (nic, medium) = self.ethernet.iter_mut().enumerate()
             .find(|(_, medium)| !medium.enabled && medium.claim.strong_count() == 0)
             .ok_or(Error::Enospace)?;
-        let reference = Arc::new(());
+        let reference = Arc::try_new(()).map_err(|_| Error::Enomem)?;
         medium.claim = Arc::downgrade(&reference);
         Ok((nic_interface(nic), reference))
     }
@@ -2127,15 +2201,14 @@ impl Network {
         }
         let medium = self.medium_even_disabled(interface).ok_or(Error::Enoent)?;
         if medium.enabled != enabled {
+            medium.link.port()?.clear_neighbors(None);
+            let dhcp = if enabled { Some(medium.insert_socket(dhcpv4::Socket::new())?) } else { None };
             let address = medium.iface.hardware_addr();
             medium.iface = Medium::interface(address, &mut medium.link);
-            medium.link.port()?.clear_neighbors(None);
-            medium.raw_output = SocketSet::new(Vec::new());
-            medium.raw_sender = None;
-            if let Some(handle) = medium.dhcp.take() { medium.sockets.remove(handle); }
+            if let Some(handle) = medium.raw_sender.take() { medium.raw_output.remove(handle); }
+            if let Some(handle) = core::mem::replace(&mut medium.dhcp, dhcp) { medium.sockets.remove(handle); }
             medium.lease = None;
             medium.dns.fill(None);
-            medium.dhcp = enabled.then(|| medium.sockets.add(dhcpv4::Socket::new()));
             medium.enabled = enabled;
             if !enabled {
                 self.transit.retain(|packet| nic_interface(packet.interface) != interface);
@@ -2169,7 +2242,13 @@ impl Network {
             return Err(Error::Eexists);
         }
         let medium = self.medium(interface)?;
-        if let Some(handle) = medium.dhcp.take() {
+        if address.is_none() {
+            if let Some(handle) = medium.dhcp {
+                *medium.sockets.get_mut::<dhcpv4::Socket>(handle) = dhcpv4::Socket::new();
+            } else {
+                medium.dhcp = Some(medium.insert_socket(dhcpv4::Socket::new())?);
+            }
+        } else if let Some(handle) = medium.dhcp.take() {
             medium.sockets.remove(handle);
         }
         medium.lease = None;
@@ -2181,9 +2260,6 @@ impl Network {
                 let _ = addresses.push(address);
             }
         });
-        if address.is_none() {
-            medium.dhcp = Some(medium.sockets.add(dhcpv4::Socket::new()));
-        }
         Ok(())
     }
 
@@ -2308,4 +2384,41 @@ fn take_generation(next: &mut u32) -> u32 {
     let generation = *next;
     *next = if generation == u32::MAX - 1 { 1 } else { generation + 1 };
     generation
+}
+
+#[cfg(test)]
+#[test_case]
+fn listen_allocation_failure_releases_all_interface_sockets() {
+    use crate::heap;
+
+    for (protocol, buffer_allocations) in [(Protocol::Tcp, 2), (Protocol::Udp, 4)] {
+        let medium = || Medium::new(HardwareAddress::Ip, Link::loopback()).unwrap();
+        let mut network = Network::new(alloc::vec![medium(), medium()], medium());
+        let (id, _reference) = network.allocate(protocol).unwrap();
+        let endpoint = IpListenEndpoint { addr: None, port: 12001 };
+        network.bind(protocol, id, endpoint).unwrap();
+        let index = network.index(protocol, id).unwrap();
+        let initial = heap::stats().live_bytes;
+
+        // One interface list, one binding list, and three pairs of socket buffers.
+        for allocation in 1..=(2 + 3 * buffer_allocations) {
+            let result = heap::fail_allocation_on(allocation, || {
+                network.start(protocol, id, IpListenEndpoint::default(), None)
+            });
+            assert!(matches!(result, Err(Error::Enomem)), "{protocol:?}, allocation {allocation}");
+            assert!(network.conversations[index].binding.is_none());
+            assert!(network.conversations[index].listeners.is_empty());
+            assert_eq!(network.conversations[index].reserved, Some(endpoint));
+            assert!(network.ethernet.iter().chain(core::iter::once(&network.local))
+                .all(|medium| medium.sockets.iter().next().is_none()));
+            assert_eq!(heap::stats().live_bytes, initial);
+        }
+
+        assert!(network.start(protocol, id, IpListenEndpoint::default(), None).unwrap());
+        assert_eq!(network.conversations[index].listeners.len(), 2);
+        assert!(network.ethernet.iter().chain(core::iter::once(&network.local))
+            .all(|medium| medium.sockets.iter().count() == 1));
+        network.hangup(protocol, id).unwrap();
+        assert_eq!(heap::stats().live_bytes, initial);
+    }
 }

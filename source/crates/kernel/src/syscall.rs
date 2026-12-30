@@ -393,6 +393,8 @@ impl SyscallTable {
         table[nr::CREATE] = Some(|nr, args| sys_internalcreate(&SyscallFrame { nr, args }));
         table[nr::READ] = Some(|nr, args| sys_internalread(&SyscallFrame { nr, args }));
         table[nr::WRITE] = Some(|nr, args| sys_internalwrite(&SyscallFrame { nr, args }));
+        table[nr::READ_TIMEOUT] = table[nr::READ];
+        table[nr::WRITE_TIMEOUT] = table[nr::WRITE];
         table[nr::PREAD] = table[nr::READ];
         table[nr::PWRITE] = table[nr::WRITE];
         table[nr::CLOSE] = Some(|nr, args| sys_internalclose(&SyscallFrame { nr, args }));
@@ -438,6 +440,7 @@ impl SyscallTable {
         table[nr::GETPID] = Some(|nr, args| sys_internalgetpid(&SyscallFrame { nr, args }));
         table[nr::WAIT] = Some(|nr, args| sys_internalwait(&SyscallFrame { nr, args }));
         table[nr::WAIT_STATUS] = table[nr::WAIT];
+        table[nr::WAIT_NONBLOCK] = table[nr::WAIT];
         table[nr::TIME] = Some(|nr, args| sys_internaltime(&SyscallFrame { nr, args }));
         table[nr::GETCWD] = Some(|nr, args| sys_internalgetcwd(&SyscallFrame { nr, args }));
         table[nr::GETUID] = Some(|nr, args| sys_internalgetuid(&SyscallFrame { nr, args }));
@@ -824,6 +827,9 @@ fn sys_internalwait(frame: &SyscallFrame) -> Result<usize> {
             && (child_pid == 0 || process_id(child) == child_pid)
     }) {
         return Err(Error::Enochild);
+    }
+    if frame.nr == nr::WAIT_NONBLOCK {
+        return Err(Error::Eagain);
     }
     if parent.has_pending_signals() {
         return Err(Error::Eintr);
@@ -1520,7 +1526,7 @@ impl PendingExec {
                         if let Some(image) = &elf {
                             if let Some(range) = &image.interpreter {
                                 let path = &data[range.clone()];
-                                if path == crate::userelf::dynamic::INTERPRETER {
+                                if crate::userelf::dynamic::is_eager_interpreter(path) {
                                     if data.len() > crate::userelf::dynamic::MAX_FILE_SIZE {
                                         return Err(Error::Ebadexec);
                                     }
@@ -1693,7 +1699,7 @@ fn install_exec(image: ExecImage, proc: &mut Proc) -> Result<()> {
     }
     layout.push(ProcSegment::try_new(SegType::Stack, stack.start, (stack.end - stack.start) as usize)?);
 
-    let mut remaining = proc.seg.len();
+    let mut retained = 0;
     for segment in proc.seg.iter().flatten().filter(|segment| keep_during_exec(segment)) {
         if (segment.base < stack.end && stack.start - PAGE_SIZE < segment.top)
             || segments.clone().any(|image| {
@@ -1703,10 +1709,17 @@ fn install_exec(image: ExecImage, proc: &mut Proc) -> Result<()> {
         {
             return Err(Error::Einval);
         }
-        remaining -= 1;
+        retained += 1;
     }
-    if remaining < layout.len() {
-        return Err(Error::Enomem);
+    let required = retained + layout.len();
+    if required > proc.seg.len() {
+        // Each ELF object can supply NSEG - 2 loads and split one load
+        // into as many as three regions at its RELRO boundaries.
+        const MAX_EXEC_SEGMENTS: usize = crate::proc::NSEG * (2 + crate::userelf::dynamic::MAX_LIBRARIES);
+        if !link_libraries || required > MAX_EXEC_SEGMENTS {
+            return Err(Error::Enomem);
+        }
+        proc.seg.try_reserve_exact(required - proc.seg.len()).map_err(|_| Error::Enomem)?;
     }
 
     let mut exec_args = Vec::new();
@@ -1750,19 +1763,20 @@ fn install_exec(image: ExecImage, proc: &mut Proc) -> Result<()> {
                 crate::init_loader::map_elf_segments(root, bytes, library).ok_or(Error::Enomem)?;
             }
         }
-        if link_libraries {
-            link_exec(root, &image, &data, &libraries)?;
-        }
+        let lifecycle = if link_libraries {
+            link_exec(root, &image, &data, &libraries)?
+        } else {
+            ExecLifecycle::default()
+        };
         let mut aux = [0; 16];
         aux[..4].copy_from_slice(&[6, PAGE_SIZE as usize, 9, image.entry as usize]);
-        let aux = if let Some(phdr) = image.program_headers {
+        let mut aux_len = 4;
+        if let Some(phdr) = image.program_headers {
             let base = interpreter.as_ref().map_or(0, |interp| interp.base as usize);
             aux[4..12].copy_from_slice(&[3, phdr.address as usize, 4, phdr.size, 5, phdr.count, 7, base]);
-            &aux[..14]
-        } else {
-            &aux[..6]
-        };
-        let stack_pointer = build_exec_stack(&args, &envp, aux, root, native_plan9, proc.pid)?;
+            aux_len = 12;
+        }
+        let stack_pointer = build_exec_stack(&args, &envp, &aux[..aux_len], &lifecycle, root, native_plan9, proc.pid)?;
         if unsafe { translate_user_paddr(root.as_u64(), entry) == 0
             || translate_user_paddr(root.as_u64(), stack_pointer) == 0 }
         {
@@ -1789,6 +1803,9 @@ fn install_exec(image: ExecImage, proc: &mut Proc) -> Result<()> {
         if !slot.as_ref().is_some_and(keep_during_exec) {
             *slot = None;
         }
+    }
+    if required > proc.seg.len() {
+        proc.seg.resize_with(required, || None);
     }
     proc.mmupdb = root;
     proc.thread_stack = None;
@@ -1828,16 +1845,28 @@ fn install_exec(image: ExecImage, proc: &mut Proc) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct ExecLifecycle {
+    init: Vec<usize>,
+    fini: Vec<usize>,
+}
+
 fn link_exec(root: plan9_common::types::PhysAddr, image: &crate::userelf::Image, data: &[u8],
-    libraries: &[(crate::userelf::Image, Vec<u8>)]) -> Result<()>
+    libraries: &[(crate::userelf::Image, Vec<u8>)]) -> Result<ExecLifecycle>
 {
-    use crate::userelf::dynamic::{relocate, Dynamic};
+    use crate::userelf::dynamic::{lifecycle, relocate, Dynamic, INIT_INTERPRETER, MAX_LIFECYCLE_FUNCTIONS};
 
     let mut objects = Vec::new();
     objects.try_reserve_exact(1 + libraries.len()).map_err(|_| Error::Enomem)?;
     objects.push(Dynamic::parse(image, data).ok_or(Error::Ebadexec)?);
     for (image, data) in libraries {
         objects.push(Dynamic::parse(image, data).ok_or(Error::Ebadexec)?);
+    }
+    let with_initializers = objects.iter().any(Dynamic::has_initializers);
+    let with_finalizers = objects.iter().any(Dynamic::has_finalizers);
+    let has_lifecycle = with_initializers || with_finalizers;
+    if has_lifecycle && !image.interpreter.as_ref().is_some_and(|path| &data[path.clone()] == INIT_INTERPRETER) {
+        return Err(Error::Ebadexec);
     }
     relocate(&objects, |address, bytes| {
         // The eager linker bounds each relocation to an originally writable
@@ -1849,7 +1878,31 @@ fn link_exec(root: plan9_common::types::PhysAddr, image: &crate::userelf::Image,
         let dst = crate::vm::boot_memory_virt(phys).as_u64() as *mut u8;
         unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
         Some(())
-    }).ok_or(Error::Ebadexec)
+    }).ok_or(Error::Ebadexec)?;
+    let mut functions = ExecLifecycle::default();
+    if with_initializers {
+        functions.init.try_reserve_exact(MAX_LIFECYCLE_FUNCTIONS).map_err(|_| Error::Enomem)?;
+    }
+    if with_finalizers {
+        functions.fini.try_reserve_exact(MAX_LIFECYCLE_FUNCTIONS).map_err(|_| Error::Enomem)?;
+    }
+    if has_lifecycle {
+        lifecycle(&objects, |address| {
+            let phys = unsafe { translate_user_paddr(root.as_u64(), address) };
+            if phys == 0 {
+                return None;
+            }
+            let slot = crate::vm::boot_memory_virt(phys).as_ptr::<usize>();
+            Some(unsafe { slot.read() } as u64)
+        }, |address| {
+            functions.init.push(usize::try_from(address).ok()?);
+            Some(())
+        }, |address| {
+            functions.fini.push(usize::try_from(address).ok()?);
+            Some(())
+        }).ok_or(Error::Ebadexec)?;
+    }
+    Ok(functions)
 }
 
 /// Copy argument vector from user space
@@ -1903,7 +1956,7 @@ pub(crate) fn exec_stack_range(_native_plan9: bool) -> core::ops::Range<u64> {
 }
 
 fn build_exec_stack(
-    args: &[Vec<u8>], envp: &[Vec<u8>], elf_auxiliary: &[usize], root: plan9_common::types::PhysAddr,
+    args: &[Vec<u8>], envp: &[Vec<u8>], elf_auxiliary: &[usize], lifecycle: &ExecLifecycle, root: plan9_common::types::PhysAddr,
     native_plan9: bool, pid: Pid,
 ) -> Result<u64> {
     let stack = exec_stack_range(native_plan9);
@@ -1920,7 +1973,15 @@ fn build_exec_stack(
     } else {
         (&[args, envp], elf_auxiliary, 0, core::mem::size_of::<usize>())
     };
-    let words = 1 + groups.iter().map(|group| group.len() + 1).sum::<usize>() + auxiliary.len();
+    let function_tables = [
+        (crate::userelf::dynamic::AT_PLAN9_INIT, lifecycle.init.as_slice()),
+        (crate::userelf::dynamic::AT_PLAN9_FINI, lifecycle.fini.as_slice()),
+    ];
+    let function_tables = function_tables.into_iter().filter(|(_, table)| !table.is_empty());
+    let function_words = function_tables.clone().map(|(_, table)| table.len() + 3).sum::<usize>();
+    let auxiliary_end = if native_plan9 { 0 } else { 2 };
+    let words = 1 + groups.iter().map(|group| group.len() + 1).sum::<usize>()
+        + auxiliary.len() + auxiliary_end + function_words;
     let strings = groups.iter().flat_map(|group| group.iter()).map(|value| value.len() + 1).sum::<usize>();
     let sp = (top.checked_sub(strings + words * word + tos_size).ok_or(Error::Enomem)?) & !15;
     if sp < base {
@@ -1954,6 +2015,15 @@ fn build_exec_stack(
     }
     for &value in auxiliary {
         store_word(&mut payload, &mut slot, value);
+    }
+    let mut function_slot = slot + (auxiliary_end + 2 * function_tables.clone().count()) * word;
+    for (tag, table) in function_tables {
+        store_word(&mut payload, &mut slot, tag);
+        store_word(&mut payload, &mut slot, sp + function_slot);
+        for &function in table {
+            store_word(&mut payload, &mut function_slot, function);
+        }
+        store_word(&mut payload, &mut function_slot, 0);
     }
     if native_plan9 {
         let tos_pid = payload.len() - 8;
@@ -2279,6 +2349,7 @@ fn sys_internalread(frame: &SyscallFrame) -> Result<usize> {
     let buf_ptr = frame.arg(1);
     let n = frame.arg(2) as usize;
     let proc = curproc_mut().ok_or(Error::Ebadfd)?;
+    let deadline = io_deadline(frame);
     let position = ((proc.native_plan9 || frame.nr == nr::PREAD) && frame.arg(3) != u64::MAX)
         .then(|| frame.arg(3));
 
@@ -2314,16 +2385,18 @@ fn sys_internalread(frame: &SyscallFrame) -> Result<usize> {
         return Ok(0);
     }
 
-    if let Some(target) = chan.io_device_chan().as_ref().and_then(crate::procfs::wait_target) {
+    if let Some(target) = chan.io_device_chan().filter(|_| deadline.is_none())
+        .as_ref().and_then(crate::procfs::wait_target)
+    {
         drop(chan);
         return read_proc_wait(target, buf_ptr, n);
     }
 
-    let chan = match crate::devpipe::PendingIo::start(chan, buf_ptr, n, false)? {
+    let chan = match crate::devpipe::PendingIo::start(chan, buf_ptr, n, false, deadline)? {
         Ok(pending) => return wait_pipe_io(proc, pending),
         Err(channel) => channel,
     };
-    let mut chan = match crate::devmnt::PendingIo::start(chan, buf_ptr, n, false, position) {
+    let mut chan = match crate::devmnt::PendingIo::start(chan, buf_ptr, n, false, position, deadline)? {
         Ok(pending) => return wait_mount_io(proc, pending),
         Err(channel) => channel,
     };
@@ -2371,6 +2444,7 @@ fn sys_internalwrite(frame: &SyscallFrame) -> Result<usize> {
     let buf_ptr = frame.arg(1);
     let n = frame.arg(2) as usize;
     let proc = curproc_mut().ok_or(Error::Ebadfd)?;
+    let deadline = io_deadline(frame);
     let position = ((proc.native_plan9 || frame.nr == nr::PWRITE) && frame.arg(3) != u64::MAX)
         .then(|| frame.arg(3));
 
@@ -2401,11 +2475,11 @@ fn sys_internalwrite(frame: &SyscallFrame) -> Result<usize> {
     if n == 0 {
         return Ok(0);
     }
-    let channel = match crate::devpipe::PendingIo::start(channel, buf_ptr, n, true)? {
+    let channel = match crate::devpipe::PendingIo::start(channel, buf_ptr, n, true, deadline)? {
         Ok(pending) => return wait_pipe_io(proc, pending),
         Err(channel) => channel,
     };
-    let mut channel = match crate::devmnt::PendingIo::start(channel, buf_ptr, n, true, position) {
+    let mut channel = match crate::devmnt::PendingIo::start(channel, buf_ptr, n, true, position, deadline)? {
         Ok(pending) => return wait_mount_io(proc, pending),
         Err(channel) => channel,
     };
@@ -2510,7 +2584,7 @@ fn seek_fd(fd: i32, offset: i64, whence: i32, result_address: Option<u64>) -> Re
     }
     let whence = u8::try_from(whence).map_err(|_| Error::Einval)?;
     if whence == 2 {
-        if let Some(pending) = crate::devmnt::PendingIo::seek_end(chan.as_ref(), offset, result_address) {
+        if let Some(pending) = crate::devmnt::PendingIo::seek_end(chan.as_ref(), offset, result_address)? {
             drop(chan);
             return wait_mount_io(proc, pending);
         }
@@ -2646,7 +2720,7 @@ fn stat_fd(fd: i32, output: StatOutput) -> Result<usize> {
     output.check_size()?;
     let with_name = proc.native_plan9;
     let record = if let Some(mut chan) = file.try_dev_chan().map_err(|_| Error::Enomem)? {
-        if let Some(pending) = crate::devmnt::PendingIo::stat(&chan, output, with_name) {
+        if let Some(pending) = crate::devmnt::PendingIo::stat(&chan, output, with_name)? {
             drop(chan);
             drop(file);
             let proc = curproc_mut().ok_or(Error::Eperm)?;
@@ -2857,12 +2931,14 @@ fn sys_internalfauth(frame: &SyscallFrame) -> Result<usize> {
     let file = crate::vfs::fd_channel(fd)?.ok_or(Error::Ebadfd)?;
     let proc = curproc().ok_or(Error::Eperm)?;
     let user = proc.uname.split(|byte| *byte == 0).next().unwrap_or_default();
+    let descriptor = crate::vfs::prepare_device_fd(proc, None)?;
     if let Some(stream) = crate::devmnt::mux_stream(file.as_ref()) {
-        let pending = crate::devmnt::PendingConnect::start(file, stream, crate::devmnt::ConnectOperation::Auth, user, &spec)?;
+        let operation = crate::devmnt::ConnectOperation::Auth(descriptor);
+        let pending = crate::devmnt::PendingConnect::start(file, stream, operation, user, &spec)?;
         return wait_mount_io(curproc_mut().ok_or(Error::Eperm)?, pending);
     }
     let auth = crate::devmnt::auth_fd(file, user, &spec)?;
-    Ok(crate::vfs::alloc_device_channel(proc, auth, false)? as usize)
+    Ok(descriptor.install(crate::vfs::DevChanAdapter::new(auth), false) as usize)
 }
 
 #[cfg(plan9_aout)]
@@ -3806,7 +3882,7 @@ fn sys_internalrendezvous(frame: &SyscallFrame) -> Result<usize> {
     let proc = curproc_mut().ok_or(Error::Eperm)?;
     let group = alloc::sync::Arc::clone(&proc.rgrp);
     let mut waiters = group.lock();
-    if let Some((pid, exchanged)) = waiters.remove(&tag) {
+    if let Some((pid, exchanged)) = waiters.remove(tag) {
         let partner = crate::proc::find_proc(pid).ok_or(Error::Ebadpid)?;
         partner.waiting_rendezvous = None;
         drop(waiters);
@@ -3816,7 +3892,7 @@ fn sys_internalrendezvous(frame: &SyscallFrame) -> Result<usize> {
     if proc.has_pending_signals() {
         return Ok(usize::MAX);
     }
-    waiters.insert(tag, (proc.pid, value));
+    waiters.insert(tag, proc.pid, value)?;
     proc.waiting_rendezvous = Some(tag);
     drop(waiters);
     block_user(proc, State::Rendez);
@@ -3899,6 +3975,15 @@ fn poll_user_deadlines() {
             }
         }
     }
+}
+
+fn io_deadline(frame: &SyscallFrame) -> Option<u64> {
+    matches!(frame.nr, nr::READ_TIMEOUT | nr::WRITE_TIMEOUT)
+        .then(|| plan9_arch::hal::timer::ms_since_boot().saturating_add(frame.arg(3)))
+}
+
+pub(crate) fn io_timed_out(deadline: Option<u64>) -> bool {
+    deadline.is_some_and(|deadline| plan9_arch::hal::timer::ms_since_boot() >= deadline)
 }
 
 fn wait_pipe_io(proc: &mut Proc, mut pending: crate::devpipe::PendingIo) -> Result<usize> {

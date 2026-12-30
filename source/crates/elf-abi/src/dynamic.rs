@@ -3,8 +3,17 @@
 use super::Image;
 
 pub const INTERPRETER: &[u8] = b"/lib/ld-plan9.so.1";
+/// This ABI requires an entry point that calls the SDK lifecycle hooks.
+pub const INIT_INTERPRETER: &[u8] = b"/lib/ld-plan9-init.so.1";
+pub const AT_PLAN9_INIT: usize = 0x6000;
+pub const AT_PLAN9_FINI: usize = 0x6001;
+pub const MAX_LIFECYCLE_FUNCTIONS: usize = 128;
 pub const MAX_LIBRARIES: usize = 4;
 pub const MAX_FILE_SIZE: usize = 8 * 1024 * 1024;
+
+pub fn is_eager_interpreter(path: &[u8]) -> bool {
+    path == INTERPRETER || path == INIT_INTERPRETER
+}
 
 const NULL: u64 = 0;
 const NEEDED: u64 = 1;
@@ -18,12 +27,20 @@ const RELASZ: u64 = 8;
 const RELAENT: u64 = 9;
 const STRSZ: u64 = 10;
 const SYMENT: u64 = 11;
+const INIT: u64 = 12;
+const FINI: u64 = 13;
 const SONAME: u64 = 14;
 const REL: u64 = 17;
 const RELSZ: u64 = 18;
 const RELENT: u64 = 19;
 const PLTREL: u64 = 20;
 const JMPREL: u64 = 23;
+const INIT_ARRAY: u64 = 25;
+const FINI_ARRAY: u64 = 26;
+const INIT_ARRAYSZ: u64 = 27;
+const FINI_ARRAYSZ: u64 = 28;
+const PREINIT_ARRAY: u64 = 32;
+const PREINIT_ARRAYSZ: u64 = 33;
 const GNU_HASH: u64 = 0x6fff_fef5;
 const VERSYM: u64 = 0x6fff_fff0;
 const VERDEF: u64 = 0x6fff_fffc;
@@ -80,13 +97,21 @@ impl<'a> Dynamic<'a> {
             versions: None };
         for (tag, value) in object.tags() {
             match tag {
-                // Constructors, search path overrides, text relocations, RELR,
-                // and ELF audit/filter objects need distinct runtime semantics.
-                12 | 13 | 15 | 16 | 22 | 25..=29 | 32..=37
+                // Search path overrides, text relocations, RELR, and ELF
+                // audit/filter objects need distinct runtime semantics.
+                15 | 16 | 22 | 29 | 34..=37
                 | 0x6fff_fefa..=0x6fff_feff | 0x7fff_fffd | 0x7fff_ffff => return None,
+                INIT | FINI | INIT_ARRAY | INIT_ARRAYSZ | FINI_ARRAY | FINI_ARRAYSZ
+                | PREINIT_ARRAY | PREINIT_ARRAYSZ
+                    if object.tags().filter(|&(other, _)| tag == other).count() != 1 => return None,
                 30 if value & !8 != 0 => return None, // DF_BIND_NOW
                 0x6fff_fffb if value & !0x0800_0001 != 0 => return None, // NOW | PIE
                 _ => {}
+            }
+        }
+        for (array, size) in [(INIT_ARRAY, INIT_ARRAYSZ), (FINI_ARRAY, FINI_ARRAYSZ), (PREINIT_ARRAY, PREINIT_ARRAYSZ)] {
+            if object.tag(array).is_some() != object.tag(size).is_some() {
+                return None;
             }
         }
         object.strings = object.bytes(object.tag(STRTAB)?, object.tag(STRSZ)?)?;
@@ -119,6 +144,40 @@ impl<'a> Dynamic<'a> {
 
     pub fn soname(&self) -> Option<&'a [u8]> {
         self.string(self.tag(SONAME)?)
+    }
+
+    pub fn has_initializers(&self) -> bool {
+        self.tags().any(|(tag, value)| {
+            matches!(tag, INIT | INIT_ARRAYSZ | PREINIT_ARRAYSZ) && value != 0
+        })
+    }
+
+    pub fn has_finalizers(&self) -> bool {
+        self.tags().any(|(tag, value)| matches!(tag, FINI | FINI_ARRAYSZ) && value != 0)
+    }
+
+    fn function_array(&self, tag: u64, size: u64, reverse: bool, mut read: impl FnMut(u64) -> Option<u64>,
+        mut emit: impl FnMut(u64) -> Option<()>) -> Option<()>
+    {
+        let (address, size) = match (self.tag(tag), self.tag(size)) {
+            (None, None) | (Some(_), Some(0)) => return Some(()),
+            (Some(address), Some(size)) => (address, size),
+            _ => return None,
+        };
+        let word = self.image.format.word_size() as u64;
+        if address % word != 0 || size % word != 0 || size / word > MAX_LIFECYCLE_FUNCTIONS as u64 {
+            return None;
+        }
+        self.bytes(address, size)?;
+        let address = address.checked_add(self.image.bias)?;
+        for offset in (0..size).step_by(word as usize) {
+            let offset = if reverse { size - word - offset } else { offset };
+            let entry = read(address.checked_add(offset)?)?;
+            if entry != 0 {
+                emit(entry)?;
+            }
+        }
+        Some(())
     }
 
     fn tags(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
@@ -460,6 +519,76 @@ impl<'a> Dynamic<'a> {
 pub fn relocate(objects: &[Dynamic<'_>], mut write: impl FnMut(u64, &[u8]) -> Option<()>) -> Option<()> {
     for object in objects {
         object.relocate(objects, &mut write)?;
+    }
+    Some(())
+}
+
+/// Read relocated lifecycle functions. Initialization starts with the main
+/// executable's preinit array, then visits dependencies before their callers.
+/// Finalization visits those objects in reverse order.
+pub fn lifecycle(objects: &[Dynamic<'_>], mut read: impl FnMut(u64) -> Option<u64>,
+    mut init: impl FnMut(u64) -> Option<()>, mut fini: impl FnMut(u64) -> Option<()>) -> Option<()>
+{
+    const OBJECTS: usize = MAX_LIBRARIES + 1;
+    fn visit(index: usize, objects: &[Dynamic<'_>], visited: &mut [bool; OBJECTS],
+        order: &mut [usize; OBJECTS], count: &mut usize) -> Option<()>
+    {
+        if core::mem::replace(&mut visited[index], true) {
+            return Some(());
+        }
+        let object = &objects[index];
+        for name in object.needed() {
+            let name = name?;
+            let dependency = objects.iter().enumerate().skip(1)
+                .find_map(|(index, object)| (object.soname() == Some(name)).then_some(index))?;
+            visit(dependency, objects, visited, order, count)?;
+        }
+        if index != 0 && object.tag(PREINIT_ARRAYSZ).unwrap_or(0) != 0 {
+            return None;
+        }
+        order[*count] = index;
+        *count += 1;
+        Some(())
+    }
+
+    if objects.is_empty() || objects.len() > OBJECTS {
+        return None;
+    }
+    let mut order = [0; OBJECTS];
+    let mut object_count = 0;
+    visit(0, objects, &mut [false; OBJECTS], &mut order, &mut object_count)?;
+    let order = &order[..object_count];
+
+    let valid_entry = |address, count: &mut usize| {
+        *count += 1;
+        (*count <= MAX_LIFECYCLE_FUNCTIONS && objects.iter().any(|object|
+            object.image.segments.iter().any(|segment| segment.executable && segment.memory.contains(&address))))
+            .then_some(())
+    };
+    let mut init_count = 0;
+    let mut emit_init = |address| {
+        valid_entry(address, &mut init_count)?;
+        init(address)
+    };
+    objects[0].function_array(PREINIT_ARRAY, PREINIT_ARRAYSZ, false, &mut read, &mut emit_init)?;
+    for &index in order {
+        let object = &objects[index];
+        if let Some(address) = object.tag(INIT).filter(|&address| address != 0) {
+            emit_init(address.checked_add(object.image.bias)?)?;
+        }
+        object.function_array(INIT_ARRAY, INIT_ARRAYSZ, false, &mut read, &mut emit_init)?;
+    }
+    let mut fini_count = 0;
+    let mut emit_fini = |address| {
+        valid_entry(address, &mut fini_count)?;
+        fini(address)
+    };
+    for &index in order.iter().rev() {
+        let object = &objects[index];
+        object.function_array(FINI_ARRAY, FINI_ARRAYSZ, true, &mut read, &mut emit_fini)?;
+        if let Some(address) = object.tag(FINI).filter(|&address| address != 0) {
+            emit_fini(address.checked_add(object.image.bias)?)?;
+        }
     }
     Some(())
 }

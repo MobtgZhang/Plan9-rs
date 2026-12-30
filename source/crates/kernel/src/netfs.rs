@@ -202,6 +202,7 @@ pub(crate) struct PendingNetwork {
     size: usize,
     buffer: alloc::vec::Vec<u8>,
     deadline: Option<u64>,
+    caller_deadline: Option<u64>,
     tcp_control: Option<TcpControl>,
     write: bool,
     positioned: bool,
@@ -220,6 +221,7 @@ impl PendingNetwork {
         size: usize,
         write: bool,
         positioned: bool,
+        caller_deadline: Option<u64>,
     ) -> core::result::Result<Self, alloc::boxed::Box<dyn crate::proc::Chan>> {
         let Some(device) = channel.io_device_chan() else {
             return Err(channel);
@@ -229,12 +231,15 @@ impl PendingNetwork {
         }
         let (protocol, id, tcp_control) = match decode(device.qid.path) {
             Some((protocol, id, Kind::Data)) => (protocol, id, None),
-            Some((Protocol::Tcp, id, Kind::Ctl)) if write => (Protocol::Tcp, id, Some(TcpControl::Command)),
+            Some((Protocol::Tcp, id, Kind::Ctl)) if write && caller_deadline.is_none() => {
+                (Protocol::Tcp, id, Some(TcpControl::Command))
+            }
             _ => return Err(channel),
         };
         let deadline = (protocol != Protocol::Tcp || tcp_control.is_some()).then(io_deadline);
         Ok(Self {
-            channel, protocol, id, address, size, buffer: alloc::vec::Vec::new(), deadline, tcp_control, write, positioned,
+            channel, protocol, id, address, size, buffer: alloc::vec::Vec::new(),
+            deadline, caller_deadline, tcp_control, write, positioned,
         })
     }
 
@@ -247,6 +252,9 @@ impl PendingNetwork {
             || (!self.write && self.channel.access_mode() == 1)
         {
             return Err(SysError::Ebadusefd);
+        }
+        if syscall::io_timed_out(self.caller_deadline) {
+            return Err(SysError::Eagain);
         }
         if self.tcp_control.is_some() {
             let Some(count) = self.poll_tcp_control(proc)? else { return Ok(None); };
@@ -387,6 +395,26 @@ fn lookup_response(channel: &Chan) -> Result<&spin::Mutex<String>, Error> {
     channel.aux.as_deref()
         .and_then(|state| state.downcast_ref::<spin::Mutex<String>>())
         .ok_or(Error::Ebadfd)
+}
+
+fn write_database(database: &mut String, offset: u64, text: &str) -> Result<(), Error> {
+    const LIMIT: usize = 4096;
+    if text.len() > LIMIT {
+        return Err(Error::Enospace);
+    }
+    if offset != 0 && offset != database.len() as u64 {
+        return Err(Error::Einval);
+    }
+    let end = offset as usize + text.len();
+    if end > LIMIT {
+        return Err(Error::Enospace);
+    }
+    database.try_reserve_exact(end.saturating_sub(database.len())).map_err(|_| Error::Enomem)?;
+    if offset == 0 {
+        database.clear();
+    }
+    database.push_str(text);
+    Ok(())
 }
 
 fn cidr(address: &str, mask: Option<&str>, canonical: bool) -> Result<IpCidr, Error> {
@@ -813,7 +841,8 @@ impl Dev for NetFs {
                 })?),
             }
         } else if matches!(path, DNS | CS | TRACE) {
-            channel.aux = Some(Arc::new(spin::Mutex::new(String::new())));
+            let response = Arc::try_new(spin::Mutex::new(String::new())).map_err(|_| Error::Enomem)?;
+            channel.aux = Some(response);
         }
         channel.mode = mode;
         Ok(())
@@ -916,7 +945,7 @@ impl Dev for NetFs {
         self.read(channel, buffer, offset)
     }
 
-    fn write(&mut self, channel: &mut Chan, buffer: &[u8], _offset: u64) -> Result<usize, Error> {
+    fn write(&mut self, channel: &mut Chan, buffer: &[u8], offset: u64) -> Result<usize, Error> {
         let path = channel.qid.path;
         if let Some((nic, tap, file)) = ether_path(path) {
             require_owner()?;
@@ -948,19 +977,7 @@ impl Dev for NetFs {
         }
         let command = core::str::from_utf8(buffer).map_err(|_| Error::Einval)?;
         if path == NDB {
-            if buffer.len() > 4096 {
-                return Err(Error::Enospace);
-            }
-            let mut database = netlookup::DATABASE.lock();
-            if _offset == 0 {
-                database.clear();
-            } else if _offset != database.len() as u64 {
-                return Err(Error::Einval);
-            }
-            if database.len() + command.len() > 4096 {
-                return Err(Error::Enospace);
-            }
-            database.push_str(command);
+            write_database(&mut netlookup::DATABASE.lock(), offset, command)?;
         } else if matches!(path, DNS | CS | TRACE) {
             let response = lookup_response(channel)?;
             response.lock().clear();
@@ -1080,4 +1097,37 @@ fn arp_mac(text: &str) -> Result<[u8; 6], Error> {
     }
     if mac == [0; 6] || mac[0] & 1 != 0 { return Err(Error::Einval); }
     Ok(mac)
+}
+
+#[cfg(test)]
+#[test_case]
+fn network_database_keeps_contents_on_allocation_failure() {
+    let mut database = String::from("sys=old");
+    let suffix = "\ndns=192.0.2.53";
+    for offset in [0, database.len() as u64] {
+        let result = crate::heap::fail_allocation_on(1, || write_database(&mut database, offset, suffix));
+        assert!(matches!(result, Err(Error::Enomem)));
+        assert_eq!(database, "sys=old");
+    }
+    assert!(matches!(write_database(&mut database, 1, suffix), Err(Error::Einval)));
+    write_database(&mut database, 7, suffix).unwrap();
+    assert_eq!(database, "sys=old\ndns=192.0.2.53");
+    write_database(&mut database, 0, "sys=new").unwrap();
+    assert_eq!(database, "sys=new");
+}
+
+#[cfg(test)]
+#[test_case]
+fn network_lookup_open_can_retry_after_allocation_failure() {
+    let mut dev = NetFs::new();
+    for path in [DNS, CS, TRACE] {
+        let mut channel = Chan::new(devtype::IP, qid(path, false), 0);
+        let result = crate::heap::fail_allocation_on(1, || dev.open(&mut channel, 2));
+        assert!(matches!(result, Err(Error::Enomem)));
+        assert!(channel.aux.is_none());
+        assert_eq!(channel.mode, 0);
+        dev.open(&mut channel, 2).unwrap();
+        assert_eq!(channel.mode, 2);
+        assert!(lookup_response(&channel).unwrap().lock().is_empty());
+    }
 }

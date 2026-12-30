@@ -12,6 +12,7 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
+#[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -896,12 +897,20 @@ fn namespace_root() -> Result<Chan, VfsError> {
     attach_device(root_device_index().ok_or(VfsError::Enoent)?, None, 0)
 }
 
-pub fn mount_children(parent: &Chan) -> Vec<String> {
+pub(crate) fn append_mount_children(parent: &Chan, names: &mut Vec<String>) -> Result<(), dev::Error> {
     let key = MountKey::of(parent);
-    MOUNTS.lock().iter()
+    let mounts = MOUNTS.lock();
+    let children = mounts.iter()
         .filter(|mount| mount.parent == Some(key) && mount.root.is_some())
-        .filter_map(|mount| core::str::from_utf8(file_name(&mount.path)?).ok().map(String::from))
-        .collect()
+        .filter_map(|mount| core::str::from_utf8(file_name(&mount.path)?).ok());
+    for name in children {
+        names.try_reserve(1).map_err(|_| dev::Error::Enomem)?;
+        let mut child = String::new();
+        child.try_reserve_exact(name.len()).map_err(|_| dev::Error::Enomem)?;
+        child.push_str(name);
+        names.push(child);
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -1040,7 +1049,7 @@ impl DevChanAdapter {
         }
     }
 
-    pub(crate) fn pending_names(&self, address: u64, size: usize) -> Option<crate::devmnt::PendingIo> {
+    pub(crate) fn pending_names(&self, address: u64, size: usize) -> Result<Option<crate::devmnt::PendingIo>, dev::Error> {
         crate::devmnt::PendingIo::list(&self.chan, address, size)
     }
 
@@ -1327,11 +1336,6 @@ fn fgrp() -> Option<&'static mut crate::proc::Fgrp> {
         .map(|b| b.as_mut())
 }
 
-pub(crate) fn alloc_device_channel(proc: &crate::proc::Proc, chan: Chan, close_on_exec: bool) -> crate::syscall::Result<i32> {
-    let file = Box::try_new(DevChanAdapter::new(chan)).map_err(|_| crate::syscall::Error::Enomem)?;
-    alloc_channel(proc, file, close_on_exec)
-}
-
 pub(crate) fn fd_channel(fd: i32) -> crate::proc::Result<Option<Box<dyn crate::proc::Chan>>> {
     fgrp().map(|group| group.get_channel(fd)).transpose().map(Option::flatten)
 }
@@ -1576,7 +1580,7 @@ impl PendingPath {
                     self.opening = Some(DirectoryOpens::new(chan, 0, mounts, false)?);
                 }
                 PathOperation::Stat(output) => {
-                    self.io = crate::devmnt::PendingIo::stat(&chan, *output, true);
+                    self.io = crate::devmnt::PendingIo::stat(&chan, *output, true)?;
                     if self.io.is_none() {
                         let result = crate::devmnt::stat_record(&mut chan, true);
                         let _ = dev::dev_close(&mut chan);
@@ -1658,8 +1662,7 @@ fn root_acl(proc: &crate::proc::Proc, mut chan: Chan, uid: u32, bits: u32, query
     let root = devs_mut().get_mut(chan.dev).and_then(|device| device.as_any_mut())
         .and_then(|device| device.downcast_mut::<crate::rootfs::RootFsDev>()).ok_or(Error::Enoent)?;
     if query {
-        return Ok(root.acl_entries(entry.qid.path).iter().find(|entry| entry.uid == uid)
-            .map_or(0, |entry| entry.bits as usize));
+        return Ok(root.acl_bits(entry.qid.path, uid) as usize);
     }
     root.set_acl(entry.qid.path, uid, bits)?;
     Ok(0)
@@ -1782,7 +1785,7 @@ fn install_open_channel(proc: &crate::proc::Proc, chan: Box<dyn crate::proc::Cha
     }
 }
 
-fn prepare_device_fd(proc: &crate::proc::Proc, destination: Option<i32>) -> crate::syscall::Result<crate::proc::PreparedDeviceFd> {
+pub(crate) fn prepare_device_fd(proc: &crate::proc::Proc, destination: Option<i32>) -> crate::syscall::Result<crate::proc::PreparedDeviceFd> {
     use crate::{proc::Error as ProcError, syscall::Error};
     let group = proc.fgrp.as_deref().ok_or(Error::Ebadfd)?;
     group.prepare_device_fd(destination).map_err(|error| match error {
@@ -1894,16 +1897,25 @@ impl ListNames {
             } else if let Some(mut directory) = self.directories.next() {
                 let remaining = size - self.copied;
                 let destination = address + self.copied as u64;
-                self.pending = directory.pending_names(destination, remaining);
-                if self.pending.is_none() {
-                    let mut output = Vec::new();
-                    output.try_reserve_exact(remaining).map_err(|_| VfsError::Enomem)?;
-                    output.resize(remaining, 0);
-                    let result = directory.read_names(&mut output);
-                    crate::proc::Chan::close(&mut directory);
-                    let count = result?;
-                    crate::syscall::put_user_bytes(proc, destination, &output[..count])?;
-                    self.copied += count;
+                match directory.pending_names(destination, remaining) {
+                    Ok(Some(pending)) => self.pending = Some(pending),
+                    Err(error) => {
+                        crate::proc::Chan::close(&mut directory);
+                        return Err(error.into());
+                    }
+                    Ok(None) => {
+                        let mut output = Vec::new();
+                        if output.try_reserve_exact(remaining).is_err() {
+                            crate::proc::Chan::close(&mut directory);
+                            return Err(crate::syscall::Error::Enomem);
+                        }
+                        output.resize(remaining, 0);
+                        let result = directory.read_names(&mut output);
+                        crate::proc::Chan::close(&mut directory);
+                        let count = result?;
+                        crate::syscall::put_user_bytes(proc, destination, &output[..count])?;
+                        self.copied += count;
+                    }
                 }
             } else {
                 break;
@@ -2005,11 +2017,14 @@ impl PendingUnionRead {
             let mut cursor = self.cursor.lock();
             let index = cursor.index;
             let Some(directory) = cursor.directories.get_mut(index) else { return Ok(Some(0)) };
-            if let Ok(pending) = crate::devmnt::PendingData::start(directory.dup(), self.address, self.size, false, None) {
+            if let Ok(pending) = crate::devmnt::PendingData::start(directory.try_dup()?, self.address, self.size, false, None) {
                 self.active = Some(pending);
                 continue;
             }
-            let mut output = vec![0; self.size.min(u16::MAX as usize + 2)];
+            let capacity = self.size.min(u16::MAX as usize + 2);
+            let mut output = Vec::new();
+            output.try_reserve_exact(capacity).map_err(|_| Error::Enomem)?;
+            output.resize(capacity, 0);
             let count = directory.read_directory(&mut output, true)?;
             if count != 0 {
                 cursor.offset += count as u64;

@@ -787,6 +787,16 @@ impl Scheduler {
     ) -> crate::syscall::Result<Pid> {
         use crate::syscall::Error;
 
+        #[cfg(feature = "init-recovery-heap-fault")]
+        {
+            let parent = self.procs.get_mut_by_id(parent).ok_or(Error::Ebadpid)?;
+            if core::mem::take(&mut parent.inject_first_fork_fault) {
+                let result = crate::heap::fail_allocation_on(1, || Proc::try_boxed(Some(parent)));
+                assert!(matches!(result, Err(crate::proc::Error::Enomem)));
+                crate::serial::put_bytes(b"[init] injected recovery fork heap failure\n");
+                return Err(Error::Enomem);
+            }
+        }
         let p = self.procs.get_by_id(parent).ok_or(Error::Ebadpid)?;
         let mut proc = Proc::try_boxed(Some(p))?;
         proc.wtime = plan9_arch::hal::timer::ms_since_boot();

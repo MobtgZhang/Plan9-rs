@@ -54,9 +54,12 @@ fn local_addresses(name: &str, ipv6: bool) -> Vec<IpAddr> {
     addresses
 }
 
-pub fn name_servers() -> Vec<IpAddr> {
-    tuples(&DATABASE.lock()).filter(|(key, _)| *key == "dns")
-        .filter_map(|(_, value)| value.parse().ok()).take(4).collect()
+pub fn name_servers() -> Result<Vec<IpAddr>, Error> {
+    let mut servers = Vec::new();
+    servers.try_reserve_exact(4).map_err(|_| Error::Enomem)?;
+    servers.extend(tuples(&DATABASE.lock()).filter(|(key, _)| *key == "dns")
+        .filter_map(|(_, value)| value.parse::<IpAddr>().ok()).take(4));
+    Ok(servers)
 }
 
 fn resolve(host: &str, ipv6: bool) -> Result<Vec<IpAddr>, Error> {

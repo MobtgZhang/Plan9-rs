@@ -9,7 +9,6 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use alloc::vec;
@@ -21,7 +20,7 @@ use crate::user_regs::{UserRegs, Note, Timer};
 // Constants
 // ============================================================================
 
-/// Maximum segments per process
+/// Segment slots in a new process before loading shared ELF objects.
 pub const NSEG: usize = 11;
 
 /// Maximum file descriptors per process
@@ -209,12 +208,12 @@ impl ProcSegment {
 
 impl Proc {
     pub(crate) fn try_new_rendezvous_group() -> Result<RendezvousGroup> {
-        Arc::try_new(Spinlock::new(BTreeMap::new())).map_err(|_| Error::Enomem)
+        Arc::try_new(Spinlock::new(RendezvousWaiters::default())).map_err(|_| Error::Enomem)
     }
 
     pub(crate) fn cancel_rendezvous(&mut self) -> bool {
         if let Some(tag) = self.waiting_rendezvous.take() {
-            self.rgrp.lock().remove(&tag);
+            self.rgrp.lock().remove(tag);
             return true;
         }
         false
@@ -1315,7 +1314,36 @@ impl Egrp {
 // Rendezvous Group (Rgrp)
 // ============================================================================
 
-pub(crate) type RendezvousGroup = Arc<Spinlock<BTreeMap<usize, (Pid, usize)>>>;
+pub(crate) type RendezvousGroup = Arc<Spinlock<RendezvousWaiters>>;
+
+#[derive(Default)]
+pub(crate) struct RendezvousWaiters(Vec<(usize, Pid, usize)>);
+
+impl RendezvousWaiters {
+    pub(crate) fn remove(&mut self, tag: usize) -> Option<(Pid, usize)> {
+        let index = self.0.iter().position(|entry| entry.0 == tag)?;
+        let (_, pid, value) = self.0.swap_remove(index);
+        Some((pid, value))
+    }
+
+    pub(crate) fn insert(&mut self, tag: usize, pid: Pid, value: usize) -> Result<()> {
+        self.0.try_reserve(1).map_err(|_| Error::Enomem)?;
+        self.0.push((tag, pid, value));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test_case]
+fn rendezvous_allocation_failure_leaves_no_waiter() {
+    let mut waiters = RendezvousWaiters::default();
+    let result = crate::heap::fail_allocation_on(1, || waiters.insert(7, 13, 19));
+    assert!(matches!(result, Err(Error::Enomem)));
+    assert_eq!(waiters.remove(7), None);
+    waiters.insert(7, 13, 19).unwrap();
+    assert_eq!(waiters.remove(7), Some((13, 19)));
+    assert_eq!(waiters.remove(7), None);
+}
 
 // ============================================================================
 // Wait Message
@@ -1479,7 +1507,7 @@ pub struct Proc {
     /// Kernel stack size
     pub kstack_size: usize,
     /// Memory segments (T, D, B, S).  A Vec keeps the Proc struct small:
-    /// the ten option slots themselves are only 8 bytes each, and the
+    /// the option slots themselves are only 8 bytes each, and the
     /// ~4 KiB ProcSegment payload lives on the heap only when a segment
     /// actually exists.  A fixed `[Option<ProcSegment>; NSEG]` would make
     /// every Proc ~42 KiB and force huge stack copies during fork.
@@ -1504,6 +1532,8 @@ pub struct Proc {
     pub waitq: Option<Box<Waitq>>,
     /// Entry this process can transfer to its parent when exiting.
     pub(crate) exit_wait: Option<Box<Waitq>>,
+    #[cfg(feature = "init-recovery-heap-fault")]
+    pub(crate) inject_first_fork_fault: bool,
     /// Child pid this process is currently blocked waiting for
     pub waiting_child: Option<(Pid, Option<(u64, usize)>)>,
     pub(crate) awaiting_message: Option<crate::syscall::AwaitOutput>,
@@ -1669,9 +1699,10 @@ impl Proc {
     }
 
     fn try_new(parent: Option<&Self>) -> Result<Self> {
+        let segments = parent.map_or(NSEG, |parent| parent.seg.len());
         let mut seg = Vec::new();
-        seg.try_reserve_exact(NSEG).map_err(|_| Error::Enomem)?;
-        seg.resize_with(NSEG, || None);
+        seg.try_reserve_exact(segments).map_err(|_| Error::Enomem)?;
+        seg.resize_with(segments, || None);
         let rgrp = match parent {
             Some(parent) => Arc::clone(&parent.rgrp),
             None => Self::try_new_rendezvous_group()?,
@@ -1704,6 +1735,8 @@ impl Proc {
             nwait: 0,
             waitq: None,
             exit_wait: None,
+            #[cfg(feature = "init-recovery-heap-fault")]
+            inject_first_fork_fault: false,
             waiting_child: None,
             awaiting_message: None,
             reading_proc_wait: None,
@@ -1946,7 +1979,7 @@ impl Proc {
     }
 
     pub(crate) fn try_set_segment_info(&mut self, idx: usize, segtype: SegType, base: u64, top: u64) -> Result<()> {
-        if idx < NSEG && (top > base || (top == base && segtype == SegType::Bss)) {
+        if idx < self.seg.len() && (top > base || (top == base && segtype == SegType::Bss)) {
             let size = (top - base) as usize;
             self.seg[idx] = Some(ProcSegment::try_new(segtype, base, size)?);
         }

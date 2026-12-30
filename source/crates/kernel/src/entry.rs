@@ -800,6 +800,8 @@ pub(crate) fn poll_init_restart(now: u64) {
         child.parent = Some(id);
         proc.nchild += 1;
     }
+    #[cfg(feature = "init-recovery-heap-fault")]
+    { proc.inject_first_fork_fault = true; }
     table.add(proc).expect("reserved PID 1 slot");
     init.pending = None;
     serial::put_bytes(b"[init] PID 1 recovered from boot image\n");
@@ -983,7 +985,9 @@ fn scan_pci() {
 /// USB (and later storage) drivers consume the PCI list published above.
 fn init_network() {
     serial::put_bytes(b"[kstart] netdrv::init\n");
-    crate::netstack::init();
+    if crate::netstack::init().is_err() {
+        serial::put_bytes(b"[net] failed to allocate socket storage\n");
+    }
 }
 
 fn init_registered_devices() {
