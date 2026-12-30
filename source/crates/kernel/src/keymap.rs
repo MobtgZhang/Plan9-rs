@@ -62,14 +62,30 @@ pub fn irq_delivered_pending() -> bool {
     IRQ_DELIVERED.load(Ordering::Acquire)
 }
 
-/// Cursor/navigation escape sequences produced by the extended keypad
-/// scancodes.
-const ESC_UP: &[u8] = b"\x1b[A";
-const ESC_DOWN: &[u8] = b"\x1b[B";
-const ESC_RIGHT: &[u8] = b"\x1b[C";
-const ESC_LEFT: &[u8] = b"\x1b[D";
-const ESC_HOME: &[u8] = b"\x1b[H";
-const ESC_END: &[u8] = b"\x1b[F";
+/// Navigation keys use SS3 after the application enables DECCKM.
+pub(crate) fn cursor_key(key: u8) -> &'static [u8] {
+    match (crate::console::application_cursor_keys(), key) {
+        (false, b'A') => b"\x1b[A",
+        (false, b'B') => b"\x1b[B",
+        (false, b'C') => b"\x1b[C",
+        (false, b'D') => b"\x1b[D",
+        (false, b'H') => b"\x1b[H",
+        (false, b'F') => b"\x1b[F",
+        (true, b'A') => b"\x1bOA",
+        (true, b'B') => b"\x1bOB",
+        (true, b'C') => b"\x1bOC",
+        (true, b'D') => b"\x1bOD",
+        (true, b'H') => b"\x1bOH",
+        (true, b'F') => b"\x1bOF",
+        _ => b"",
+    }
+}
+
+pub(crate) const FUNCTION_KEYS: [&[u8]; 12] = [
+    b"\x1bOP", b"\x1bOQ", b"\x1bOR", b"\x1bOS", b"\x1b[15~", b"\x1b[17~",
+    b"\x1b[18~", b"\x1b[19~", b"\x1b[20~", b"\x1b[21~", b"\x1b[23~", b"\x1b[24~",
+];
+const ESC_INS: &[u8] = b"\x1b[2~";
 const ESC_DEL: &[u8] = b"\x1b[3~";
 const ESC_PGUP: &[u8] = b"\x1b[5~";
 const ESC_PGDN: &[u8] = b"\x1b[6~";
@@ -136,17 +152,33 @@ fn base(scan: u8) -> Option<(u8, u8)> {
 /// Returns a static slice: the mapping never builds a buffer, so the
 /// interrupt handler can hand the bytes straight to the console device.
 pub fn translate(scan: u8) -> &'static [u8] {
-    let released = scan & 0x80 != 0;
-    let code = scan & 0x7F;
-
     // The 0xE0 prefix marks the grey navigation keys.
-    if code == 0xE0 {
-        EXTENDED.store(!released, Ordering::Release);
+    if scan == 0xE0 {
+        EXTENDED.store(true, Ordering::Release);
         return b"";
     }
-    let extended = EXTENDED.load(Ordering::Acquire);
-    if extended {
-        EXTENDED.store(false, Ordering::Release);
+    let released = scan & 0x80 != 0;
+    let code = scan & 0x7F;
+    let extended = EXTENDED.swap(false, Ordering::AcqRel);
+    if extended && code != 0x1D {
+        if released {
+            return b"";
+        }
+        return match code {
+            0x48 => cursor_key(b'A'),
+            0x50 => cursor_key(b'B'),
+            0x4D => cursor_key(b'C'),
+            0x4B => cursor_key(b'D'),
+            0x47 => cursor_key(b'H'),
+            0x4F => cursor_key(b'F'),
+            0x52 => ESC_INS,
+            0x53 => ESC_DEL,
+            0x49 => ESC_PGUP,
+            0x51 => ESC_PGDN,
+            0x1C => b"\n", // Keypad Enter.
+            0x35 => b"/",  // Keypad slash.
+            _ => b"",
+        };
     }
 
     // Modifier keys change state on both press and release.
@@ -156,8 +188,7 @@ pub fn translate(scan: u8) -> &'static [u8] {
             return b"";
         }
         0x1D => {
-            // Ctrl on the main block only; 0xE0 0x1D is Right Ctrl and is
-            // treated as plain Ctrl as well.
+            // Right Ctrl uses the same code with the extended prefix.
             CTRL.store(!released, Ordering::Release);
             return b"";
         }
@@ -174,31 +205,13 @@ pub fn translate(scan: u8) -> &'static [u8] {
         return b"";
     }
 
-    if extended {
-        return match code {
-            // The cursor pad sends the usual VT100 sequences so the shell's
-            // line editor can implement history and movement.
-            0x48 => ESC_UP,
-            0x50 => ESC_DOWN,
-            0x4D => ESC_RIGHT,
-            0x4B => ESC_LEFT,
-            0x47 => ESC_HOME,
-            0x4F => ESC_END,
-            0x53 => ESC_DEL,
-            0x49 => ESC_PGUP,
-            0x51 => ESC_PGDN,
-            // Grey Enter.
-            0x1C => b"\n",
-            // Keypad slash.
-            0x35 => b"/",
-            _ => b"",
-        };
-    }
-
     let out: &'static [u8] = match code {
+        0x01 => b"\x1b",
         0x0E => b"\x7f", // Backspace: DEL, what the line editor erases on
         0x0F => b"\t",
         0x1C => b"\n", // Enter (main block)
+        0x3B..=0x44 => FUNCTION_KEYS[(code - 0x3B) as usize],
+        0x57..=0x58 => FUNCTION_KEYS[(code - 0x57 + 10) as usize],
         _ => {
             let (lo, hi) = match base(code) {
                 Some(p) => p,

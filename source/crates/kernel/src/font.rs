@@ -1351,6 +1351,28 @@ pub fn draw_char(
     }
 }
 
+/// Draw a terminal glyph inside its allocated cells.
+pub fn draw_cell(
+    engine: &mut dyn DisplayEngine,
+    cell: crate::gpu::Rect,
+    baseline: i32,
+    ch: char,
+    fg: Color,
+    bg: Color,
+) {
+    if let Some(glyph) = font().and_then(|font| font.glyph(ch as u32)) {
+        draw_glyph_clipped(
+            engine,
+            cell.x as i32 + glyph.left,
+            cell.y as i32 + baseline - glyph.top,
+            glyph,
+            fg,
+            bg,
+            cell,
+        );
+    }
+}
+
 /// Draw a string into the display engine at (x, y) using the foreground
 /// colour.  Returns the new x cursor after the string.
 pub fn draw_text(engine: &mut dyn DisplayEngine, x: i32, y: i32, text: &str, fg: Color) -> i32 {
@@ -1373,31 +1395,49 @@ pub fn draw_text(engine: &mut dyn DisplayEngine, x: i32, y: i32, text: &str, fg:
 
 /// Draw a single alpha-mask glyph bitmap.
 fn draw_glyph(engine: &mut dyn DisplayEngine, x: i32, y: i32, glyph: &GlyphBitmap, fg: Color) {
-    if glyph.width == 0 || glyph.height == 0 { return; }
     let info = engine.info();
-    let w = info.width as i32;
-    let h = info.height as i32;
+    let bounds = crate::gpu::Rect::new(0, 0, info.width, info.height);
+    draw_glyph_clipped(engine, x, y, glyph, fg, Color::BLACK, bounds);
+}
+
+fn draw_glyph_clipped(
+    engine: &mut dyn DisplayEngine,
+    x: i32,
+    y: i32,
+    glyph: &GlyphBitmap,
+    fg: Color,
+    bg: Color,
+    bounds: crate::gpu::Rect,
+) {
+    if glyph.width == 0 || glyph.height == 0 { return; }
+    let left = bounds.x as i32;
+    let top = bounds.y as i32;
+    let right = left + bounds.width as i32;
+    let bottom = top + bounds.height as i32;
     for row in 0..glyph.height {
         let py = y + row as i32;
-        if py < 0 || py >= h { continue; }
+        if py < top || py >= bottom { continue; }
         for col in 0..glyph.width {
             let alpha = glyph.data[(row * glyph.pitch + col) as usize];
             if alpha == 0 { continue; }
             let px = x + col as i32;
-            if px < 0 || px >= w { continue; }
-            let blended = alpha_blend(fg, Color::BLACK, alpha);
+            if px < left || px >= right { continue; }
+            let blended = alpha_blend(fg, bg, alpha);
             engine.put_pixel(px as u32, py as u32, blended);
         }
     }
 }
 
 /// Alpha-blend `fg` over `bg` with coverage `alpha` (0..=255).
-fn alpha_blend(fg: Color, _bg: Color, alpha: u8) -> Color {
+fn alpha_blend(fg: Color, bg: Color, alpha: u8) -> Color {
     let a = alpha as u32;
+    let blend = |foreground: u8, background: u8| {
+        ((u32::from(foreground) * a + u32::from(background) * (255 - a)) / 255) as u8
+    };
     Color {
-        r: (fg.r as u32 * a / 255) as u8,
-        g: (fg.g as u32 * a / 255) as u8,
-        b: (fg.b as u32 * a / 255) as u8,
+        r: blend(fg.r, bg.r),
+        g: blend(fg.g, bg.g),
+        b: blend(fg.b, bg.b),
         a: 255,
     }
 }

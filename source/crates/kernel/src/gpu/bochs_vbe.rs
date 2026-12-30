@@ -140,6 +140,11 @@ impl DisplayEngine for BochsVbeEngine {
     fn kind(&self) -> EngineKind { EngineKind::BochsVbe }
     fn info(&self) -> &FramebufferInfo { &self.info }
 
+    fn get_pixel(&self, x: u32, y: u32) -> Color {
+        // The VBE framebuffer is mapped in 32-bit mode for the lifetime of the engine.
+        unsafe { self.info.read_pixel32(x, y) }
+    }
+
     fn put_pixel(&mut self, x: u32, y: u32, color: Color) {
         if !self.info.contains(x, y) {
             return;

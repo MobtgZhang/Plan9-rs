@@ -13,21 +13,35 @@
 //! through `putchar` are decoded before rendering.
 
 use core::fmt::{self, Write};
-use alloc::boxed::Box;
+use core::sync::atomic::{AtomicBool, Ordering};
+use alloc::{boxed::Box, vec::Vec};
 use crate::gpu;
 use crate::gpu::Color;
 use crate::font::{self, ScaledFont, BuiltinBitmapFont};
+
+mod graphics;
+mod sgr;
+use graphics::Symbol;
+use sgr::{Parameter, Rendition, DEFAULT_BG, DEFAULT_FG};
 
 /// Cursor state for the text terminal.
 static mut CURSOR_X: i32 = 0;
 static mut CURSOR_Y: i32 = 0;
 /// Whether the cursor has been drawn (to avoid drawing it at (0,0) before text starts).
 static mut CURSOR_DRAWN: bool = false;
+static mut CURSOR_VISIBLE: bool = true;
+static mut CURSOR_PIXELS: Vec<Color> = Vec::new();
+static mut WRAP_PENDING: bool = false;
+static mut AUTOWRAP: bool = true;
+static mut SCROLL_REGION: Option<(i32, i32)> = None;
+static mut INSERT_MODE: bool = false;
+static mut LAST_GLYPH: Option<Glyph> = None;
+static APPLICATION_CURSOR: AtomicBool = AtomicBool::new(false);
 
-/// Foreground colour for rendered characters.
-static mut FG_COLOR: Color = Color::new(0xCC, 0xCC, 0xCC); // light grey
-/// Background colour for rendered characters and cleared areas.
-static mut BG_COLOR: Color = Color::BLACK;
+static mut RENDITION: Rendition = Rendition::DEFAULT;
+static mut CHARSETS: CharacterSets = CharacterSets::ASCII;
+static mut SAVED_CURSOR: CursorState = CursorState::ORIGIN;
+static mut ALTERNATE_SCREEN: Option<AlternateScreen> = None;
 
 /// Pixel size of the font (in framebuffer pixels).
 static mut FONT_PX: u32 = 24;
@@ -55,17 +69,23 @@ static mut UTF8_NEED: usize = 0;
 // ANSI escape-sequence state
 // ---------------------------------------------------------------------------
 //
-// The shell writes VT100 sequences for cursor movement and screen clearing.
-// Only the handful of sequences the line editor actually emits are handled;
-// everything else is swallowed so stray bytes never litter the screen.
-
 const ESC_NONE: u8 = 0;
 const ESC_START: u8 = 1;
 const ESC_CSI: u8 = 2;
+const ESC_STRING: u8 = 3;
+const ESC_STRING_END: u8 = 4;
+const ESC_INTERMEDIATE: u8 = 5;
+const ESC_G0: u8 = 6;
+const ESC_G1: u8 = 7;
 
 static mut ESC_STATE: u8 = ESC_NONE;
-static mut ESC_PARAM: u32 = 0;
-static mut ESC_HAS_PARAM: bool = false;
+const CSI_PARAM_LIMIT: usize = 32;
+static mut ESC_PARAMS: [Parameter; CSI_PARAM_LIMIT] = [Parameter::EMPTY; CSI_PARAM_LIMIT];
+static mut ESC_INDEX: usize = 0;
+static mut ESC_UNSUPPORTED: bool = false;
+static mut ESC_IS_OSC: bool = false;
+static mut CSI_ENTRY: bool = false;
+static mut CSI_PRIVATE: bool = false;
 
 // ============================================================================
 // Initialisation
@@ -124,8 +144,20 @@ pub fn init_console() {
             ROWS = rows;
             CURSOR_X = 0;
             CURSOR_Y = 0;
-            FG_COLOR = Color::new(0xCC, 0xCC, 0xCC);
-            BG_COLOR = Color::BLACK;
+            CURSOR_DRAWN = false;
+            CURSOR_VISIBLE = true;
+            CURSOR_PIXELS = alloc::vec![DEFAULT_BG; (cell_w * cursor_height(line_h)) as usize];
+            WRAP_PENDING = false;
+            AUTOWRAP = true;
+            SCROLL_REGION = None;
+            INSERT_MODE = false;
+            LAST_GLYPH = None;
+            APPLICATION_CURSOR.store(false, Ordering::Relaxed);
+            ESC_STATE = ESC_NONE;
+            RENDITION = Rendition::DEFAULT;
+            CHARSETS = CharacterSets::ASCII;
+            SAVED_CURSOR = CursorState::ORIGIN;
+            ALTERNATE_SCREEN = None;
             UTF8_LEN = 0;
             UTF8_NEED = 0;
         }
@@ -157,6 +189,15 @@ pub fn init_console() {
 /// Returns whether `init_console()` has completed successfully.
 pub fn is_initialised() -> bool {
     unsafe { CONSOLE_INIT }
+}
+
+/// Return the grid size used for terminal clients.
+pub fn dimensions() -> (usize, usize) {
+    unsafe { (COLS, ROWS) }
+}
+
+pub(crate) fn application_cursor_keys() -> bool {
+    APPLICATION_CURSOR.load(Ordering::Relaxed)
 }
 
 /// Set the font pixel size (must be called before `init_console`).
@@ -203,9 +244,7 @@ fn decode_byte(c: u8) -> Event {
             UTF8_NEED = 0;
         }
         match c {
-            b'\n' | b'\r' | b'\t' | b'\x08' => Event::Ctrl(c),
-            // DEL is what terminals send for Backspace.
-            0x7f => Event::Ctrl(b'\x08'),
+            b'\n' | b'\r' | b'\t' | b'\x08' | b'\x0e' | b'\x0f' => Event::Ctrl(c),
             0x20..=0x7e => Event::Char(c as char),
             _ => Event::Skip,
         }
@@ -263,141 +302,490 @@ fn utf8_seq_len(lead: u8) -> Option<usize> {
 // ANSI escape handling
 // ============================================================================
 
-/// Feed one byte to the escape-sequence state machine.
-///
-/// Returns `true` when the byte was part of a sequence (and therefore must
-/// not be rendered).  Only the small VT100 subset that the shell's line
-/// editor emits is interpreted; other sequences are discarded.
-fn consume_escape(c: u8) -> bool {
-    let state = unsafe { ESC_STATE };
-    match state {
-        ESC_NONE => {
-            if c == 0x1b {
-                unsafe { ESC_STATE = ESC_START };
-                return true;
+/// Consume VT100/ANSI sequences without leaking control bytes to the display.
+fn consume_escape(engine: &mut dyn gpu::DisplayEngine, c: u8) -> bool {
+    unsafe {
+        let state = ESC_STATE;
+        if state == ESC_NONE {
+            if c != 0x1b {
+                return false;
             }
-            false
+            UTF8_LEN = 0;
+            UTF8_NEED = 0;
+            ESC_STATE = ESC_START;
+            return true;
         }
-        ESC_START => {
-            if c == b'[' {
-                unsafe {
-                    ESC_STATE = ESC_CSI;
-                    ESC_PARAM = 0;
-                    ESC_HAS_PARAM = false;
-                }
-                true
-            } else {
-                // Not a CSI sequence: drop both bytes.
-                unsafe { ESC_STATE = ESC_NONE };
-                true
-            }
+        if matches!(c, 0x18 | 0x1a) {
+            ESC_STATE = ESC_NONE;
+            return true;
         }
-        _ => {
-            // Parameter bytes: digits accumulate, `;` is ignored.
-            if c.is_ascii_digit() {
-                unsafe {
-                    ESC_PARAM = ESC_PARAM
-                        .saturating_mul(10)
-                        .saturating_add((c - b'0') as u32);
-                    ESC_HAS_PARAM = true;
+        if matches!(state, ESC_STRING | ESC_STRING_END) {
+            ESC_STATE = match c {
+                7 if ESC_IS_OSC => ESC_NONE,
+                0x1b => ESC_STRING_END,
+                b'\\' if state == ESC_STRING_END => ESC_NONE,
+                _ => ESC_STRING,
+            };
+            return true;
+        }
+        // C0 controls may occur between escape sequence bytes.
+        if c < 0x20 && c != 0x1b {
+            return false;
+        }
+        if c == 0x7f {
+            return true;
+        }
+        let csi_entry = CSI_ENTRY;
+        CSI_ENTRY = false;
+        match (state, c) {
+            (_, 0x1b) => ESC_STATE = ESC_START,
+            (ESC_START, b'[') => {
+                ESC_PARAMS[0] = Parameter::EMPTY;
+                ESC_INDEX = 0;
+                ESC_UNSUPPORTED = false;
+                CSI_ENTRY = true;
+                CSI_PRIVATE = false;
+                ESC_STATE = ESC_CSI;
+            }
+            (ESC_START, b']' | b'P' | b'X' | b'^' | b'_') => {
+                ESC_IS_OSC = c == b']';
+                ESC_STATE = ESC_STRING;
+            }
+            (ESC_START, b'7') => {
+                SAVED_CURSOR = CursorState::current();
+                ESC_STATE = ESC_NONE;
+            }
+            (ESC_START, b'8') => {
+                restore_cursor(engine, SAVED_CURSOR);
+                ESC_STATE = ESC_NONE;
+            }
+            (ESC_START, b'D' | b'E' | b'M') => {
+                hide_cursor(engine);
+                if c == b'E' {
+                    CURSOR_X = 0;
                 }
-                return true;
+                CURSOR_Y = index_line(engine, CURSOR_Y, c == b'M', RENDITION.colors().1);
+                WRAP_PENDING = false;
+                show_cursor(engine);
+                engine.flush();
+                ESC_STATE = ESC_NONE;
             }
-            if c == b';' || c == b'?' {
-                return true;
+            (ESC_START, b'(') => ESC_STATE = ESC_G0,
+            (ESC_START, b')') => ESC_STATE = ESC_G1,
+            (ESC_G0 | ESC_G1, 0x30..=0x7e) => {
+                if state == ESC_G0 {
+                    CHARSETS.g0 = c == b'0';
+                } else {
+                    CHARSETS.g1 = c == b'0';
+                }
+                ESC_STATE = ESC_NONE;
             }
-
-            let param = unsafe { ESC_PARAM };
-            let has_param = unsafe { ESC_HAS_PARAM };
-            unsafe { ESC_STATE = ESC_NONE };
-
-            match c {
-                b'A' => move_cursor(0, -(param.max(1) as i32)),
-                b'B' => move_cursor(0, param.max(1) as i32),
-                b'C' => move_cursor(param.max(1) as i32, 0),
-                b'D' => move_cursor(-(param.max(1) as i32), 0),
-                b'H' | b'f' => {
-                    // Cursor home (parameters are row;column, both 1-based).
-                    unsafe {
-                        CURSOR_X = 0;
-                        CURSOR_Y = 0;
-                        CURSOR_DRAWN = false;
+            (ESC_START | ESC_INTERMEDIATE, 0x20..=0x2f) => ESC_STATE = ESC_INTERMEDIATE,
+            (ESC_CSI, b'?') if csi_entry => CSI_PRIVATE = true,
+            (ESC_CSI, b'0'..=b'9') => {
+                ESC_PARAMS[ESC_INDEX].value = ESC_PARAMS[ESC_INDEX].value
+                    .saturating_mul(10)
+                    .saturating_add(u16::from(c - b'0'));
+            }
+            (ESC_CSI, b';' | b':') if ESC_INDEX + 1 < CSI_PARAM_LIMIT => {
+                ESC_INDEX += 1;
+                ESC_PARAMS[ESC_INDEX] = Parameter { value: 0, colon: c == b':' };
+            }
+            (ESC_CSI, 0x20..=0x3f) => ESC_UNSUPPORTED = true,
+            (ESC_CSI, 0x40..=0x7e) => {
+                ESC_STATE = ESC_NONE;
+                if !ESC_UNSUPPORTED {
+                    let params = ESC_PARAMS;
+                    let fields = &params[..=ESC_INDEX];
+                    if CSI_PRIVATE {
+                        if matches!(c, b'h' | b'l') && !fields.iter().any(|field| field.colon) {
+                            set_private_modes(engine, fields, c == b'h');
+                        }
+                    } else if c == b'm' {
+                        (*(&raw mut RENDITION)).apply(fields);
+                    } else if ESC_INDEX <= 1 && (ESC_INDEX == 0 || !params[1].colon) {
+                        let second = if ESC_INDEX == 1 { params[1].value } else { 0 };
+                        apply_csi(engine, c, params[0].value, second);
                     }
                 }
-                b'J' => {
-                    // 2 = clear the whole screen, otherwise clear to the end.
-                    if !has_param || param == 2 || param == 3 {
-                        clear_screen();
-                    } else {
-                        clear_to_end();
-                    }
+            }
+            _ => ESC_STATE = ESC_NONE,
+        }
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+struct CharacterSets {
+    g0: bool,
+    g1: bool,
+    use_g1: bool,
+}
+
+impl CharacterSets {
+    const ASCII: Self = Self { g0: false, g1: false, use_g1: false };
+
+    fn line_drawing(self, ch: char) -> Option<char> {
+        if !(if self.use_g1 { self.g1 } else { self.g0 }) {
+            return None;
+        }
+        // DEC Special Graphics maps the ASCII range 0x60..=0x7e.
+        const GRAPHICS: [char; 31] = [
+            '◆', '▒', '␉', '␌', '␍', '␊', '°', '±',
+            '␤', '␋', '┘', '┐', '┌', '└', '┼', '⎺',
+            '⎻', '─', '⎼', '⎽', '├', '┤', '┴', '┬',
+            '│', '≤', '≥', 'π', '≠', '£', '·',
+        ];
+        let index = (ch as u32).checked_sub(0x60)?;
+        GRAPHICS.get(index as usize).copied()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CursorState {
+    x: i32,
+    y: i32,
+    wrap: bool,
+    rendition: Rendition,
+    charsets: CharacterSets,
+}
+
+impl CursorState {
+    const ORIGIN: Self = Self {
+        x: 0,
+        y: 0,
+        wrap: false,
+        rendition: Rendition::DEFAULT,
+        charsets: CharacterSets::ASCII,
+    };
+
+    fn current() -> Self {
+        unsafe {
+            Self {
+                x: CURSOR_X, y: CURSOR_Y, wrap: WRAP_PENDING,
+                rendition: RENDITION, charsets: CHARSETS,
+            }
+        }
+    }
+
+    fn load(self) {
+        unsafe {
+            CURSOR_X = self.x;
+            CURSOR_Y = self.y;
+            WRAP_PENDING = self.wrap;
+            RENDITION = self.rendition;
+            CHARSETS = self.charsets;
+        }
+    }
+}
+
+struct AlternateScreen {
+    previous_frame: Vec<Color>,
+    cursor: CursorState,
+    saved_cursor: CursorState,
+    scroll_region: Option<(i32, i32)>,
+    last_glyph: Option<Glyph>,
+}
+
+fn restore_cursor(engine: &mut dyn gpu::DisplayEngine, cursor: CursorState) {
+    hide_cursor(engine);
+    cursor.load();
+    show_cursor(engine);
+    engine.flush();
+}
+
+fn set_private_modes(engine: &mut dyn gpu::DisplayEngine, params: &[Parameter], enabled: bool) {
+    for param in params {
+        match param.value {
+            1 => APPLICATION_CURSOR.store(enabled, Ordering::Relaxed),
+            7 => unsafe {
+                AUTOWRAP = enabled;
+                WRAP_PENDING = false;
+            },
+            25 => {
+                unsafe { CURSOR_VISIBLE = enabled; }
+                if enabled { show_cursor(engine); } else { hide_cursor(engine); }
+                engine.flush();
+            }
+            1048 if enabled => unsafe { SAVED_CURSOR = CursorState::current(); },
+            1048 => restore_cursor(engine, unsafe { SAVED_CURSOR }),
+            1049 => alternate_screen(engine, enabled),
+            _ => {}
+        }
+    }
+}
+
+fn alternate_screen(engine: &mut dyn gpu::DisplayEngine, enabled: bool) {
+    // The display lock protects both the framebuffer and saved terminal state.
+    let alternate = unsafe { &mut *(&raw mut ALTERNATE_SCREEN) };
+    let (width, height) = (engine.info().width, engine.info().height);
+    if enabled {
+        if alternate.is_some() {
+            return;
+        }
+        let Some(count) = (width as usize).checked_mul(height as usize) else { return; };
+        let mut frame = Vec::new();
+        if frame.try_reserve_exact(count).is_err() {
+            return;
+        }
+        hide_cursor(engine);
+        for y in 0..height {
+            for x in 0..width {
+                frame.push(engine.get_pixel(x, y));
+            }
+        }
+        *alternate = Some(AlternateScreen {
+            previous_frame: frame,
+            cursor: CursorState::current(),
+            saved_cursor: unsafe { SAVED_CURSOR },
+            scroll_region: unsafe { SCROLL_REGION },
+            last_glyph: unsafe { LAST_GLYPH },
+        });
+        CursorState::ORIGIN.load();
+        unsafe {
+            SAVED_CURSOR = CursorState::ORIGIN;
+            SCROLL_REGION = None;
+            LAST_GLYPH = None;
+        }
+        engine.fill_rect(gpu::Rect::new(0, 0, width, height), DEFAULT_BG);
+    } else {
+        let Some(previous) = alternate.take() else { return; };
+        hide_cursor(engine);
+        for (y, row) in previous.previous_frame.chunks_exact(width as usize).enumerate() {
+            for (x, pixel) in row.iter().enumerate() {
+                engine.put_pixel(x as u32, y as u32, *pixel);
+            }
+        }
+        previous.cursor.load();
+        unsafe {
+            SAVED_CURSOR = previous.saved_cursor;
+            SCROLL_REGION = previous.scroll_region;
+            LAST_GLYPH = previous.last_glyph;
+        }
+    }
+    show_cursor(engine);
+    engine.flush();
+}
+
+fn apply_csi(engine: &mut dyn gpu::DisplayEngine, command: u8, first: u16, second: u16) {
+    let distance = i32::from(first.max(1));
+    let (x, y, cell, line, cols, rows) = unsafe {
+        let (cell, line) = (CELL_W as i32, LINE_H as i32);
+        (CURSOR_X / cell, CURSOR_Y / line, cell, line, COLS as i32, ROWS as i32)
+    };
+    match command {
+        b'h' | b'l' if first == 4 => unsafe { INSERT_MODE = command == b'h'; },
+        b'r' => {
+            let end = if second == 0 { rows } else { i32::from(second) };
+            if distance < end && end <= rows {
+                hide_cursor(engine);
+                unsafe {
+                    SCROLL_REGION = Some(((distance - 1) * line, end * line));
+                    CURSOR_X = 0;
+                    CURSOR_Y = 0;
+                    WRAP_PENDING = false;
                 }
-                b'K' => clear_to_end(),
+                show_cursor(engine);
+                engine.flush();
+            }
+        }
+        b'b' => {
+            if let Some(glyph) = unsafe { LAST_GLYPH } {
+                hide_cursor(engine);
+                let (fg, bg) = unsafe { RENDITION.colors() };
+                for _ in 0..distance {
+                    put_glyph(engine, glyph, fg, bg);
+                }
+                show_cursor(engine);
+                engine.flush();
+            }
+        }
+        _ => {}
+    }
+    let (next_x, next_y) = match command {
+        b'A' => (x, y - distance),
+        b'B' => (x, y + distance),
+        b'C' => (x + distance, y),
+        b'D' => (x - distance, y),
+        b'E' => (0, y + distance),
+        b'F' => (0, y - distance),
+        b'G' => (distance - 1, y),
+        b'd' => (x, distance - 1),
+        b'H' | b'f' => (i32::from(second.max(1)) - 1, distance - 1),
+        b'J' | b'K' | b'X' | b'@' | b'P' | b'L' | b'M' | b'S' | b'T' => (x, y),
+        _ => return,
+    };
+    hide_cursor(engine);
+    let (cx, cy, cw, lh) = ((x * cell) as u32, (y * line) as u32, cell as u32, line as u32);
+    let (width, height) = (engine.info().width, engine.info().height);
+    let (_, bg) = unsafe { RENDITION.colors() };
+    match (command, first) {
+        (b'K' | b'J', 0) => {
+            engine.fill_rect(gpu::Rect::new(cx, cy, width - cx, lh), bg);
+            if command == b'J' {
+                engine.fill_rect(gpu::Rect::new(0, cy + lh, width, height - cy - lh), bg);
+            }
+        }
+        (b'K' | b'J', 1) => {
+            engine.fill_rect(gpu::Rect::new(0, cy, cx + cw, lh), bg);
+            if command == b'J' {
+                engine.fill_rect(gpu::Rect::new(0, 0, width, cy), bg);
+            }
+        }
+        (b'K', 2) => engine.fill_rect(gpu::Rect::new(0, cy, width, lh), bg),
+        (b'J', 2) => engine.fill_rect(gpu::Rect::new(0, 0, width, height), bg),
+        (b'X', _) => engine.fill_rect(gpu::Rect::new(cx, cy, cw * distance.min(cols - x) as u32, lh), bg),
+        (b'@' | b'P', _) => {
+            let count = cw * distance.min(cols - x) as u32;
+            shift_cells(engine, cx, cy, count, command == b'@', bg);
+        }
+        (b'L' | b'M' | b'S' | b'T', _) => {
+            let (top, bottom) = scroll_region();
+            let step = line * distance.min(rows);
+            match command {
+                b'S' => scroll_rows(engine, top, bottom, step, bg),
+                b'T' => scroll_rows(engine, top, bottom, -step, bg),
+                b'L' if (top..bottom).contains(&(cy as i32)) =>
+                    scroll_rows(engine, cy as i32, bottom, -step, bg),
+                b'M' if (top..bottom).contains(&(cy as i32)) =>
+                    scroll_rows(engine, cy as i32, bottom, step, bg),
                 _ => {}
             }
-            true
         }
+        _ => {}
     }
-}
-
-/// Reposition the text cursor, clamping it to the visible grid.
-fn move_cursor(dx: i32, dy: i32) {
-    let (cols, rows) = unsafe { (COLS as i32, ROWS as i32) };
-    let cell_w = unsafe { CELL_W as i32 };
-    let line_h = unsafe { LINE_H as i32 };
-    let max_x = (cols - 1).max(0) * cell_w;
-    let max_y = (rows - 1).max(0) * line_h;
     unsafe {
-        CURSOR_X = (CURSOR_X + dx * cell_w).clamp(0, max_x);
-        CURSOR_Y = (CURSOR_Y + dy * line_h).clamp(0, max_y);
-        CURSOR_DRAWN = false;
+        CURSOR_X = next_x.clamp(0, cols - 1) * cell;
+        CURSOR_Y = next_y.clamp(0, rows - 1) * line;
+        WRAP_PENDING = false;
     }
+    show_cursor(engine);
+    engine.flush();
 }
 
-/// Fill the whole framebuffer with the background colour.
-fn clear_screen() {
-    gpu::manager::with_mut(|engine| {
-        let (w, h) = {
-            let i = engine.info();
-            (i.width, i.height)
-        };
-        let bg = unsafe { BG_COLOR };
-        engine.fill_rect(gpu::Rect::new(0, 0, w, h), bg);
-        engine.flush();
-    });
-    unsafe {
-        CURSOR_X = 0;
-        CURSOR_Y = 0;
-        CURSOR_DRAWN = false;
-    }
+fn scroll_region() -> (i32, i32) {
+    unsafe { SCROLL_REGION.unwrap_or((0, ROWS as i32 * LINE_H as i32)) }
 }
 
-/// Erase from the cursor to the end of the screen.
-fn clear_to_end() {
-    gpu::manager::with_mut(|engine| {
-        let (w, h) = {
-            let i = engine.info();
-            (i.width, i.height)
-        };
-        let bg = unsafe { BG_COLOR };
-        let cx = unsafe { CURSOR_X }.max(0) as u32;
-        let cy = unsafe { CURSOR_Y }.max(0) as u32;
-        if cy < h {
-            engine.fill_rect(gpu::Rect::new(0, cy, w, h - cy), bg);
-            // Redraw the strip to the left of the cursor is unnecessary:
-            // the cursor cell is where typing continues.
-            let _ = cx;
+fn index_line(engine: &mut dyn gpu::DisplayEngine, y: i32, reverse: bool, bg: Color) -> i32 {
+    let (top, bottom) = scroll_region();
+    let (line, height) = unsafe { (LINE_H as i32, ROWS as i32 * LINE_H as i32) };
+    match reverse {
+        true if y == top => scroll_rows(engine, top, bottom, -line, bg),
+        false if y == bottom - line => scroll_rows(engine, top, bottom, line, bg),
+        true => return (y - line).max(0),
+        false => return (y + line).min(height - line),
+    }
+    y
+}
+
+fn scroll_rows(engine: &mut dyn gpu::DisplayEngine, top: i32, bottom: i32, step: i32, bg: Color) {
+    let width = engine.info().width;
+    let height = (bottom - top) as u32;
+    let count = step.unsigned_abs().min(height);
+    let top = top as u32;
+    if step > 0 {
+        if top == 0 && bottom == unsafe { ROWS as i32 * LINE_H as i32 } {
+            engine.scroll_up(count, bg);
+        } else {
+            move_pixels(engine, gpu::Rect::new(0, top + count, width, height - count), 0, top);
+            engine.fill_rect(gpu::Rect::new(0, top + height - count, width, count), bg);
         }
-        engine.flush();
-    });
-    unsafe {
-        CURSOR_DRAWN = false;
+    } else {
+        move_pixels(engine, gpu::Rect::new(0, top, width, height - count), 0, top + count);
+        engine.fill_rect(gpu::Rect::new(0, top, width, count), bg);
+    }
+}
+
+fn shift_cells(engine: &mut dyn gpu::DisplayEngine, x: u32, y: u32, count: u32, right: bool, bg: Color) {
+    let (line, edge) = unsafe { (LINE_H, COLS as u32 * CELL_W) };
+    let (from, to, erase) = if right { (x, x + count, x) } else { (x + count, x, edge - count) };
+    move_pixels(engine, gpu::Rect::new(from, y, edge - x - count, line), to, y);
+    engine.fill_rect(gpu::Rect::new(erase, y, count, line), bg);
+}
+
+fn move_pixels(engine: &mut dyn gpu::DisplayEngine, source: gpu::Rect, x: u32, y: u32) {
+    for dy in 0..source.height {
+        let dy = if y > source.y { source.height - 1 - dy } else { dy };
+        for dx in 0..source.width {
+            let dx = if x > source.x { source.width - 1 - dx } else { dx };
+            let color = engine.get_pixel(source.x + dx, source.y + dy);
+            engine.put_pixel(x + dx, y + dy, color);
+        }
     }
 }
 
 // ============================================================================
 // Character output
 // ============================================================================
+
+#[derive(Clone, Copy)]
+struct Glyph {
+    ch: char,
+    width: i32,
+    symbol: Option<Symbol>,
+}
+
+fn terminal_glyph(ch: char) -> Glyph {
+    let (cell, cols) = unsafe { (CELL_W, COLS as u32) };
+    let graphics = unsafe { CHARSETS.line_drawing(ch) };
+    let ch = graphics.unwrap_or(ch);
+    let symbol = Symbol::from_char(ch);
+    if graphics.is_some() || symbol.is_some() {
+        return Glyph { ch, width: cell as i32, symbol };
+    }
+    let advance = font::char_advance(ch as u32);
+    let cells = ((advance + cell / 2) / cell).max(1).min(cols);
+    Glyph { ch, width: (cells * cell) as i32, symbol: None }
+}
+
+fn put_glyph(engine: &mut dyn gpu::DisplayEngine, glyph: Glyph, fg: Color, bg: Color) {
+    let (mut x, mut y, cell, edge, autowrap, pending, insert) = unsafe {
+        (CURSOR_X, CURSOR_Y, CELL_W as i32, COLS as i32 * CELL_W as i32, AUTOWRAP, WRAP_PENDING, INSERT_MODE)
+    };
+    if autowrap && (pending || x + glyph.width > edge) {
+        x = 0;
+        y = index_line(engine, y, false, bg);
+    }
+    let width = glyph.width.min(edge - x);
+    if insert {
+        shift_cells(engine, x as u32, y as u32, width as u32, true, bg);
+    }
+    let rect = gpu::Rect::new(x as u32, y as u32, width as u32, unsafe { LINE_H });
+    engine.fill_rect(rect, bg);
+    if let Some(symbol) = glyph.symbol {
+        symbol.draw(engine, rect, fg);
+    } else {
+        font::draw_cell(engine, rect, unsafe { BASELINE } as i32, glyph.ch, fg, bg);
+    }
+    x += width;
+    unsafe {
+        WRAP_PENDING = autowrap && x == edge;
+        CURSOR_X = x.min(edge - cell);
+        CURSOR_Y = y;
+    }
+}
+
+fn control(engine: &mut dyn gpu::DisplayEngine, c: u8, bg: Color) {
+    unsafe {
+        let cell = CELL_W as i32;
+        match c {
+            b'\n' => {
+                CURSOR_X = 0;
+                CURSOR_Y = index_line(engine, CURSOR_Y, false, bg);
+            }
+            b'\r' => CURSOR_X = 0,
+            b'\t' => {
+                let tab = cell * 8;
+                CURSOR_X = (((CURSOR_X + tab) / tab) * tab).min((COLS as i32 - 1) * cell);
+            }
+            // The cursor is already clamped to the last cell when wrap is pending.
+            b'\x08' if !WRAP_PENDING => CURSOR_X = (CURSOR_X - cell).max(0),
+            _ => {}
+        }
+        WRAP_PENDING = false;
+    }
+}
 
 /// Write a single byte to the console.
 pub fn putchar(c: u8) {
@@ -416,87 +804,31 @@ pub fn putchar(c: u8) {
         }
     }
 
-    if consume_escape(c) {
-        return;
-    }
-
-    let event = decode_byte(c);
-    match event {
-        Event::Skip => return,
-        _ => {}
-    }
-
     gpu::manager::with_mut(|engine| {
-        let mut cx = unsafe { CURSOR_X };
-        let mut cy = unsafe { CURSOR_Y };
-        let (cols, rows) = unsafe { (COLS as i32, ROWS as i32) };
-        let cell_w = unsafe { CELL_W as i32 };
-        let line_h = unsafe { LINE_H as i32 };
-        let fg = unsafe { FG_COLOR };
-        let bg = unsafe { BG_COLOR };
-        let cursor_drawn = unsafe { CURSOR_DRAWN };
-
-        if cursor_drawn {
-            draw_cursor(engine, cx, cy, bg);
+        if consume_escape(engine, c) {
+            return;
         }
-
+        let event = decode_byte(c);
+        match event {
+            Event::Skip => return,
+            Event::Ctrl(c @ (0x0e | 0x0f)) => {
+                unsafe { CHARSETS.use_g1 = c == 0x0e; }
+                return;
+            }
+            _ => {}
+        }
+        let (fg, bg) = unsafe { RENDITION.colors() };
+        hide_cursor(engine);
         match event {
             Event::Char(ch) => {
-                let baseline = cy + unsafe { BASELINE } as i32;
-                let end = font::draw_char(engine, cx, baseline, ch, fg);
-                let adv = (end - cx).max(0) as u32;
-                // Round the glyph's advance to whole cells: half-width Latin
-                // is one cell, full-width CJK two, unknown glyphs two.
-                let cells = ((adv + unsafe { CELL_W } / 2) / unsafe { CELL_W }.max(1)).max(1);
-                cx += cells as i32 * cell_w;
-                if cx >= cols * cell_w {
-                    cx = 0;
-                    cy += line_h;
-                }
+                let glyph = terminal_glyph(ch);
+                put_glyph(engine, glyph, fg, bg);
+                unsafe { LAST_GLYPH = Some(glyph); }
             }
-            Event::Ctrl(b'\n') => {
-                cx = 0;
-                cy += line_h;
-            }
-            Event::Ctrl(b'\r') => {
-                cx = 0;
-            }
-            Event::Ctrl(b'\t') => {
-                let tab_w = cell_w * 8;
-                cx = ((cx + tab_w) / tab_w) * tab_w;
-                if cx >= cols * cell_w {
-                    cx = 0;
-                    cy += line_h;
-                }
-            }
-            Event::Ctrl(b'\x08') => {
-                // Backspace: erase the previous character cell.
-                if cx > 0 {
-                    cx -= cell_w;
-                }
-                engine.fill_rect(
-                    gpu::Rect::new(cx as u32, cy as u32, cell_w as u32, line_h as u32),
-                    bg,
-                );
-            }
-            Event::Ctrl(_) => {}
+            Event::Ctrl(c) => control(engine, c, bg),
             Event::Skip => unreachable!(),
         }
-
-        // Handle scrolling.
-        if cy >= rows * line_h {
-            cy = (rows - 1) * line_h;
-            engine.scroll_up(line_h as u32, bg);
-        }
-
-        // Draw cursor at new position.
-        draw_cursor(engine, cx, cy, fg);
-        unsafe {
-            CURSOR_DRAWN = true;
-            CURSOR_X = cx;
-            CURSOR_Y = cy;
-        }
-
+        show_cursor(engine);
         engine.flush();
     });
 }
@@ -533,30 +865,48 @@ pub fn putu(mut v: u64) {
 // Cursor rendering
 // ============================================================================
 
-/// Draw the text cursor (an underline inside the line box) at cell (cx, cy).
-fn draw_cursor(
-    engine: &mut dyn gpu::DisplayEngine,
-    cx: i32,
-    cy: i32,
-    color: Color,
-) {
-    let cell_w = unsafe { CELL_W } as i32;
-    let line_h = unsafe { LINE_H } as i32;
-    let underline_h = (line_h / 10).max(2);
-    let py = cy + line_h - underline_h;
-    if py < 0 {
-        return;
+fn cursor_height(line_height: u32) -> u32 {
+    (line_height / 10).max(2).min(line_height)
+}
+
+fn hide_cursor(engine: &mut dyn gpu::DisplayEngine) {
+    unsafe {
+        if CURSOR_DRAWN {
+            paint_cursor(engine, CURSOR_X, CURSOR_Y, false);
+            CURSOR_DRAWN = false;
+        }
     }
-    let (w, h) = {
-        let i = engine.info();
-        (i.width, i.height)
-    };
-    for dy in 0..underline_h {
-        for dx in 0..cell_w {
-            let px = cx + dx;
-            let y = py + dy;
-            if px >= 0 && y >= 0 && (px as u32) < w && (y as u32) < h {
-                engine.put_pixel(px as u32, y as u32, color);
+}
+
+fn show_cursor(engine: &mut dyn gpu::DisplayEngine) {
+    unsafe {
+        if CURSOR_VISIBLE && !CURSOR_DRAWN {
+            paint_cursor(engine, CURSOR_X, CURSOR_Y, true);
+            CURSOR_DRAWN = true;
+        }
+    }
+}
+
+/// Draw the underline cursor and restore the previous pixels when it moves.
+fn paint_cursor(engine: &mut dyn gpu::DisplayEngine, cx: i32, cy: i32, show: bool) {
+    let (cell, line) = unsafe { (CELL_W, LINE_H) };
+    let top = cy as u32 + line - cursor_height(line);
+    // All callers hold the display engine lock.
+    let saved = unsafe { &mut *(&raw mut CURSOR_PIXELS) };
+    for (row, pixels) in saved.chunks_exact_mut(cell as usize).enumerate() {
+        let y = top + row as u32;
+        for (col, pixel) in pixels.iter_mut().enumerate() {
+            let x = cx as u32 + col as u32;
+            if show {
+                *pixel = engine.get_pixel(x, y);
+                let cursor = if u16::from(pixel.r) + u16::from(pixel.g) + u16::from(pixel.b) > 384 {
+                    Color::BLACK
+                } else {
+                    DEFAULT_FG
+                };
+                engine.put_pixel(x, y, cursor);
+            } else {
+                engine.put_pixel(x, y, *pixel);
             }
         }
     }

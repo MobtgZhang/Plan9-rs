@@ -375,16 +375,18 @@ fn handle_event(etype: u16, code: u16, value: u32, out: &mut Vec<u8>) {
         28 => out.push(b'\n'),
         57 => out.push(b' '),
 
-        102 => out.extend_from_slice(b"\x1bO[H"), // Home
-        103 => out.extend_from_slice(b"\x1b[A"),  // Up
+        102 => out.extend_from_slice(crate::keymap::cursor_key(b'H')),
+        103 => out.extend_from_slice(crate::keymap::cursor_key(b'A')),
         104 => out.extend_from_slice(b"\x1b[5~"), // PgUp
-        105 => out.extend_from_slice(b"\x1b[D"),  // Left
-        106 => out.extend_from_slice(b"\x1b[C"),  // Right
-        107 => out.extend_from_slice(b"\x1b[F"),  // End
-        108 => out.extend_from_slice(b"\x1b[B"),  // Down
+        105 => out.extend_from_slice(crate::keymap::cursor_key(b'D')),
+        106 => out.extend_from_slice(crate::keymap::cursor_key(b'C')),
+        107 => out.extend_from_slice(crate::keymap::cursor_key(b'F')),
+        108 => out.extend_from_slice(crate::keymap::cursor_key(b'B')),
         109 => out.extend_from_slice(b"\x1b[6~"), // PgDn
         110 => out.extend_from_slice(b"\x1b[2~"), // Insert
         111 => out.extend_from_slice(b"\x1b[3~"), // Delete
+        59..=68 => out.extend_from_slice(crate::keymap::FUNCTION_KEYS[(code - 59) as usize]),
+        87..=88 => out.extend_from_slice(crate::keymap::FUNCTION_KEYS[(code - 87 + 10) as usize]),
 
         // Digits (row above the letters).
         2 => out.push(if shift { b'!' } else { b'1' }),

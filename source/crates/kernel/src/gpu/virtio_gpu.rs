@@ -199,6 +199,11 @@ impl DisplayEngine for VirtioGpuEngine {
     fn kind(&self) -> EngineKind { EngineKind::VirtioGpu }
     fn info(&self) -> &FramebufferInfo { &self.info }
 
+    fn get_pixel(&self, x: u32, y: u32) -> Color {
+        // The engine owns a mapped BGRA8888 backing buffer.
+        unsafe { self.info.read_pixel32(x, y) }
+    }
+
     fn put_pixel(&mut self, x: u32, y: u32, color: Color) {
         if !self.info.contains(x, y) {
             return;

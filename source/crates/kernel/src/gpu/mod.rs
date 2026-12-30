@@ -110,6 +110,21 @@ impl FramebufferInfo {
     pub fn contains(&self, x: u32, y: u32) -> bool {
         x < self.width && y < self.height
     }
+
+    /// The backend must supply a live, readable, aligned 32-bit framebuffer mapping.
+    unsafe fn read_pixel32(&self, x: u32, y: u32) -> Color {
+        if !self.contains(x, y) {
+            return Color::BLACK;
+        }
+        let offset = u64::from(y) * u64::from(self.pitch) + u64::from(x) * 4;
+        let pixel = unsafe { ((self.virt_addr + offset) as *const u32).read_volatile() };
+        let [lo, g, hi, a] = pixel.to_le_bytes();
+        if self.format == PixelFormat::RGBA8888 {
+            Color { r: lo, g, b: hi, a }
+        } else {
+            Color { r: hi, g, b: lo, a }
+        }
+    }
 }
 
 /// Identifier of the backend that produced this engine. Used by the manager
@@ -136,6 +151,9 @@ pub trait DisplayEngine: Send + Sync {
 
     /// Framebuffer info.
     fn info(&self) -> &FramebufferInfo;
+
+    /// Read a pixel, returning black outside the framebuffer.
+    fn get_pixel(&self, x: u32, y: u32) -> Color;
 
     /// Draw a single pixel. Coordinates outside the framebuffer are silently
     /// ignored.
@@ -177,6 +195,7 @@ impl DisplayEngine for NullEngine {
         };
         &FB
     }
+    fn get_pixel(&self, _x: u32, _y: u32) -> Color { Color::BLACK }
     fn put_pixel(&mut self, _x: u32, _y: u32, _c: Color) {}
     fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
     fn blit_bgra(&mut self, _x: u32, _y: u32, _src: &[u32], _w: u32, _h: u32) {}
