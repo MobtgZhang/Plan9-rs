@@ -6,6 +6,7 @@
 //! test image and for small NTFS volumes; it does not implement the index
 //! B-tree or journaling.
 
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -149,14 +150,6 @@ impl NtfsFilesystem {
         Ok(done)
     }
 
-    fn name_of(&self, rec: &[u8], a: &Attr) -> Vec<u8> {
-        // FILE_NAME data layout:
-        //   parent (8), times (32), allocated (8), data size (8),
-        //   attributes (4), reparse (4), name_len (1), namespace (1),
-        //   UTF-16LE name.
-        decode_file_name(rec, a)
-    }
-
     fn parent_of(&self, rec: &[u8], a: &Attr) -> u64 {
         let data = a.data_start;
         if a.non_resident || a.data_size < 8 || data + 8 > rec.len() {
@@ -202,11 +195,15 @@ impl NtfsFilesystem {
             if !rec.starts_with(b"FILE") || le16(&rec, 22) & 1 == 0 {
                 continue;
             }
-            let attrs = parse_attrs(&rec).unwrap_or_default();
+            let attrs = match parse_attrs(&rec) {
+                Ok(attrs) => attrs,
+                Err(Error::Eio) => continue,
+                Err(error) => return Err(error),
+            };
             for a in attrs {
                 if a.typ == ATTR_FILE_NAME && !a.non_resident && a.data_size >= 66 {
                     if self.parent_of(&rec, &a) == dir {
-                        let name = self.name_of(&rec, &a);
+                        let name = decode_file_name(&rec, &a)?;
                         if name == b"." || name == b".." || name.is_empty() {
                             continue;
                         }
@@ -220,21 +217,24 @@ impl NtfsFilesystem {
     }
 }
 
-fn decode_file_name(rec: &[u8], attr: &Attr) -> Vec<u8> {
-    let Some(header_end) = attr.data_start.checked_add(66) else { return Vec::new() };
+fn decode_file_name(rec: &[u8], attr: &Attr) -> Result<Vec<u8>> {
+    let Some(header_end) = attr.data_start.checked_add(66) else { return Ok(Vec::new()) };
     if header_end > rec.len() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let name_len = rec[attr.data_start + 64] as usize;
-    let Some(byte_len) = name_len.checked_mul(2) else { return Vec::new() };
-    let Some(end) = header_end.checked_add(byte_len) else { return Vec::new() };
+    let Some(end) = header_end.checked_add(name_len * 2) else { return Ok(Vec::new()) };
     if end > rec.len() || end - attr.data_start > attr.data_size as usize {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let units = rec[header_end..end]
         .chunks_exact(2)
         .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]));
-    alloc::string::String::from_utf16_lossy(&units.collect::<Vec<_>>()).into_bytes()
+    let mut name = String::new();
+    // A BMP character or a replacement may use three UTF-8 bytes per unit.
+    name.try_reserve_exact(name_len * 3).map_err(|_| Error::Enomem)?;
+    name.extend(char::decode_utf16(units).map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER)));
+    Ok(name.into_bytes())
 }
 
 impl Filesystem for NtfsFilesystem {
@@ -256,8 +256,10 @@ impl Filesystem for NtfsFilesystem {
     }
 
     fn list_dir(&self, dir: u64) -> Result<Vec<FsNode>> {
+        let entries = self.list_names(dir)?;
         let mut out = Vec::new();
-        for (id, name) in self.list_names(dir)? {
+        out.try_reserve_exact(entries.len()).map_err(|_| Error::Enomem)?;
+        for (id, name) in entries {
             let info = self.node_info(id)?;
             out.push(FsNode { name, ..info });
         }
@@ -453,13 +455,13 @@ mod tests {
     #[test]
     fn decodes_bmp_and_surrogate_pair_as_utf8() {
         let (record, attr) = record_for_name(&[0x4e2d, 0xd83d, 0xde00]);
-        assert_eq!(decode_file_name(&record, &attr), "中😀".as_bytes());
+        assert_eq!(decode_file_name(&record, &attr).unwrap(), "中😀".as_bytes());
     }
 
     #[test]
     fn replaces_unpaired_surrogates_and_rejects_truncated_name() {
         let (record, attr) = record_for_name(&[0xd800]);
-        assert_eq!(decode_file_name(&record, &attr), "�".as_bytes());
-        assert!(decode_file_name(&record[..67], &attr).is_empty());
+        assert_eq!(decode_file_name(&record, &attr).unwrap(), "�".as_bytes());
+        assert!(decode_file_name(&record[..67], &attr).unwrap().is_empty());
     }
 }

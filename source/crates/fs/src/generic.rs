@@ -9,6 +9,13 @@ use super::common::error::Error;
 
 pub type Result<T> = core::result::Result<T, Error>;
 
+pub(crate) fn copy_name(name: &[u8]) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(name.len()).map_err(|_| Error::Enomem)?;
+    bytes.extend_from_slice(name);
+    Ok(bytes)
+}
+
 #[derive(Debug, Clone)]
 pub struct FsNode {
     /// Filesystem-specific node identifier (inode number, MFT record, etc.)

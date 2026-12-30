@@ -5,11 +5,10 @@
 //! implemented.
 
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use super::block::{be16, be32, be64, read_block, read_exact, FsBlockReader};
-use super::generic::{FsNode, Filesystem, Result};
+use super::generic::{copy_name, FsNode, Filesystem, Result};
 use super::common::error::Error;
 
 const XFS_MAGIC: u32 = 0x5846_5342;
@@ -67,8 +66,7 @@ impl XfsFilesystem {
     }
 
     fn read_inode(&self, id: u64) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; self.inode_size as usize];
-        read_exact(self.source.as_ref(), self.inode_offset(id), &mut buf)?;
+        let buf = read_block(self.source.as_ref(), self.inode_offset(id), self.inode_size as usize)?;
         if be16(&buf, 0) != XFS_INODE_MAGIC {
             return Err(Error::Enoent);
         }
@@ -82,24 +80,6 @@ impl XfsFilesystem {
         } else {
             be32(inode, 76) as u64
         }
-    }
-
-    fn extents(&self, inode: &[u8]) -> Vec<(u64, u64, u64)> {
-        let count = self.nextents(inode);
-        let mut out = Vec::new();
-        for i in 0..count as usize {
-            let off = 176 + i * 16;
-            if off + 16 > inode.len() {
-                break;
-            }
-            let l0 = be64(inode, off);
-            let l1 = be64(inode, off + 8);
-            let startoff = l0 >> 9;
-            let startblock = ((l0 & 0x1FF) << 43) | (l1 >> 21);
-            let blockcount = l1 & 0x001F_FFFF;
-            out.push((startoff, startblock, blockcount));
-        }
-        out
     }
 
     fn dir_entries(&self, inode: &[u8]) -> Result<Vec<(u64, Vec<u8>, bool)>> {
@@ -120,6 +100,7 @@ impl XfsFilesystem {
         let i8count = data[1] != 0;
         let mut pos = 6usize;
         let mut out = Vec::new();
+        out.try_reserve_exact(count).map_err(|_| Error::Enomem)?;
 
         for _ in 0..count {
             if pos >= data.len() {
@@ -131,7 +112,7 @@ impl XfsFilesystem {
                 break;
             }
             pos += 2; // offset
-            let name = data[pos..pos + namelen].to_vec();
+            let name = &data[pos..pos + namelen];
             pos += namelen;
             if self.has_ftype {
                 if pos >= data.len() {
@@ -154,7 +135,7 @@ impl XfsFilesystem {
                 pos += 4;
                 v
             };
-            out.push((ino, name, false));
+            out.push((ino, copy_name(name)?, false));
         }
         Ok(out)
     }
@@ -174,8 +155,15 @@ impl XfsFilesystem {
     }
 
     fn read_logical_block(&self, inode: &[u8], logical: u64) -> Result<Vec<u8>> {
-        for (startoff, startblock, count) in self.extents(inode) {
-            if logical >= startoff && logical < startoff + count {
+        let data = inode.get(176..).ok_or(Error::Eio)?;
+        let count = usize::try_from(self.nextents(inode)).unwrap_or(usize::MAX);
+        for extent in data.chunks_exact(16).take(count) {
+            let upper = be64(extent, 0);
+            let lower = be64(extent, 8);
+            let startoff = upper >> 9;
+            let startblock = ((upper & 0x1ff) << 43) | (lower >> 21);
+            let blockcount = lower & 0x001f_ffff;
+            if logical >= startoff && logical < startoff + blockcount {
                 let phys = startblock + (logical - startoff);
                 return read_block(self.source.as_ref(), phys * self.block_size, self.block_size as usize);
             }
@@ -208,6 +196,7 @@ impl Filesystem for XfsFilesystem {
         let inode = self.read_inode(dir)?;
         let entries = self.dir_entries(&inode)?;
         let mut out = Vec::new();
+        out.try_reserve_exact(entries.len()).map_err(|_| Error::Enomem)?;
         for (id, name, _) in entries {
             let info = self.node_info(id)?;
             out.push(FsNode { name, ..info });

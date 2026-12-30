@@ -5,7 +5,7 @@ use alloc::{sync::Arc, vec::Vec};
 use super::{
     block::{read_block, read_exact, FsBlockReader},
     common::error::Error,
-    generic::{Filesystem, FsNode, Result},
+    generic::{copy_name, Filesystem, FsNode, Result},
 };
 
 const ROOT: u64 = 2;
@@ -300,7 +300,7 @@ impl Filesystem for UfsFilesystem {
                 return Err(Error::Enospc);
             }
             result.try_reserve(1).map_err(|_| Error::Enomem)?;
-            result.push(self.describe(id, &self.inode(id)?, name.to_vec()));
+            result.push(self.describe(id, &self.inode(id)?, copy_name(name)?));
             Ok(false)
         })?;
         Ok(result)
