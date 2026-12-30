@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 
 
 PAGE = 4096
-MAGIC = {"root": b"P9ROOT1\0", "dump": b"P9DUMP1\0"}
+MAGIC = {"root": b"P9ROOT1\0", "dump": b"P9DUMP1\0", "swap": b"PLAN9SWAP1"}
 MACHINES = {"x86": 3, "x86_64": 62, "aarch64": 183, "riscv64": 243, "loongarch64": 258, "mips64el": 8,
             "ppc32": 20, "power64": 21, "sparc64": 43}
 

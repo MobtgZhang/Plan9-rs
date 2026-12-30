@@ -3,7 +3,7 @@
 #![cfg_attr(any(target_arch = "mips64", target_arch = "sparc64"), feature(asm_experimental_arch))]
 
 use plan9_libsys::{self as syscall, EINTR, RFCFDG, RFFDG, RFMEM, RFNOWAIT, RFPROC};
-#[cfg(any(target_arch = "aarch64", target_arch = "mips64", target_arch = "powerpc64", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "mips64", target_arch = "powerpc64"))]
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
@@ -3503,6 +3503,47 @@ fn check_srv_close_on_exit() {
     check(fd >= 0 && syscall::close(fd) == 0, "reuse removed service name");
 }
 
+fn check_open_without_free_fd() {
+    const OTRUNC: u32 = 0x10;
+    const ORCLOSE: u32 = 0x40;
+    for (existing, new) in [
+        (b"/tmp/fd-test-existing\0".as_slice(), b"/tmp/fd-test-new\0".as_slice()),
+        (b"/tmp/mnt9p/fd-test-existing\0".as_slice(), b"/tmp/mnt9p/fd-test-new\0".as_slice()),
+    ] {
+        let fd = syscall::create3(existing.as_ptr(), syscall::OWRITE, 0o600);
+        check(fd >= 0, "create descriptor test fixture");
+        check(syscall::write(fd, b"x".as_ptr(), 1) == 1 && syscall::close(fd) == 0,
+            "seed descriptor test fixture");
+        let mut fillers = [-1; 100];
+        for slot in &mut fillers {
+            *slot = syscall::dup(1);
+            if *slot < 0 { break; }
+        }
+        check(fillers[0] >= 0 && fillers.contains(&-1), "fill the descriptor table");
+        check(syscall::create3(new.as_ptr(), syscall::OWRITE, 0o600) < 0,
+            "reject create when the descriptor table is full");
+        check(syscall::open(existing.as_ptr(), syscall::OWRITE | OTRUNC) < 0,
+            "reject truncate when the descriptor table is full");
+        check(syscall::open(existing.as_ptr(), syscall::OREAD | ORCLOSE) < 0,
+            "reject remove-on-close when the descriptor table is full");
+        check(syscall::close(fillers[0]) == 0, "release one descriptor");
+        check(syscall::open(new.as_ptr(), syscall::OREAD) < 0, "failed create has no side effect");
+        let mut value = [0];
+        let fd = syscall::open(existing.as_ptr(), syscall::OREAD);
+        check(fd == fillers[0] && syscall::read(fd, value.as_mut_ptr(), 1) == 1 && value == *b"x",
+            "failed truncate and remove-on-close preserve the file");
+        syscall::close(fd);
+        let fd = syscall::create3(new.as_ptr(), syscall::OWRITE, 0o600);
+        check(fd == fillers[0] && syscall::close(fd) == 0, "retry create using the released descriptor");
+        for fd in fillers[1..].iter().copied().filter(|fd| *fd >= 0) {
+            syscall::close(fd);
+        }
+        check(syscall::remove(existing.as_ptr()) == 0 && syscall::remove(new.as_ptr()) == 0,
+            "remove descriptor test fixtures");
+    }
+    cmd::outln("full-fd-open-ok");
+}
+
 fn check_mount_cache() {
     let path = b"/tmp/mnt9p/cache-test\0";
     let fd = syscall::open(path.as_ptr(), syscall::OREAD);
@@ -4225,7 +4266,6 @@ fn check_frame_pressure(memory_mib: u64) {
     let base = attach_segment(3, 0, capacity);
     let committed = commit_pressure_pages(zero, base, capacity, 0);
     check(committed >= capacity / 2 && committed < capacity, "exhaust the page-frame pool");
-    check(syscall::close(zero) == 0, "close pressure page source");
 
     let child = syscall::fork();
     if child == 0 {
@@ -4245,8 +4285,28 @@ fn check_frame_pressure(memory_mib: u64) {
         "close the failed mount transport and reap its peer");
     cmd::outln("frame-pressure-mount-failure-ok");
     // Allow the 9P server to fault in its request buffers on demand.
-    check(unsafe { syscall::syscall2(syscall::SYS_SEGFREE, base + committed - MOUNT_RESERVE, MOUNT_RESERVE) } == 0,
+    let reserve = committed - MOUNT_RESERVE;
+    check(unsafe { syscall::syscall2(syscall::SYS_SEGFREE, base + reserve, MOUNT_RESERVE) } == 0,
         "return 4 MiB of committed frames for the 9P phase");
+    let marker = base as *mut u8;
+    unsafe { marker.write_volatile(0x31) };
+    let child = syscall::fork();
+    check(child >= 0, "fork a resident segment larger than the remaining frame pool");
+    if child == 0 {
+        check(unsafe { marker.read_volatile() } == 0x31, "inherit the resident segment");
+        unsafe { marker.write_volatile(0x42) };
+        syscall::exit(0);
+    }
+    check(syscall::wait(child as i32) == 0 && unsafe { marker.read_volatile() } == 0x31,
+        "isolate writes to the resident segment under frame pressure");
+    let refilled = commit_pressure_pages(zero, base, capacity, reserve);
+    check(refilled < capacity, "exhaust the free frames after reaping the fork snapshot");
+    unsafe { marker.write_volatile(0x59) };
+    check(unsafe { marker.read_volatile() } == 0x59,
+        "write to the original page with no free frames after the snapshot exits");
+    check(unsafe { syscall::syscall2(syscall::SYS_SEGFREE, base + reserve, refilled - reserve) } == 0,
+        "return the frame reserve for the 9P phase");
+    check(syscall::close(zero) == 0, "close pressure page source");
     let mounted = syscall::mount(transport, -1, target.as_ptr().cast(), 0, core::ptr::null());
     if mounted < 0 {
         let mut error = [0; 128];
@@ -4272,6 +4332,239 @@ fn check_frame_pressure(memory_mib: u64) {
     cmd::outln(cmd::utoa(committed / SEGMENT_PAGE, &mut number));
     // Exit with the pressure segment still attached. The next run verifies
     // that the process teardown returns its pages to the allocator.
+}
+
+fn check_elf_break() {
+    let initial = syscall::brk(0);
+    check(initial != 0 && !(-4095..0).contains(&initial), "query the initial ELF break");
+    let base = (initial as u64).next_multiple_of(SEGMENT_PAGE);
+    let end = base + 2 * SEGMENT_PAGE;
+    check(syscall::brk(end as usize) == end as i64, "grow ELF break");
+    let first = base as *mut u8;
+    let last = (end - 1) as *mut u8;
+    check(unsafe { first.read_volatile() == 0 && last.read_volatile() == 0 },
+        "fault in zero-filled ELF heap pages");
+    THREAD_GATE.store(0, Ordering::Relaxed);
+    let stack = unsafe { core::slice::from_raw_parts_mut(first, (end - base) as usize) };
+    let thread = syscall::threadcreate(smoke_gated_thread, 0, stack);
+    check(thread > 0, "create a thread with a stack in the ELF heap");
+    check(syscall::brk((end - 1) as usize) == syscall::EBUSY && syscall::brk(0) == end as i64,
+        "reject shrinking into a live thread stack within the same heap page");
+    check(syscall::semrelease(&THREAD_GATE, 1) == 1 && syscall::threadwait(thread) == 37,
+        "join the thread using the ELF heap");
+    unsafe { first.write_volatile(0x46); last.write_volatile(0xa5); }
+    let zero = cmd::open_read("/dev/zero");
+    check(zero >= 0, "open zero for ELF heap buffer checks");
+    let short = base + 17;
+    check(syscall::brk(short as usize) == short as i64, "shrink ELF break");
+    let before = (short - 1) as *mut u8;
+    check(syscall::read(zero, before, 1) == 1, "accept the last byte of the ELF heap");
+    check(syscall::read(zero, before, 2) < 0 && syscall::read(zero, short as *mut u8, 1) < 0,
+        "reject buffers outside the exact ELF break within a mapped page");
+    unsafe { before.write_volatile(b'/'); }
+    check(syscall::open(before.cast(), syscall::OREAD) < 0,
+        "reject a path whose terminator lies past the ELF break");
+    check(syscall::read(zero, last, 1) < 0, "reject a buffer in an unmapped ELF heap page");
+    check(syscall::brk(end as usize) == end as i64, "regrow ELF break");
+    check(unsafe { first.read_volatile() == 0x46 && last.read_volatile() == 0 },
+        "retain the first heap page and discard the unmapped page");
+
+    unsafe { last.write_volatile(0x71); }
+    let peer = syscall::rfork(RFPROC | RFMEM);
+    check(peer >= 0, "share the ELF heap with an RFMEM peer");
+    if peer == 0 {
+        check(unsafe { last.read_volatile() } == 0x71, "map the shared heap page in the peer");
+        syscall::rendezvous(0xb401, 0);
+        syscall::rendezvous(0xb402, 0);
+        check(syscall::brk(0) == short as i64 && syscall::read(zero, last, 1) < 0,
+            "shrink the break and unmap the discarded page in the peer");
+        syscall::rendezvous(0xb403, 0);
+        syscall::rendezvous(0xb404, 0);
+        check(syscall::brk(0) == end as i64 && unsafe { last.read_volatile() } == 0,
+            "fault in a new zero-filled shared heap page in the peer");
+        syscall::exit(0);
+    }
+    syscall::rendezvous(0xb401, 0);
+    check(syscall::brk(short as usize) == short as i64, "shrink the ELF heap while it is shared");
+    syscall::rendezvous(0xb402, 0);
+    syscall::rendezvous(0xb403, 0);
+    check(syscall::brk(end as usize) == end as i64, "regrow the shared ELF heap");
+    syscall::rendezvous(0xb404, 0);
+    check(syscall::wait(peer as i32) == 0, "reap the shared heap peer");
+    check(syscall::brk(initial as usize) == initial && syscall::close(zero) == 0,
+        "restore the initial ELF break");
+}
+
+fn check_fork_cow() {
+    SHARED_DATA.store(0x35, Ordering::Release);
+    let mut stack = [0x62u8];
+    let marker = stack.as_mut_ptr();
+    let zero = cmd::open_read("/dev/zero");
+    check(zero >= 0, "open a source for a kernel write into a COW page");
+    let child = syscall::fork();
+    check(child >= 0, "fork with populated data and stack pages");
+    if child == 0 {
+        check(SHARED_DATA.load(Ordering::Acquire) == 0x35, "inherit initialized data");
+        SHARED_DATA.store(0x47, Ordering::Release);
+        check(syscall::read(zero, marker, 1) == 1 && unsafe { marker.read_volatile() } == 0,
+            "kernel write resolves a private stack page");
+        let grandchild = syscall::fork();
+        check(grandchild >= 0, "fork a COW child again");
+        if grandchild == 0 {
+            check(SHARED_DATA.load(Ordering::Acquire) == 0x47, "inherit the child's modified data");
+            SHARED_DATA.store(0x19, Ordering::Release);
+            syscall::exit(0);
+        }
+        check(syscall::wait(grandchild as i32) == 0 && SHARED_DATA.load(Ordering::Acquire) == 0x47,
+            "isolate the second generation's writes");
+        syscall::exit(0);
+    }
+    check(syscall::wait(child as i32) == 0 && SHARED_DATA.load(Ordering::Acquire) == 0x35
+        && unsafe { marker.read_volatile() } == 0x62, "preserve the original data and stack");
+    syscall::close(zero);
+}
+
+fn check_file_segments(path: *const u8) {
+    let fd = syscall::create3(path, syscall::ORDWR, 0o600);
+    check(fd >= 0 && syscall::write(fd, b"mapped".as_ptr(), 6) == 6,
+        "create backing file and advance its descriptor offset");
+    let size = 2 * SEGMENT_PAGE;
+    let base = unsafe { syscall::syscall4(syscall::SYS_SEGATTACH, 2, 0, size, fd as u64) };
+    check(base != 0 && !(-4095..0).contains(&base) && syscall::close(fd) == 0,
+        "attach a private file segment and close its descriptor");
+    let bytes = base as *mut u8;
+    check(unsafe { bytes.read_volatile() == b'm' && bytes.add(5).read_volatile() == b'd'
+        && bytes.add(6).read_volatile() == 0 && bytes.add(size as usize - 1).read_volatile() == 0 },
+        "fault from file offset zero and zero-fill through the end of the segment");
+    unsafe { bytes.write_volatile(b'p') };
+    let fd = syscall::open(path, syscall::OREAD);
+    let mut contents = [0; 6];
+    check(fd >= 0 && syscall::pread(fd, &mut contents, 0) == 6 && contents == *b"mapped",
+        "a private write leaves the backing file intact");
+    let shared = unsafe { syscall::syscall4(syscall::SYS_SEGATTACH, 5, 0, SEGMENT_PAGE, fd as u64) };
+    check(shared != 0 && !(-4095..0).contains(&shared) && syscall::close(fd) == 0,
+        "attach a read-only shared file segment");
+    check(unsafe { (shared as *const u8).read_volatile() } == b'm', "read the shared mapping");
+    let zero = cmd::open_read("/dev/zero");
+    check(zero >= 0 && syscall::read(zero, shared as *mut u8, 1) < 0, "reject writes into the read-only mapping");
+    check(unsafe { syscall::syscall4(syscall::SYS_SEGATTACH, 2, 0, size, zero as u64) } < 0,
+        "reject a device descriptor as file backing");
+    syscall::close(zero);
+    let fd = syscall::open(path, syscall::ORDWR);
+    check(fd >= 0, "reopen the backing file for shared writes");
+    let writable = unsafe { syscall::syscall4(syscall::SYS_SEGATTACH, 5, 0, size, fd as u64) };
+    check(writable != 0 && !(-4095..0).contains(&writable), "attach a writable shared mapping");
+    let data = writable as *mut u8;
+    unsafe { data.write_volatile(b'w') };
+    check(unsafe { (shared as *const u8).read_volatile() } == b'w', "share writes between file aliases");
+    check(syscall::pread(fd, &mut contents, 0) == 6 && contents == *b"wapped",
+        "read dirty mapped data through the file descriptor");
+    unsafe { data.add(1).write_volatile(b'i') };
+    check(unsafe { syscall::syscall2(syscall::SYS_SEGFLUSH, writable as u64, 2) } == 0,
+        "flush a shared file segment");
+    let child = syscall::fork();
+    check(child >= 0, "fork a shared file segment");
+    if child == 0 {
+        unsafe { data.add(2).write_volatile(b'n') };
+        syscall::exit(0);
+    }
+    check(syscall::wait(child as i32) == 0, "reap a child with a shared file mapping");
+    check(syscall::pread(fd, &mut contents, 0) == 6 && contents == *b"winped",
+        "observe shared file writes after the child exits");
+    let mapped_input = unsafe { core::slice::from_raw_parts(data, 3) };
+    check(syscall::pwrite(fd, mapped_input, 1) == 3, "write from a mapping of the destination file");
+    let mapped_output = unsafe { core::slice::from_raw_parts_mut(data, 3) };
+    check(syscall::pread(fd, mapped_output, 1) == 3, "read a file into a shared mapping of that file");
+    check(syscall::pread(fd, &mut contents, 0) == 6 && contents == *b"winned",
+        "preserve bytes across mapped I/O");
+    check(syscall::close(fd) == 0, "close the shared mapping's descriptor");
+    let fd = syscall::open(path, syscall::ORDWR | 0x10);
+    check(fd >= 0 && unsafe { data.read_volatile() } == 0
+        && unsafe { (shared as *const u8).read_volatile() } == 0, "invalidate file aliases on truncation");
+    check(syscall::pwrite(fd, b"x", SEGMENT_PAGE) == 1 && syscall::close(fd) == 0,
+        "write new backing data beyond the first page");
+    check(syscall::remove(path) == 0 && syscall::open(path, syscall::OREAD) < 0,
+        "unlink the mapped file");
+    let replacement = syscall::create3(path, syscall::ORDWR, 0o600);
+    check(replacement >= 0 && syscall::pwrite(replacement, b"z", SEGMENT_PAGE) == 1,
+        "create a replacement for the unlinked file");
+    check(unsafe { data.add(SEGMENT_PAGE as usize).read_volatile() } == b'x',
+        "fault in a page from the unlinked file after descriptor close");
+    unsafe { data.add(SEGMENT_PAGE as usize).write_volatile(b'y') };
+    check(unsafe { syscall::syscall2(syscall::SYS_SEGFLUSH, writable as u64 + SEGMENT_PAGE, 1) } == 0,
+        "flush a page of the unlinked file");
+    for address in [base, shared, writable] {
+        check(unsafe { syscall::syscall1(syscall::SYS_SEGDETACH, address as u64) } == 0, "detach file segment");
+    }
+    let mut replacement_data = [0];
+    check(syscall::pread(replacement, &mut replacement_data, SEGMENT_PAGE) == 1 && replacement_data == *b"z",
+        "leave the replacement file intact");
+    let replaced = unsafe { syscall::syscall4(syscall::SYS_SEGATTACH, 5, 0, size, replacement as u64) };
+    check(replaced != 0 && !(-4095..0).contains(&replaced) && syscall::close(replacement) == 0,
+        "attach a shared mapping of the replacement file");
+    unsafe { (replaced as *mut u8).add(SEGMENT_PAGE as usize).write_volatile(b'y') };
+    check(unsafe { syscall::syscall1(syscall::SYS_SEGDETACH, replaced as u64) } == 0,
+        "write back to the replacement file on detach");
+}
+
+fn check_swap_pressure(memory_mib: u64) {
+    let capacity = (memory_mib + 8) << 20;
+    let base = attach_segment(3, 0, capacity);
+    let pages = capacity / SEGMENT_PAGE;
+    let marker = |index: u64| (index as u32).wrapping_mul(0x1000193) ^ 0xa54e27d2;
+    let word = |index: u64| (base + index * SEGMENT_PAGE) as *mut u32;
+    for index in 0..pages {
+        unsafe { word(index).write_volatile(marker(index)) };
+    }
+
+    let sample = [0, 17, pages - 1];
+    let child = syscall::fork();
+    check(child >= 0, "fork a segment with resident and swapped pages");
+    if child == 0 {
+        for index in sample {
+            check(unsafe { word(index).read_volatile() } == marker(index), "restore a page in the fork snapshot");
+            unsafe { word(index).write_volatile(!marker(index)) };
+        }
+        let path = c"/bin/aux/procsmoke".as_ptr().cast();
+        let args = [path, c"exit".as_ptr().cast(), core::ptr::null()];
+        syscall::exec(path, args.as_ptr());
+        check(false, "exec a new image while the swap snapshot is resident");
+        syscall::exit(1);
+    }
+    check(syscall::wait(child as i32) == 0, "reap the swap snapshot child");
+
+    // Use different early pages so the parent hasn't restored them already.
+    let shared = [1, 18, pages - 2];
+    let child = syscall::rfork(RFPROC | RFMEM);
+    check(child >= 0, "share a segment with resident and swapped pages");
+    if child == 0 {
+        for index in shared {
+            check(unsafe { word(index).read_volatile() } == marker(index), "restore a shared page in the child");
+            unsafe { word(index).write_volatile(!marker(index)) };
+        }
+        syscall::exit(0);
+    }
+    check(syscall::wait(child as i32) == 0, "reap the shared swap child");
+    for index in shared {
+        check(unsafe { word(index).read_volatile() } == !marker(index), "observe restored shared pages in the parent");
+        unsafe { word(index).write_volatile(marker(index)) };
+    }
+
+    for index in (0..pages).rev() {
+        let actual = unsafe { word(index).read_volatile() };
+        if actual != marker(index) {
+            let mut number = [0; 20];
+            cmd::out(b"swap marker mismatch at page ");
+            cmd::out_str(cmd::utoa(index, &mut number));
+            cmd::out(b", expected ");
+            cmd::out_str(cmd::utoa(u64::from(marker(index)), &mut number));
+            cmd::out(b", got ");
+            cmd::outln(cmd::utoa(u64::from(actual), &mut number));
+            check(false, "restore the original page marker after swap and fork");
+        }
+    }
+    cmd::outln("swap-pressure-restored");
+    check(unsafe { syscall::syscall1(syscall::SYS_SEGDETACH, base) } == 0, "release resident and swapped pages");
 }
 
 fn check_segments() {
@@ -4596,12 +4889,27 @@ fn check_ata() {
     }
 }
 
-#[cfg(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86", target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64",
+    target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
+const SMP_CPU_LIMIT: usize = u8::MAX as usize + 1;
+
+#[cfg(any(target_arch = "x86", target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64",
+    target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
+fn wire_current_cpu(cpu: usize) -> bool {
+    let mut digits = [0; 20];
+    let digits = cmd::utoa(cpu as u64, &mut digits).as_bytes();
+    let mut command = *b"wired    ";
+    command[6..6 + digits.len()].copy_from_slice(digits);
+    ctl(syscall::getpid(), &command[..6 + digits.len()])
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64",
+    target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
 fn check_shared_segment_shootdown(target: usize) {
-    check((1..16).contains(&target), "invalid TLB test CPU");
+    check((1..SMP_CPU_LIMIT).contains(&target), "invalid TLB test CPU");
     check(ctl(syscall::getpid(), b"wired 0"), "wire freeing process to CPU 0");
     let base = attach_segment(5, 0, 3 * SEGMENT_PAGE);
-    let control = unsafe { AtomicU64::from_ptr((base + 2 * SEGMENT_PAGE) as *mut u64) };
+    let control = unsafe { AtomicUsize::from_ptr((base + 2 * SEGMENT_PAGE) as *mut usize) };
     let page = base as *mut u8;
     unsafe { page.write_volatile(0x72) };
     control.store(0, Ordering::Release);
@@ -4611,10 +4919,7 @@ fn check_shared_segment_shootdown(target: usize) {
     check(child >= 0, "fork with shared segment");
     if child == 0 {
         syscall::close(pipe[0]);
-        let mut command = *b"wired 00";
-        command[6] += (target / 10) as u8;
-        command[7] += (target % 10) as u8;
-        check(ctl(syscall::getpid(), &command) && current_cpu() == target, "wire TLB reader to remote CPU");
+        check(wire_current_cpu(target) && current_cpu() == target, "wire TLB reader to remote CPU");
         check(unsafe { page.read_volatile() } == 0x72, "warm the remote TLB with shared data");
         syscall::write_all(pipe[1], &[1]);
         while control.load(Ordering::Acquire) == 0 {
@@ -4666,11 +4971,26 @@ fn current_cpu() -> usize {
     id
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "x86", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
+fn current_cpu() -> usize {
+    let fd = syscall::open(c"/dev/smpstat".as_ptr().cast(), syscall::OREAD);
+    check(fd >= 0, "open scheduler status");
+    let mut buf = [0u8; 32];
+    let count = syscall::read(fd, buf.as_mut_ptr(), buf.len());
+    syscall::close(fd);
+    check(count > 0, "read scheduler status");
+    core::str::from_utf8(&buf[..count as usize]).ok()
+        .and_then(|text| text.split_once('\n'))
+        .and_then(|(line, _)| line.strip_prefix("cpu "))
+        .and_then(|id| id.trim().parse().ok())
+        .unwrap_or_else(|| syscall::exits("invalid scheduler CPU status"))
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
 fn check_smp_control() -> ! {
     check(ctl(syscall::getpid(), b"wired 0"), "wire process controller to CPU 0");
     let base = attach_segment(5, 0, SEGMENT_PAGE);
-    let progress = unsafe { AtomicU64::from_ptr(base as *mut u64) };
+    let progress = unsafe { AtomicUsize::from_ptr(base as *mut usize) };
     progress.store(0, Ordering::Relaxed);
     let child = syscall::fork();
     check(child >= 0, "fork remote process control target");
@@ -4701,44 +5021,145 @@ fn check_smp_control() -> ! {
     syscall::exit(0)
 }
 
-#[cfg(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86", target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64",
+    target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
 fn check_smp(cpus: usize) -> ! {
-    check((1..=16).contains(&cpus), "invalid SMP test CPU count");
+    check((1..=SMP_CPU_LIMIT).contains(&cpus), "invalid SMP test CPU count");
     let mut pipe = [-1; 2];
     check(syscall::pipe(&mut pipe) == 0, "create SMP results pipe");
-    let mut children = [0; 16];
-    for (cpu, slot) in children[..cpus].iter_mut().enumerate() {
-        let pid = syscall::fork();
-        check(pid >= 0, "fork SMP worker");
-        if pid == 0 {
-            let mut command = *b"wired 00";
-            command[6] += (cpu / 10) as u8;
-            command[7] += (cpu % 10) as u8;
-            let before = syscall::time(1);
-            check(ctl(syscall::getpid(), &command), "wire SMP worker");
-            check(current_cpu() == cpu, "execute user code on requested CPU");
-            check(syscall::sleep_ms(20) == 0 && syscall::time(1) >= before + 20,
-                "keep monotonic time after migration");
-            check(current_cpu() == cpu, "stay wired after blocking");
-            check(syscall::write(i64::from(pipe[1]), &[cpu as u8] as *const u8, 1) == 1,
-                "report SMP worker result");
-            syscall::exit(0);
+    // Leave room for the shell and other processes even at the maximum CPU count.
+    const BATCH_SIZE: usize = 32;
+    let mut children = [0; BATCH_SIZE];
+    for start in (0..cpus).step_by(BATCH_SIZE) {
+        let end = (start + BATCH_SIZE).min(cpus);
+        let batch = &mut children[..end - start];
+        for (cpu, slot) in (start..end).zip(batch.iter_mut()) {
+            let pid = syscall::fork();
+            check(pid >= 0, "fork SMP worker");
+            if pid == 0 {
+                let before = syscall::time(1);
+                check(wire_current_cpu(cpu), "wire SMP worker");
+                check(current_cpu() == cpu, "execute user code on requested CPU");
+                check(syscall::sleep_ms(20) == 0 && syscall::time(1) >= before + 20,
+                    "keep monotonic time after migration");
+                check(current_cpu() == cpu, "stay wired after blocking");
+                check(syscall::write(i64::from(pipe[1]), &[cpu as u8] as *const u8, 1) == 1,
+                    "report SMP worker result");
+                syscall::exit(0);
+            }
+            *slot = pid;
         }
-        *slot = pid;
+        let mut seen = [false; BATCH_SIZE];
+        for pid in batch {
+            // Wait before reading so an unsuccessful worker cannot hang the test.
+            check(syscall::wait(*pid as i32) == 0, "reap SMP worker");
+            let mut id = 0;
+            check(syscall::read(i64::from(pipe[0]), &mut id, 1) == 1, "receive SMP worker result");
+            let cpu = usize::from(id);
+            check((start..end).contains(&cpu) && !seen[cpu - start], "all CPUs execute user code");
+            seen[cpu - start] = true;
+        }
     }
     syscall::close(i64::from(pipe[1]));
-    let mut seen = 0u32;
-    for _ in 0..cpus {
-        let mut cpu = 0;
-        check(syscall::read(i64::from(pipe[0]), &mut cpu, 1) == 1 && usize::from(cpu) < cpus,
-            "receive SMP worker result");
-        seen |= 1 << cpu;
-    }
-    check(seen == (1 << cpus) - 1, "all CPUs execute user code");
-    for pid in &children[..cpus] {
-        check(syscall::wait(*pid as i32) == 0, "reap SMP worker");
-    }
+    syscall::close(i64::from(pipe[0]));
     cmd::outln("smp-smoke-ok");
+    syscall::exit(0)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64",
+    target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
+fn wait_smp_thread_phase(progress: &AtomicUsize, phase: usize) {
+    let deadline = syscall::time(1) + 5_000;
+    while progress.load(Ordering::Acquire) < phase {
+        check(syscall::time(1) < deadline, "SMP thread rendezvous timed out");
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64",
+    target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
+extern "C" fn smp_thread_entry(argument: usize) {
+    let cpu = argument & (SEGMENT_PAGE as usize - 1);
+    let page = (argument - cpu) as *const u8;
+    let progress = unsafe { AtomicUsize::from_ptr(page.add(SEGMENT_PAGE as usize).cast_mut().cast()) };
+    check(wire_current_cpu(cpu) && current_cpu() == cpu, "wire shared-address-space thread");
+    set_fp_marker(0x3ff0_0000_0000_0031);
+    check(unsafe { page.read_volatile() } == 0x72, "warm remote thread's TLB");
+    progress.store(1, Ordering::Release);
+    wait_smp_thread_phase(progress, 2);
+    check(unsafe { page.read_volatile() } == 0, "thread reloads freed page from shared root");
+
+    let private = attach_segment(3, 0, 2 * SEGMENT_PAGE);
+    let first = private as *mut u8;
+    let second = (private + SEGMENT_PAGE) as *mut u8;
+    unsafe { first.write_volatile(0x53); second.write_volatile(0x29); }
+    let published = unsafe { AtomicUsize::from_ptr((progress as *const AtomicUsize).add(1).cast_mut().cast()) };
+    published.store(private as usize, Ordering::Relaxed);
+    progress.store(3, Ordering::Release);
+    wait_smp_thread_phase(progress, 4);
+    unsafe { first.write_volatile(0x76); }
+    progress.store(5, Ordering::Release);
+    wait_smp_thread_phase(progress, 6);
+    check(unsafe { first.read_volatile() == 0 && second.read_volatile() == 0 },
+        "thread sees segment shrink, regrowth, and page release from its peer");
+    check(unsafe { syscall::syscall1(syscall::SYS_SEGDETACH, private) } == 0, "detach segment from the remote thread");
+    check(syscall::sleep_ms(20) == 0 && current_cpu() == cpu, "resume blocked thread on its wired CPU");
+    check(fp_marker() == 0x3ff0_0000_0000_0031, "remote thread retains floating-point registers");
+    syscall::threadexit(37);
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64",
+    target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
+fn check_smp_threads(cpu: usize) -> ! {
+    check((1..SMP_CPU_LIMIT).contains(&cpu), "invalid SMP thread target");
+    check(ctl(syscall::getpid(), b"wired 0") && current_cpu() == 0, "wire thread group leader");
+    let base = attach_segment(5, 0, 2 * SEGMENT_PAGE);
+    let progress = unsafe { AtomicUsize::from_ptr((base + SEGMENT_PAGE) as *mut usize) };
+    unsafe { (base as *mut u8).write_volatile(0x72) };
+    let child = syscall::fork();
+    check(child >= 0, "fork the shared page invalidator");
+    if child == 0 {
+        check(ctl(syscall::getpid(), b"wired 0"), "wire the shared page invalidator");
+        wait_smp_thread_phase(progress, 1);
+        check(unsafe { syscall::syscall2(syscall::SYS_SEGFREE, base, SEGMENT_PAGE) } == 0,
+            "free the page mapped by another process and its running thread");
+        progress.store(2, Ordering::Release);
+        syscall::exit(0);
+    }
+    let stack = unsafe { &mut (*core::ptr::addr_of_mut!(SMOKE_THREAD_STACK)).0 };
+    set_fp_marker(0x3ff0_0000_0000_002a);
+    let tid = syscall::threadcreate(smp_thread_entry, base as usize | cpu, stack);
+    check(tid > 0, "create shared-address-space SMP thread");
+    check(syscall::wait(child as i32) == 0, "reap the shared page invalidator");
+    wait_smp_thread_phase(progress, 3);
+    let code = smp_thread_entry as *const () as u64;
+    check(unsafe { syscall::syscall2(syscall::SYS_SEGFLUSH, code, 1) } == 0,
+        "synchronize instructions while a remote thread uses the shared address space");
+    let published = unsafe { AtomicUsize::from_ptr((base + SEGMENT_PAGE + core::mem::size_of::<usize>() as u64) as *mut usize) };
+    let private = published.load(Ordering::Relaxed) as u64;
+    let first = private as *mut u8;
+    check(unsafe { first.read_volatile() } == 0x53, "see the segment attached by the remote thread");
+    let snapshot = syscall::fork();
+    check(snapshot >= 0, "fork while another CPU is using a private segment");
+    if snapshot == 0 {
+        wait_smp_thread_phase(progress, 5);
+        check(unsafe { first.read_volatile() } == 0x53, "remote thread's COW write preserves the snapshot");
+        unsafe { first.write_volatile(0xc4); }
+        syscall::exit(0);
+    }
+    progress.store(4, Ordering::Release);
+    check(syscall::wait(snapshot as i32) == 0 && unsafe { first.read_volatile() } == 0x76,
+        "preserve the thread's write after the snapshot modifies its own copy");
+    check(unsafe { syscall::syscall2(syscall::SYS_SEGBRK, private, private + SEGMENT_PAGE) } == 0
+        && unsafe { syscall::syscall2(syscall::SYS_SEGBRK, private, private + 2 * SEGMENT_PAGE) } == 0
+        && unsafe { syscall::syscall2(syscall::SYS_SEGFREE, private, SEGMENT_PAGE) } == 0,
+        "change a live thread group's segment from its leader");
+    progress.store(6, Ordering::Release);
+    check(syscall::threadwait(tid) == 37, "join remote thread and receive its status");
+    check(unsafe { syscall::syscall2(syscall::SYS_SEGFLUSH, private, SEGMENT_PAGE) } < 0,
+        "remove the remote thread's detached segment from the leader");
+    check(fp_marker() == 0x3ff0_0000_0000_002a, "leader retains a distinct floating-point context");
+    cmd::outln("threads-smp-ok");
     syscall::exit(0)
 }
 
@@ -4813,6 +5234,34 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
             cmd::outln("segments-smoke-ok");
             syscall::exit(0);
         }
+        Some("elf-break") => {
+            check_elf_break();
+            cmd::outln("elf-break-ok");
+            syscall::exit(0);
+        }
+        Some("fork-cow") => {
+            check_fork_cow();
+            cmd::outln("fork-cow-ok");
+            syscall::exit(0);
+        }
+        Some("file-segments") => {
+            let path = if argc == 3 {
+                unsafe { *(argv as *const *const u8).add(2) }
+            } else {
+                c"/tmp/procsmoke-segfile".as_ptr().cast()
+            };
+            check_file_segments(path);
+            cmd::outln("file-segments-ok");
+            syscall::exit(0);
+        }
+        Some("swap-pressure") => {
+            let memory_mib = cmd::arg(argc as usize, argv as *const *const u8, 2)
+                .and_then(cmd::parse_u64).unwrap_or(0);
+            check((64..=512).contains(&memory_mib), "swap pressure requires 64 to 512 MiB");
+            check_swap_pressure(memory_mib);
+            cmd::outln("swap-pressure-ok");
+            syscall::exit(0);
+        }
         #[cfg(target_arch = "loongarch64")]
         Some("segment-nx") => {
             check_segment_nx();
@@ -4830,7 +5279,8 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
                 "exec allows the previous segment address to be reused without exposing old contents");
             syscall::exit(0);
         }
-        #[cfg(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(any(target_arch = "x86", target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64",
+            target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
         Some("segments-smp") => {
             let target = cmd::arg(argc as usize, argv as *const *const u8, 2)
                 .map(|arg| arg.parse().unwrap_or(0)).unwrap_or(1);
@@ -4838,10 +5288,15 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
             cmd::outln("segments-smp-smoke-ok");
             syscall::exit(0);
         }
-        #[cfg(any(target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(any(target_arch = "x86", target_arch = "mips64", target_arch = "x86_64", target_arch = "aarch64",
+            target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
         Some("smp") => check_smp(cmd::arg(argc as usize, argv as *const *const u8, 2)
             .and_then(|arg| arg.parse().ok()).unwrap_or(0)),
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64",
+            target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
+        Some("threads-smp") => check_smp_threads(cmd::arg(argc as usize, argv as *const *const u8, 2)
+            .and_then(|arg| arg.parse().ok()).unwrap_or(0)),
+        #[cfg(any(target_arch = "x86", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
         Some("smp-control") => check_smp_control(),
         #[cfg(target_arch = "x86_64")]
         Some("tlb") => {
@@ -4997,6 +5452,7 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
             syscall::exit(0);
         }
         Some("mount-cache") => check_mount_cache(),
+        Some("full-fd-open") => check_open_without_free_fd(),
         Some("mount-errors") => check_mount_errors(),
         Some("mount-io") => check_mount_io(),
         Some("mount-mutations") => check_mount_mutations(),

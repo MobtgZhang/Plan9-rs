@@ -87,8 +87,11 @@ ofboot: build-tool
 OF_QEMU_sparc64 ?= qemu-system-sparc64
 OF_QEMU_power64 ?= qemu-system-ppc64
 OF_QEMU_ppc32 ?= qemu-system-ppc
+T1_SIMULATOR ?= qemu-system-sparc64
+T1_FIRMWARE ?=
 OF_MACHINE_sparc64 := sun4u
 OF_MACHINE_power64 := pseries
+OF_SMP_power64 = -smp $(SMP)
 SPARC64_MEMORY_FW := $(PROJECT_ROOT)/build/firmware/openbios-sparc64.elf
 OF_SEED_sparc64 := --firmware-seed
 OF_QEMU_DEVICES_power64 ?= -netdev user,id=pseries0 -device e1000e,netdev=pseries0,mac=52:54:00:12:34:56 -netdev user,id=pseries1,net=10.0.3.0/24 -device virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=pseries1,mac=52:54:00:12:34:57
@@ -101,7 +104,7 @@ OF_NET_NIC = $(QEMU_NIC)$(OF_NET_PCI_$(ARCH))$(OF_NET_IOMMU)
 define run-of-smoke
 	$(validate-memory)
 	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --open-firmware $(OF_SEED_$(ARCH)) $(OF_SMOKE_FLAGS) "$(ARCH)" "$(BUILD_DIR)/$(OF_SMOKE_LOG)" -- \
-		$(OF_QEMU_$(ARCH)) -M $(OF_MACHINE_$(ARCH)) -m $(MEM) -vga none -display none -serial stdio -monitor none -audiodev none,id=audio0 \
+		$(OF_QEMU_$(ARCH)) -M $(OF_MACHINE_$(ARCH)) $(OF_SMP_$(ARCH)) -m $(MEM) -vga none -display none -serial stdio -monitor none -audiodev none,id=audio0 \
 		$(if $(OF_BIOS_$(ARCH)),-bios "$(OF_BIOS_$(ARCH))") \
 		-kernel "$(BUILD_DIR)/plan9-ofboot.elf" -initrd "$(BUILD_DIR)/rootfs.cpio" $(OF_QEMU_DEVICES)
 endef
@@ -126,6 +129,12 @@ ofboot-smoke: ofboot
 endif
 
 OF_SMOKE_LOG = ofboot-serial.log
+
+ifeq ($(ARCH),sparc64)
+.PHONY: t1-smoke
+t1-smoke: ofboot
+	python3 "$(PROJECT_ROOT)/scripts/sparc64-t1-smoke.py" "$(T1_SIMULATOR)" "$(T1_FIRMWARE)" "$(BUILD_DIR)" --cpus "$(SMP)"
+endif
 
 check-all: build-tool
 	$(CARGO_CMD) run -p build-tool -- check-all
@@ -177,7 +186,7 @@ QEMU_MACHINE_riscv64 = -M virt -device VGA $(QEMU_UEFI_KEYBOARD) $(QEMU_VIRT_KEY
 QEMU_VIRT_KEYBOARD_loongarch64 = -device virtio-keyboard-pci
 QEMU_MACHINE_loongarch64 = -M virt -cpu la464 -device VGA $(QEMU_UEFI_KEYBOARD) $(QEMU_VIRT_KEYBOARD_loongarch64)
 SMP ?= 4
-QEMU_MACHINE_x86 = -M q35 -cpu qemu32
+QEMU_MACHINE_x86 = -M q35 -cpu qemu32 $(if $(filter x86-probe,$(BOOT_ARCH)),,-smp $(SMP))
 QEMU_MACHINE_x86-compat = -M q35 -cpu max -smp $(SMP)
 QEMU_MACHINE_x86-probe = $(QEMU_MACHINE_x86)
 QEMU_MIPS_ACCEL ?= -accel tcg,thread=multi
@@ -262,7 +271,7 @@ $(IA32_FIRMWARE_CODE) $(IA32_FIRMWARE_VARS): $(IA32_FIRMWARE_DIR)/edk2-i386-%.fd
 		mv "$$temporary" "$@"
 
 ifneq ($(filter x86 x86-compat x86-probe,$(BOOT_ARCH)),)
-run run-console run-serial boot-smoke init-recovery-smoke net-smoke mount-smoke native-abi-smoke native-9p-smoke kernel-test panic-smoke rootdisk-smoke filesystem-smoke memory-smoke rc-diff acid-smoke: $(filter $(IA32_FIRMWARE_CODE) $(IA32_FIRMWARE_VARS),$(UEFI_FW) $(UEFI_VARS))
+run run-console run-serial boot-smoke init-recovery-smoke net-smoke mount-smoke native-abi-smoke native-9p-smoke kernel-test panic-smoke rootdisk-smoke filesystem-smoke memory-smoke smp-stress swap-smoke rc-diff acid-smoke: $(filter $(IA32_FIRMWARE_CODE) $(IA32_FIRMWARE_VARS),$(UEFI_FW) $(UEFI_VARS))
 endif
 
 firmware-mips64el: $(MIPS_FIRMWARE)
@@ -275,15 +284,17 @@ $(MIPS_FIRMWARE):
 		mv "$$temporary" "$@"
 
 ifeq ($(ARCH):$(UEFI_FW),mips64el:$(MIPS_FIRMWARE))
-run run-console run-serial boot-smoke init-recovery-smoke net-smoke aan-smoke tls-smoke mount-smoke run-native-abi native-9p-smoke kernel-test panic-smoke rootdisk-smoke filesystem-smoke memory-smoke smp-stress rc-diff acid-smoke xhci-smoke password-smoke: firmware-mips64el
+run run-console run-serial boot-smoke init-recovery-smoke net-smoke aan-smoke tls-smoke mount-smoke run-native-abi native-9p-smoke kernel-test panic-smoke rootdisk-smoke filesystem-smoke memory-smoke smp-stress swap-smoke rc-diff acid-smoke xhci-smoke password-smoke: firmware-mips64el
 endif
 
 run: QEMU_OUTPUT = -display gtk $(if $(filter mips64el,$(ARCH)),-serial stdio)
 run-console: QEMU_OUTPUT = -display none -serial stdio
 run-serial: QEMU_OUTPUT = -display none -serial file:"$(BUILD_DIR)/serial.log"
 boot-smoke net-smoke mount-smoke native-9p-smoke native-abi-smoke rootdisk-smoke filesystem-smoke smp-stress rc-diff acid-smoke: QEMU_OUTPUT = -display none -serial stdio
-boot-smoke init-recovery-smoke run-native-abi rootdisk-smoke smp-stress: QEMU_MACHINE_x86_64 = -cpu qemu64,+rdtscp -smp $(SMP)
+run run-console run-serial boot-smoke init-recovery-smoke run-native-abi rootdisk-smoke smp-stress: QEMU_MACHINE_x86_64 = -cpu qemu64,+rdtscp -smp $(SMP)
 run run-console run-serial init-recovery-smoke run-native-abi smp-stress: QEMU_MACHINE_aarch64 += -smp $(SMP)
+run run-console run-serial smp-stress: QEMU_MACHINE_riscv64 += -smp $(SMP)
+run run-console run-serial smp-stress: QEMU_MACHINE_loongarch64 += -smp $(SMP)
 boot-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" "$(ARCH)" "$(BUILD_DIR)/smoke-serial.log" --
 ifeq ($(ARCH),x86_64)
 .PHONY: ac97-smoke ahci-smoke
@@ -492,7 +503,56 @@ init-recovery-smoke: QEMU_OUTPUT = -display none -serial stdio
 init-recovery-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --init-recovery "$(ARCH)" "$(BUILD_DIR)/init-recovery-serial.log" --
 endif
 STRESS_SECONDS ?= 60
+ifeq ($(ARCH),ppc32)
+PPC32_BOOKE_MACHINE ?= ppce500
+PPC32_BOOKE_QEMU = $(OF_QEMU_ppc32) -accel tcg,thread=multi -M $(PPC32_BOOKE_MACHINE) -cpu e500mc \
+	-smp $(SMP) -m "$(MEM)" -nographic -monitor none -serial stdio -nic none \
+	-kernel "$(BUILD_DIR)/kernel/plan9_kernel.elf" -initrd "$(BUILD_DIR)/rootfs.cpio"
+smp-stress: ofboot
+	$(validate-memory)
+	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --epapr --memory-mib "$(MEM)" \
+		--smp-stress-seconds "$(STRESS_SECONDS)" "$(ARCH)" "$(BUILD_DIR)/smp-stress-serial.log" -- \
+		$(PPC32_BOOKE_QEMU)
+
+.PHONY: booke-swap-smoke
+booke-swap-smoke: ofboot
+	$(validate-memory)
+	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --epapr --memory-mib "$(MEM)" --swap-pressure \
+		"$(ARCH)" "$(BUILD_DIR)/booke-swap-serial.log" -- $(PPC32_BOOKE_QEMU)
+else ifeq ($(ARCH),power64)
+smp-stress: OF_SMOKE_FLAGS = --smp-stress-seconds "$(STRESS_SECONDS)"
+smp-stress: OF_SMOKE_LOG = smp-stress-serial.log
+smp-stress: ofboot
+	$(run-of-smoke)
+else ifneq ($(filter $(ARCH),x86 x86_64 aarch64 mips64el riscv64 loongarch64),)
+UEFI_SMP_STRESS = smp-stress
 smp-stress: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --smp-stress-seconds "$(STRESS_SECONDS)" "$(ARCH)" "$(BUILD_DIR)/smp-stress-serial.log" --
+else
+smp-stress:
+	@echo "ARCH=$(ARCH) has no SMP stress target." >&2
+	@exit 1
+endif
+
+.PHONY: swap-smoke
+ifeq ($(ARCH),ppc32)
+swap-smoke: ofboot
+	$(validate-memory)
+	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --open-firmware --memory-mib "$(MEM)" --swap-pressure \
+		"$(ARCH)" "$(BUILD_DIR)/swap-serial.log" -- $(PPC32_QEMU) -serial stdio
+else ifneq ($(filter $(ARCH),power64 sparc64),)
+swap-smoke: OF_SMOKE_FLAGS = --swap-pressure
+swap-smoke: OF_SMOKE_LOG = swap-serial.log
+swap-smoke: ofboot
+	$(run-of-smoke)
+else ifneq ($(filter $(BOOT_ARCH),x86 x86_64 x86-compat aarch64 riscv64 loongarch64 mips64el),)
+swap-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --swap-pressure "$(ARCH)" "$(BUILD_DIR)/swap-serial.log" --
+swap-smoke: QEMU_OUTPUT = -display none -serial stdio
+swap-smoke: QEMU_MACHINE_x86_64 = -cpu qemu64,+rdtscp -smp $(SMP)
+swap-smoke: QEMU_MACHINE_aarch64 += -smp $(SMP)
+swap-smoke: QEMU_MACHINE_riscv64 += -smp $(SMP)
+swap-smoke: QEMU_MACHINE_loongarch64 += -smp $(SMP)
+UEFI_SWAP_SMOKE = swap-smoke
+endif
 acid-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --acid "$(PLAN9PORT)/bin/acid" $(if $(NATIVE_ACID_ISO),--native-acid-iso "$(NATIVE_ACID_ISO)") "$(ARCH)" "$(BUILD_DIR)/acid-serial.log" --
 
 kernel-test: BUILD_DIR := $(PROJECT_ROOT)/build/$(ARCH)/kernel-test
@@ -559,7 +619,7 @@ panic-smoke: build-tool
 endif
 
 ifneq ($(ARCH),ppc32)
-run run-console run-serial boot-smoke cpu-smoke $(UEFI_TLS_SMOKE) $(UEFI_INIT_RECOVERY_SMOKE) $(UEFI_PASSWORD_SMOKE) $(AMD64_DEVICE_SMOKES) $(USB_DEVICE_SMOKES) plumb-smoke $(UEFI_NET_SMOKE) $(UEFI_AAN_SMOKE) $(UEFI_MOUNT_SMOKE) $(UEFI_NATIVE_9P_SMOKE) run-native-abi $(UEFI_ROOTDISK_SMOKE) $(UEFI_FILESYSTEM_SMOKE) $(UEFI_MEMORY_SMOKE) smp-stress rc-diff acid-smoke: iso
+run run-console run-serial boot-smoke cpu-smoke $(UEFI_TLS_SMOKE) $(UEFI_INIT_RECOVERY_SMOKE) $(UEFI_PASSWORD_SMOKE) $(AMD64_DEVICE_SMOKES) $(USB_DEVICE_SMOKES) plumb-smoke $(UEFI_NET_SMOKE) $(UEFI_AAN_SMOKE) $(UEFI_MOUNT_SMOKE) $(UEFI_NATIVE_9P_SMOKE) run-native-abi $(UEFI_ROOTDISK_SMOKE) $(UEFI_FILESYSTEM_SMOKE) $(UEFI_MEMORY_SMOKE) $(UEFI_SMP_STRESS) $(UEFI_SWAP_SMOKE) rc-diff acid-smoke: iso
 	$(validate-memory)
 	@test -f "$(UEFI_FW)" || { echo "No UEFI firmware for $(ARCH); set UEFI_FW_$(BOOT_ARCH)." >&2; exit 1; }
 	@if [ "$(ARCH)" = "riscv64" ] || [ -n "$(UEFI_VARS)" ]; then \
@@ -594,6 +654,7 @@ help:
 	@echo "  boot-smoke   - Test the GOP menu, graphical keyboard and shell for UEFI system images"
 	@echo "                 ARCH=x86-probe tests IA32 paging, PIT, ring 3 and protection faults"
 	@echo "  ofboot-smoke - Test the Open Firmware system"
+	@echo "  t1-smoke     - Test SPARC64 on T1 with T1_SIMULATOR and T1_FIRMWARE"
 	@echo "  net-smoke    - Test DHCP, ICMP, TCP and UDP in QEMU"
 	@echo "  mount-smoke  - Test authenticated 9P mounts and remote file operations in QEMU"
 	@echo "  native-9p-smoke - Test factotum, Fossil and Venti with PLAN9PORT=/path/to/plan9port"
@@ -608,6 +669,7 @@ help:
 	@echo "  filesystem-smoke - Check FAT32 read/write and EXT4, NTFS, UFS reads in QEMU"
 	@echo "  init-recovery-smoke - Restart PID 1 while preserving the active login"
 	@echo "  memory-smoke - Check usable RAM in the kernel"
+	@echo "  swap-smoke   - Check disk-backed page eviction, restoration and slot reuse (512 MiB or smaller)"
 	@echo "  memory-matrix - Test 512 MiB, 1, 2, 4 and 8 GiB on 64-bit ports (ppc32: 256, 512, 1024 MiB)"
 	@echo "  firmware-sparc64 - Build the OpenBIOS image for the 8 GiB test"
 	@echo "  ahci-smoke     - Test AMD64 AHCI block I/O across two controllers in QEMU"
