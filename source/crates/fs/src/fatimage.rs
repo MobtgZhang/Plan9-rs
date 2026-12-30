@@ -918,7 +918,7 @@ fn choose_alias(name: &str, entries: &[Entry], code_page: FatCodePage) -> Result
             name: *alias,
             ..FatDirEntry::default()
         };
-        let alias = raw.name_str();
+        let alias = raw.name_with_code_page(code_page);
         entries.iter().any(|entry| entry.matches(&alias, code_page))
     };
     let mut short = [b' '; 11];
@@ -1090,9 +1090,23 @@ mod tests {
     #[test]
     fn alternate_oem_code_pages_apply_to_indexed_and_uncached_lookup() {
         let fixtures = [
+            (FatCodePage::Cp720, 0x9d, "إ.TXT", "إ.txt"),
+            (FatCodePage::Cp737, 0x9d, "Ζ.TXT", "ζ.txt"),
+            (FatCodePage::Cp775, 0x9d, "Ø.TXT", "ø.txt"),
             (FatCodePage::Cp850, 0x9d, "Ø.TXT", "ø.txt"),
             (FatCodePage::Cp852, 0xa4, "Ą.TXT", "ą.txt"),
+            (FatCodePage::Cp855, 0x9d, "Ю.TXT", "ю.txt"),
+            (FatCodePage::Cp857, 0x9d, "Ø.TXT", "ø.txt"),
+            (FatCodePage::Cp858, 0xd5, "€.TXT", "€.txt"),
+            (FatCodePage::Cp860, 0x9d, "Ù.TXT", "ù.txt"),
+            (FatCodePage::Cp861, 0x9d, "Ø.TXT", "ø.txt"),
+            (FatCodePage::Cp862, 0x80, "א.TXT", "א.txt"),
+            (FatCodePage::Cp863, 0x9d, "Ù.TXT", "ù.txt"),
+            (FatCodePage::Cp864, 0x25, "٪.TXT", "٪.txt"),
+            (FatCodePage::Cp865, 0x9d, "Ø.TXT", "ø.txt"),
             (FatCodePage::Cp866, 0x8f, "П.TXT", "п.txt"),
+            (FatCodePage::Cp869, 0x9d, "Έ.TXT", "έ.txt"),
+            (FatCodePage::Cp874, 0xa1, "ก.TXT", "ก.txt"),
         ];
         for (code_page, byte, uppercase, lowercase) in fixtures {
             let (disk, default) = disk();
@@ -1113,6 +1127,33 @@ mod tests {
             image.rename(id, ROOT, "新文件.txt").unwrap();
             let reopened = FatImage::with_code_page(Box::new(Device(disk)), code_page).unwrap();
             assert_eq!(reopened.lookup(ROOT, uppercase.as_bytes()), Err(Error::Enoent));
+            assert!(reopened.lookup(ROOT, "新文件.txt".as_bytes()).is_ok());
+        }
+    }
+
+    #[test]
+    fn double_byte_oem_names_keep_field_boundaries_and_trail_bytes() {
+        let fixtures = [
+            (FatCodePage::Cp932, b"\x05\x40      \x95\x5cX", "蕁.表X"),
+            (FatCodePage::Cp932, b"ABCDEFG\x95\x40AB", "ABCDEFG\u{f0095}.@AB"),
+            (FatCodePage::Cp932, b"\x95\x7fZ     TXT", "\u{f0095}\u{7f}Z.TXT"),
+            (FatCodePage::Cp936, b"\xd6\xd0\xce\xc4    TXT", "中文.TXT"),
+            (FatCodePage::Cp949, b"\xc7\xd1\xb1\xdb    TXT", "한글.TXT"),
+            (FatCodePage::Cp950, b"\xc1\x63\xc5\xe9    TXT", "繁體.TXT"),
+        ];
+        for (code_page, bytes, name) in fixtures {
+            let (disk, default) = disk();
+            let root_sector = default.volume.cluster_sector(2).unwrap();
+            let mut sector = [0; 512];
+            sector[..11].copy_from_slice(bytes);
+            disk.sectors.lock().insert(root_sector, sector);
+            let image = FatImage::with_code_page(Box::new(Device(disk.clone())), code_page).unwrap();
+            let id = image.lookup(ROOT, name.as_bytes()).unwrap();
+            assert_eq!(image.node_info(id).unwrap().name, name.as_bytes());
+            image.check_writable().unwrap();
+            assert_eq!(image.lookup(ROOT, name.as_bytes()), Ok(id));
+            image.rename(id, ROOT, "新文件.txt").unwrap();
+            let reopened = FatImage::with_code_page(Box::new(Device(disk)), code_page).unwrap();
             assert!(reopened.lookup(ROOT, "新文件.txt".as_bytes()).is_ok());
         }
     }

@@ -286,13 +286,7 @@ impl Dev for FsDev {
                 "rw" => WRITE_VIEW,
                 "noexec" => NOEXEC_VIEW,
                 _ => {
-                    let requested = match option {
-                        "cp437" => FatCodePage::Cp437,
-                        "cp850" => FatCodePage::Cp850,
-                        "cp852" => FatCodePage::Cp852,
-                        "cp866" => FatCodePage::Cp866,
-                        _ => return Err(DevError::Einval),
-                    };
+                    let requested = FatCodePage::from_mount_option(option).ok_or(DevError::Einval)?;
                     if code_page.replace(requested).is_some() {
                         return Err(DevError::Einval);
                     }

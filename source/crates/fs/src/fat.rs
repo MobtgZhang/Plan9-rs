@@ -313,14 +313,17 @@ impl FatDirEntry {
 
     pub fn name_with_code_page(&self, code_page: FatCodePage) -> String {
         let mut name = alloc::string::String::new();
-        for (index, &byte) in self.name[..8].iter().take_while(|&&byte| byte != b' ').enumerate() {
-            // FAT escapes a leading OEM 0xe5 so it cannot look like a deleted slot.
-            name.push(code_page.decode(if index == 0 && byte == 0x05 { 0xe5 } else { byte }));
+        let mut fields = self.name;
+        // FAT escapes a leading OEM 0xe5 so it cannot look like a deleted slot.
+        if fields[0] == 0x05 {
+            fields[0] = 0xe5;
         }
-        let extension = self.name[8..].iter().copied().take_while(|&byte| byte != b' ');
-        if self.name[8] != b' ' {
+        let stem = fields[..8].split(|&byte| byte == b' ').next().unwrap();
+        let extension = fields[8..].split(|&byte| byte == b' ').next().unwrap();
+        code_page.append(stem, &mut name);
+        if !extension.is_empty() {
             name.push('.');
-            name.extend(extension.map(|byte| code_page.decode(byte)));
+            code_page.append(extension, &mut name);
         }
         name
     }

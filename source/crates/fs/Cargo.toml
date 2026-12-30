@@ -7,6 +7,7 @@ edition = "2021"
 std = ["plan9_libventi/std", "dep:plan9-servers", "dep:zeroize", "dep:libc"]
 
 [dependencies]
+encoding_rs = { version = "0.8.41", default-features = false }
 plan9-common = { path = "../common", features = ["alloc"] }
 plan9-servers = { path = "../servers", optional = true }
 plan9_libventi = { path = "../libventi", features = ["alloc"] }

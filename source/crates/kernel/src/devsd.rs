@@ -728,52 +728,29 @@ impl Dev for SdDev {
 
     fn read(&mut self, ch: &mut Chan, buf: &mut [u8], offset: u64) -> Result<usize, DevError> {
         let qid = ch.qid;
+        if qid.path == sd_qid::QTOPDIR {
+            // The VFS walks the newline-delimited names to build directory stat records.
+            let mut names = [0; SD_MAX_UNITS * 4];
+            let mut count = 0;
+            for unit in 0..SD_MAX_UNITS {
+                if self.get_unit(unit).is_some_and(|unit| unit.online.load(Ordering::SeqCst)) {
+                    names[count..count + 4].copy_from_slice(&[b's', b'd', b'0' + unit as u8, b'\n']);
+                    count += 4;
+                }
+            }
+            return Ok(dev::read_bytes(&names[..count], buf, offset));
+        }
         let unit = sd_qid::unit(qid.path);
         
         // Get unit reference
         let unit_ref = self.get_unit(unit).ok_or(DevError::Enoent)?;
         
         // Check if unit is online
-        if qid.path != sd_qid::QTOPDIR && !unit_ref.online.load(Ordering::SeqCst) {
+        if !unit_ref.online.load(Ordering::SeqCst) {
             return Err(DevError::Eio);
         }
         
         match qid.path & 0xF {
-            sd_qid::QTOPDIR => {
-                // Read directory - list units
-                let mut pos = 0;
-                let unit_dir_size = 64; // Approximate dir entry size
-                let start_idx = (offset / unit_dir_size as u64) as usize;
-                
-                let units_slice: &[Option<SdUnit>; SD_MAX_UNITS] = unsafe { &(*self.units.get()) };
-                for (_i, unit_opt) in units_slice.iter().enumerate().skip(start_idx) {
-                    if let Some(ref u) = unit_opt {
-                        if u.online.load(Ordering::SeqCst) {
-                            if pos + 32 > buf.len() {
-                                break;
-                            }
-                            
-                            let name = format!("sd{}", u.unit);
-                            let entry = format_dir_entry(
-                                &name,
-                                sd_qid::unit_dir(u.unit),
-                                0,
-                                qidtype::DIR,
-                                0o755 | 0o40000,
-                            );
-                            
-                            let entry_bytes = entry.as_bytes();
-                            if pos + entry_bytes.len() <= buf.len() {
-                                buf[pos..pos + entry_bytes.len()].copy_from_slice(entry_bytes);
-                                pos += entry_bytes.len();
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
-                Ok(pos)
-            }
             sd_qid::QCTL => {
                 // Read control file - return unit info
                 let info = format!(
@@ -944,9 +921,4 @@ fn parse_sd_name(name: &str) -> Option<usize> {
     } else {
         None
     }
-}
-
-/// Format a directory entry (Plan 9 format)
-fn format_dir_entry(name: &str, path: u64, vers: u32, qtype: u8, perm: u32) -> alloc::string::String {
-    alloc::format!("{} {} {} {} {} {}\n", name, path, vers, qtype, perm, 0)
 }
