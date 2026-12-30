@@ -395,7 +395,8 @@ elf-abi-fixture: build-tool
 	$(CARGO_CMD) run --locked -p build-tool -- --arch $(ARCH) --build-dir "$(BUILD_DIR)" elf-abi-fixture
 MOUNT_SMOKE_FLAGS = --mount --elf-abi-fixture "$(BUILD_DIR)/plan9-elf-smoke" \
 	--elf-interpreter-fixture "$(BUILD_DIR)/plan9-interp-main" "$(BUILD_DIR)/plan9-interp-smoke" \
-	--elf-dynamic-fixture "$(BUILD_DIR)/plan9-dynamic-main"
+	--elf-dynamic-fixture "$(BUILD_DIR)/plan9-dynamic-main" \
+	--elf-init-fixtures "$(BUILD_DIR)/plan9-init-main" "$(BUILD_DIR)/plan9-init-legacy" "$(BUILD_DIR)/libplan9-init-smoke.so.1"
 mount-smoke: elf-abi-fixture
 ifeq ($(ARCH),ppc32)
 mount-smoke: ofboot
@@ -446,16 +447,24 @@ endif
 rc-diff: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --rc-reference "$(RC_REFERENCE)" "$(ARCH)" "$(BUILD_DIR)/rc-diff-serial.log" --
 ROOTDISK_SMOKE_FLAGS = --rootdisk $(if $(ROOTDISK_WORKLOAD_ROUNDS),--rootdisk-workload-rounds "$(ROOTDISK_WORKLOAD_ROUNDS)")
 ROOTDISK_SMOKE_FLAGS += $(if $(ROOTDISK_WORKLOAD_SECONDS),--rootdisk-workload-seconds "$(ROOTDISK_WORKLOAD_SECONDS)")
+ifneq ($(strip $(ROOTDISK_WORKLOAD_ROUNDS)$(ROOTDISK_WORKLOAD_SECONDS)),)
+rootdisk-smoke: QEMU_MACHINE_aarch64 += -smp $(SMP)
+rootdisk-smoke: QEMU_MACHINE_riscv64 += -smp $(SMP)
+rootdisk-smoke: QEMU_MACHINE_loongarch64 += -smp $(SMP)
+endif
+ifeq ($(PLAN9_ROOTDISK_WORKLOAD_SSHD),1)
+rootdisk-smoke: QEMU_ENTROPY = $(QEMU_RNG)
+endif
 ifeq ($(ARCH),ppc32)
 rootdisk-smoke: ofboot
 	$(validate-memory)
 	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --open-firmware --memory-mib "$(MEM)" $(ROOTDISK_SMOKE_FLAGS) \
-		"$(ARCH)" "$(BUILD_DIR)/rootdisk-serial.log" -- $(PPC32_QEMU) -serial stdio
+		"$(ARCH)" "$(BUILD_DIR)/rootdisk-serial.log" -- $(PPC32_QEMU) $(QEMU_ENTROPY) -serial stdio
 else ifneq ($(filter $(ARCH),sparc64 power64),)
 rootdisk-smoke: OF_SMOKE_FLAGS = $(ROOTDISK_SMOKE_FLAGS)
 rootdisk-smoke: OF_SMOKE_LOG = rootdisk-serial.log
 rootdisk-smoke: OF_SEED_sparc64 =
-rootdisk-smoke: OF_QEMU_DEVICES =
+rootdisk-smoke: OF_QEMU_DEVICES = $(QEMU_ENTROPY)
 rootdisk-smoke: ofboot
 	$(run-of-smoke)
 else

@@ -814,8 +814,21 @@ fn check_ramfs_dependencies() -> ! {
         "publish the service under its configured account");
 
     let data = c"/tmp/ramfs-dependent/data".as_ptr().cast();
+    let check_result = |success, failure| {
+        if success {
+            return;
+        }
+        let mut error = [0; 128];
+        if syscall::errstr(&mut error) == 0 {
+            let message = error.split(|&byte| byte == 0).next().unwrap_or_default();
+            syscall::write_all(2, message);
+            syscall::write_all(2, b"\n");
+        }
+        check(false, failure);
+    };
     let old = syscall::create3(data, syscall::ORDWR, 0o600);
-    check(old >= 0 && syscall::write(old, b"live".as_ptr(), 4) == 4, "persist data through the dependent service");
+    check_result(old >= 0, "create data file through the dependent service");
+    check_result(syscall::write(old, b"live".as_ptr(), 4) == 4, "persist data through the dependent service");
     stop_ramfs_supervisor(provider_a);
     syscall::close(ready_a);
     let deadline = syscall::time(1) + 5_000;
@@ -1545,6 +1558,21 @@ fn check_pipe_mount() -> ! {
         serve_pipe_mount(server);
     }
     syscall::close(server);
+    // The peer waits for two auth requests before sending either reply.
+    // A full FD table must reject auth without sending the first request.
+    let mut fillers = [-1; 100];
+    for slot in &mut fillers {
+        *slot = syscall::dup(1);
+        if *slot < 0 {
+            break;
+        }
+    }
+    check(fillers[0] >= 0 && fillers.contains(&-1), "fill the descriptor table before 9P auth");
+    check(syscall::fauth(client, core::ptr::null()) == syscall::ENOMEM,
+        "reject 9P auth before sending a request when descriptors are exhausted");
+    for fd in fillers.into_iter().take_while(|&fd| fd >= 0) {
+        check(syscall::close(fd) == 0, "release descriptor used to exhaust the FD table");
+    }
     let authenticator = syscall::fork();
     check(authenticator >= 0, "fork another client to share 9P negotiation");
     let auth = syscall::fauth(client, core::ptr::null());
@@ -1910,6 +1938,24 @@ fn check_pipe_backpressure() {
     check(syscall::wait(child as i32) == 0, "wait for pipe reader");
 }
 
+fn check_pipe_timeout() {
+    let mut endpoints = [-1; 2];
+    check(syscall::pipe(&mut endpoints) == 0, "allocate a timed I/O pipe");
+    let [writer, reader] = endpoints;
+    let mut data = [0; 2];
+    check(syscall::read_timeout(reader, &mut data, 50) == syscall::EAGAIN,
+        "time out an empty pipe without a note handler");
+    check(syscall::fwstat(writer, &pipe_limit_record(0)) == 49, "set a zero timed pipe queue limit");
+    check(syscall::write_timeout(writer, b"ab", 50) == 2,
+        "report bytes already queued when a timed write expires");
+    check(syscall::read_timeout(reader, &mut data, 250) == 2 && &data == b"ab",
+        "read the timed write exactly once");
+    check(syscall::pipe_shutdown_write(writer) == 0, "close the timed write direction");
+    check(syscall::read_timeout(reader, &mut data, 250) == 0, "distinguish timed pipe EOF from a timeout");
+    syscall::close(writer);
+    syscall::close(reader);
+}
+
 fn check_pipes() -> ! {
     let mut endpoints = [-1; 2];
     check(syscall::pipe(&mut endpoints) == 0, "create pipe syscall endpoints");
@@ -1940,6 +1986,7 @@ fn check_pipes() -> ! {
     check_pipe_pair([sender, receiver]);
     check_pipe_pair([open(first), open(second)]);
     check_pipe_backpressure();
+    check_pipe_timeout();
 
     cmd::outln("pipe-smoke-ok");
     syscall::exit(0)
@@ -3503,7 +3550,7 @@ fn check_srv_close_on_exit() {
     check(fd >= 0 && syscall::close(fd) == 0, "reuse removed service name");
 }
 
-fn check_open_without_free_fd() {
+fn check_open_without_free_fd() -> ! {
     const OTRUNC: u32 = 0x10;
     const ORCLOSE: u32 = 0x40;
     for (existing, new) in [
@@ -3542,9 +3589,10 @@ fn check_open_without_free_fd() {
             "remove descriptor test fixtures");
     }
     cmd::outln("full-fd-open-ok");
+    syscall::exit(0);
 }
 
-fn check_mount_cache() {
+fn check_mount_cache() -> ! {
     let path = b"/tmp/mnt9p/cache-test\0";
     let fd = syscall::open(path.as_ptr(), syscall::OREAD);
     let mut byte = [0];
@@ -3558,9 +3606,10 @@ fn check_mount_cache() {
     check(syscall::read(fd, byte.as_mut_ptr(), 1) == 1 && byte == *b"b", "discard cached bytes after writing");
     check(syscall::close(fd) == 0, "close reader after cache invalidation");
     syscall::write_all(1, b"mount-cache-ok\n");
+    syscall::exit(0);
 }
 
-fn check_mount_errors() {
+fn check_mount_errors() -> ! {
     let paths: [&[u8]; 2] = [b"/tmp/mnt9p/error-one\0", b"/tmp/mnt9p/error-two\0"];
     let errors: [&[u8]; 2] = [b"first remote read error\0", b"second remote read error\0"];
     let mut children = [-1; 2];
@@ -3582,6 +3631,7 @@ fn check_mount_errors() {
         check(syscall::wait(child as i32) == 0, "reap remote error reader");
     }
     syscall::write_all(1, b"mount-errors-ok\n");
+    syscall::exit(0);
 }
 
 fn check_mount_io() {
@@ -4146,22 +4196,29 @@ fn start_pressure_peer() -> (i64, i64) {
         let page = attach_segment(3, 0, SEGMENT_PAGE);
         let zero = cmd::open_read("/dev/zero");
         check(zero >= 0, "open pressure peer page source");
-        let mut request = [0; 256];
+        // Keep request and reply storage resident before the other process
+        // consumes all frames. Only the /dev/zero destination should fault.
+        let mut packet = [0; 256];
+        core::hint::black_box(&mut packet);
         check(syscall::write(peer, b"R".as_ptr(), 1) == 1, "signal pressure peer readiness");
         for kind in [100, 104] {
-            read_pipe_request(peer, &mut request[..7]);
-            let size = u32::from_le_bytes(request[..4].try_into().unwrap()) as usize;
-            check((7..=request.len()).contains(&size) && request[4] == kind, "receive pressure peer request");
-            let tag = [request[5], request[6]];
-            read_pipe_request(peer, &mut request[7..size]);
-            if kind == 100 {
-                reply_pipe_request(peer, kind, tag, b"\x00\x04\x00\x00\x06\x009P2000");
+            read_pipe_request(peer, &mut packet[..7]);
+            let size = u32::from_le_bytes(packet[..4].try_into().unwrap()) as usize;
+            check((7..=packet.len()).contains(&size) && packet[4] == kind, "receive pressure peer request");
+            read_pipe_request(peer, &mut packet[7..size]);
+            let (reply, data): (u8, &[u8]) = if kind == 100 {
+                (101, b"\x00\x04\x00\x00\x06\x009P2000")
             } else {
                 check(syscall::read(zero, page as *mut u8, 1) == ENOMEM, "faulting the attach buffer returns ENOMEM");
-                export_request(peer, 107, u16::from_le_bytes(tag), b"\x0d\x00out of memory");
-            }
+                (107, b"\x0d\x00out of memory")
+            };
+            let size = 7 + data.len();
+            packet[..4].copy_from_slice(&(size as u32).to_le_bytes());
+            packet[4] = reply;
+            packet[7..size].copy_from_slice(data);
+            check(syscall::write(peer, packet.as_ptr(), size) == size as i64, "reply to pressure peer request");
         }
-        check(syscall::read(peer, request.as_mut_ptr(), 1) == 0, "failed attach relinquishes the pressure transport");
+        check(syscall::read(peer, packet.as_mut_ptr(), 1) == 0, "failed attach relinquishes the pressure transport");
         syscall::exit(0);
     }
     syscall::close(peer);
@@ -4218,31 +4275,44 @@ fn check_init_recovery_pressure(memory_mib: u64) {
     // pages before the first retry and hold them through three deadlines.
     // A fault-injection build fails one of those attempts at the heap stage.
     let hold_until = syscall::time(1) + 1_700;
+    let mut early_replacement = None;
     while syscall::time(1) < hold_until {
         committed = commit_pressure_pages(zero, base, capacity, committed);
         check(committed < capacity, "hold the page-frame pool exhausted");
-        check(open_proc(1, b"/status", syscall::OREAD) < 0, "keep PID 1 unpublished while frames are unavailable");
+        let replacement = open_proc(1, b"/status", syscall::OREAD);
+        if replacement >= 0 {
+            early_replacement = Some(replacement);
+            break;
+        }
         syscall::sleep_ms(10);
     }
 
-    const RESERVE: u64 = 4 << 20;
-    check(unsafe { syscall::syscall2(syscall::SYS_SEGFREE, base + committed - RESERVE, RESERVE) } == 0,
-        "return a bounded frame reserve for PID 1");
-    let deadline = syscall::time(1) + 5_000;
-    loop {
-        let replacement = open_proc(1, b"/status", syscall::OREAD);
-        if replacement >= 0 {
-            check(syscall::pread(replacement, &mut status, 0) == status.len() as i64
-                && status.starts_with(b"init"), "read the replacement PID 1 status");
-            syscall::close(replacement);
-            break;
+    let replacement = if let Some(replacement) = early_replacement {
+        replacement
+    } else {
+        const RESERVE: u64 = 4 << 20;
+        check(unsafe { syscall::syscall2(syscall::SYS_SEGFREE, base + committed - RESERVE, RESERVE) } == 0,
+            "return a bounded frame reserve for PID 1");
+        let deadline = syscall::time(1) + 5_000;
+        loop {
+            let replacement = open_proc(1, b"/status", syscall::OREAD);
+            if replacement >= 0 {
+                break replacement;
+            }
+            check(syscall::time(1) < deadline, "wait for PID 1 to recover with the frame reserve");
+            syscall::sleep_ms(10);
         }
-        check(syscall::time(1) < deadline, "wait for PID 1 to recover with the frame reserve");
-        syscall::sleep_ms(10);
-    }
+    };
+    check(syscall::pread(replacement, &mut status, 0) == status.len() as i64
+        && status.starts_with(b"init"), "read the replacement PID 1 status");
+    syscall::close(replacement);
     check(syscall::pread(old, &mut status, 0) <= 0, "keep the retired PID 1 descriptor invalid");
     syscall::close(old);
     syscall::close(zero);
+    if early_replacement.is_some() {
+        cmd::outln("init-recovery-pressure-recovered-early");
+        syscall::exit(1);
+    }
     cmd::outln("init-recovery-pressure-ok");
 }
 

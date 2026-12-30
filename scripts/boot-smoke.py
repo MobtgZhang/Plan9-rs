@@ -337,19 +337,45 @@ def check_local_service_permissions(shell):
 def check_init_recovery(shell, arch, qmp, boot=None):
     memory_mib = qmp.call("query-memory-size-summary")["base-memory"] >> 20
     heap_fault = os.environ.get("PLAN9_INIT_RECOVERY_HEAP_FAULT") == "1"
+    pressure_memory = 256 if arch == "ppc32" else 512
     if heap_fault:
         cpus = len(qmp.call("query-cpus-fast"))
-        if memory_mib != 512 or cpus < 2 or arch not in ("x86_64", "x86-compat", "aarch64", "mips64el"):
-            raise RuntimeError("PID 1 combined heap/frame fault smoke requires an SMP guest at 512 MiB")
-        if kernel_arch(arch) == "x86_64":
+        if memory_mib != pressure_memory:
+            raise RuntimeError(f"PID 1 combined heap/frame fault smoke requires {pressure_memory} MiB")
+        if arch not in ("ppc32", "sparc64") and cpus < 2:
+            raise RuntimeError("PID 1 combined heap/frame fault smoke requires an SMP guest on this platform")
+        if kernel_arch(arch) in ("x86", "x86_64"):
             check_x86_smp(shell, qmp, boot)
-        else:
-            platform = "mips" if arch == "mips64el" else arch
-            for cpu in range(1, cpus):
-                if f"[smp] {platform} cpu {cpu:08x} online".encode() not in boot:
-                    raise RuntimeError(f"{arch} did not bring CPU {cpu} online")
+        online = scheduler_stats(shell).get(b"online")
+        if online != cpus:
+            raise RuntimeError(f"{arch}: QMP configured {cpus} CPUs, kernel reports {online} online")
     expect_line(shell, b"echo $pid > /tmp/plan9-login-pid && echo login-recorded", b"login-recorded")
-    for _ in range(2):
+    service = (
+        b"# check status\n"
+        b"if(~ $1 status) {\n"
+        b"    if(! test -f /tmp/recovery-service-live) exit 3\n"
+        b"    echo checked > /tmp/recovery-service-checked\n"
+        b"    exit $status\n"
+        b"}\n"
+        b"if(~ $1 start) {\n"
+        b"    if(test -f /tmp/recovery-service-blocked) {\n"
+        b"        echo failed >> /tmp/recovery-service-failures\n"
+        b"        exit 7\n"
+        b"    }\n"
+        b"    cat > /tmp/recovery-service-input && "
+        b"echo running >> /tmp/recovery-service-starts && "
+        b"echo healthy > /tmp/recovery-service-live\n"
+        b"    exit $status\n"
+        b"}\n"
+        b"if(~ $1 stop) { rm /tmp/recovery-service-live; exit $status }\n"
+        b"exit 'unknown action'"
+    )
+    for index, line in enumerate(service.splitlines()):
+        redirect = b" >> " if index else b" > "
+        shell.command(b"echo '" + line + b"'" + redirect + b"/etc/init.d/recovery-smoke")
+    expect_line(shell, b"rc-update add recovery-smoke default && echo recovery-service-registered",
+                b"recovery-service-registered")
+    for attempt in range(2):
         output = shell.command(b"{ echo restart-init > /proc/1/note && sleep 2 && "
                                b"cat /proc/1/status; echo; echo retired-begin; cat <[0=7]; echo retired-end } "
                                b"<[7]/proc/1/status", 30)
@@ -357,8 +383,25 @@ def check_init_recovery(shell, arch, qmp, boot=None):
             raise RuntimeError(f"PID 1 did not recover: {output!r}")
         if b"\nretired-begin\nretired-end\n" not in output:
             raise RuntimeError(f"old PID 1 status descriptor returned data: {output!r}")
+        if heap_fault and b"[init] injected recovery fork heap failure" not in output:
+            raise RuntimeError(f"published PID 1 did not encounter the first-fork heap fault: {output!r}")
         expect_line(shell, b"~ $pid `{cat /tmp/plan9-login-pid} && echo same-login", b"same-login")
-    if memory_mib == 512 or (arch == "ppc32" and memory_mib == 256):
+        for _ in range(10):
+            output = shell.command(b"if(test -f /run/openrc/recovery-smoke "
+                                   b"&& test -f /tmp/recovery-service-live "
+                                   b"&& ! test -e /srv/openrc.lock) "
+                                   b"cat /tmp/recovery-service-live; if not sleep 1")
+            if b"healthy" in output.partition(b"\n")[2].splitlines():
+                break
+        else:
+            raise RuntimeError(f"PID 1 did not reconcile the recovery service: {output!r}")
+        output = shell.command(b"cat /tmp/recovery-service-starts; cat /tmp/recovery-service-input")
+        if output.partition(b"\n")[2].splitlines() != [b"running"] * (attempt + 1):
+            raise RuntimeError(f"unexpected service launches or inherited console input: {output!r}")
+        if attempt == 0:
+            expect_line(shell, b"rm /tmp/recovery-service-live && echo recovery-service-stale",
+                        b"recovery-service-stale")
+    if memory_mib == 512 or (arch == "ppc32" and memory_mib == pressure_memory):
         command = f"/bin/aux/procsmoke init-recovery-pressure {memory_mib}".encode()
         output = shell.command(command, timeout=120).partition(b"\n")[2]
         failures = output.count(b"[init] PID 1 recovery lacks pages; retrying")
@@ -371,6 +414,28 @@ def check_init_recovery(shell, arch, qmp, boot=None):
             if not found or b"recovery lacks pages" in before_heap or after_heap.count(b"recovery lacks pages") < 2:
                 raise RuntimeError(f"PID 1 recovery did not encounter heap and frame faults in order: {output!r}")
         expect_line(shell, b"~ $pid `{cat /tmp/plan9-login-pid} && echo same-login", b"same-login")
+        for _ in range(10):
+            output = shell.command(b"if(test -f /tmp/recovery-service-checked "
+                                   b"&& ! test -e /srv/openrc.lock) "
+                                   b"cat /tmp/recovery-service-checked; if not sleep 1")
+            if b"checked" in output.partition(b"\n")[2].splitlines():
+                break
+        else:
+            raise RuntimeError(f"OpenRC did not complete the service health check: {output!r}")
+        output = shell.command(b"cat /tmp/recovery-service-starts").partition(b"\n")[2]
+        if output.splitlines() != [b"running", b"running"]:
+            raise RuntimeError(f"PID 1 restarted a healthy service: {output!r}")
+    expect_line(shell, b"touch /tmp/recovery-service-blocked && rm /tmp/recovery-service-live "
+                b"&& echo recovery-service-crashed", b"recovery-service-crashed")
+    wait_for_service(shell, b"/tmp/recovery-service-failures", b"failed")
+    expect_line(shell, b"rm /tmp/recovery-service-blocked && echo recovery-service-unblocked",
+                b"recovery-service-unblocked")
+    wait_for_service(shell, b"/tmp/recovery-service-live", b"healthy")
+    output = shell.command(b"cat /tmp/recovery-service-starts").partition(b"\n")[2]
+    if output.splitlines() != [b"running"] * 3:
+        raise RuntimeError(f"unexpected service launches during runtime recovery: {output!r}")
+    expect_line(shell, b"rc-service recovery-smoke stop && rc-update del recovery-smoke default "
+                b"&& rm /etc/init.d/recovery-smoke && echo recovery-service-stopped", b"recovery-service-stopped")
     shell.send(b"exit")
     shell.read_prompt(30)
     expect_line(shell, b"! ~ $pid `{cat /tmp/plan9-login-pid} && echo new-login", b"new-login")
@@ -1799,10 +1864,34 @@ def check_elf_dynamic(shell, program):
     expect_line(shell, program, b"elf-dynamic-smoke-ok")
 
 
+ELF_INIT_FIXTURES = (b"plan9-init-main", b"plan9-init-legacy", b"libplan9-init-smoke.so.1")
+
+
+def check_elf_initializers(shell, directory):
+    program, legacy, library = (directory + b"/" + name for name in ELF_INIT_FIXTURES)
+    # Place the test dependency alongside the system SDK, in a private namespace.
+    output = shell.command(b"mkdir /tmp/elf-init-lib && cp " + library
+                           + b" /tmp/elf-init-lib/" + ELF_INIT_FIXTURES[2]
+                           + b" && @ { rfork n; bind -b /tmp/elf-init-lib /lib && " + program + b" init-fixture }")
+    if output.partition(b"\n")[2].splitlines() != [b"elf-constructors-ok", b"elf-finalizers-ok"]:
+        raise RuntimeError(f"ELF lifecycle failed: {output!r}")
+    expect_line(shell, b"@ { rfork n; bind -b /tmp/elf-init-lib /lib && "
+                b"/bin/aux/procsmoke bad-exec " + legacy + b" }", b"invalid-entry-rejected")
+
+
 def expect_line(shell, command, expected, timeout=25):
     output = shell.command(command, timeout).partition(b"\n")[2]
     if expected not in output.splitlines():
         raise RuntimeError(f"{command!r}: expected {expected!r}, got {output!r}")
+
+
+def wait_for_service(shell, path, expected):
+    for _ in range(40):
+        output = shell.command(b"if(test -f " + path + b" && ! test -e /srv/openrc.lock) "
+                               b"cat " + path + b"; if not sleep 1")
+        if expected in output.partition(b"\n")[2].splitlines():
+            return
+    raise RuntimeError(f"service did not publish {expected!r} in {path!r}: {output!r}")
 
 
 def check_network_waits_and_limits(shell):
@@ -2108,6 +2197,7 @@ def check_9p_mount(shell, elf_fixture=None, interp_fixtures=None):
     def expect(command, expected, timeout=25):
         expect_line(shell, command, expected, timeout)
 
+    check_pipe_mount(shell)
     check_network_waits_and_limits(shell)
     expect(b"/bin/aux/procsmoke exportfs-pipe-io", b"exportfs-pipe-io-ok")
     expect(b"mkdir /tmp/ns-source /tmp/ns-target /tmp/ns-parent; "
@@ -2150,6 +2240,8 @@ def check_9p_mount(shell, elf_fixture=None, interp_fixtures=None):
             check_elf_interpreter(shell)
         if interp_fixtures and b"elf-dynamic" in interp_fixtures:
             check_elf_dynamic(shell, b"/tmp/mnt9p/elf-dynamic")
+        if interp_fixtures and ELF_INIT_FIXTURES[0] in interp_fixtures:
+            check_elf_initializers(shell, b"/tmp/mnt9p")
         expect(b"/bin/aux/procsmoke mount-cache", b"mount-cache-ok")
         expect(b"/bin/aux/procsmoke full-fd-open", b"full-fd-open-ok", 60)
         expect(b"/bin/aux/procsmoke mount-errors", b"mount-errors-ok")
@@ -4619,12 +4711,22 @@ FAT32_CODE_PAGE_NAMES = {
 
 # These OEM mappings are not all supplied by Python's codecs.
 FAT32_EXTRA_CODE_PAGE_NAMES = {
+    "cp848": (b"R\xf2ST.DOC", "RҐST.DOC"),
+    "cp851": (b"N\x9dRD.DOC", "NέRD.DOC"),
+    "cp1006": (b"T\xa1ST.DOC", "T۰ST.DOC"),
+    "cp1046": (b"N\x9dRD.DOC", "NﻸRD.DOC"),
+    "cp770": (b"N\x9dRD.DOC", "N„RD.DOC"),
     "cp771": (b"R\xf2ST.DOC", "RĖST.DOC"),
+    "cp772": (b"C\xd5ST.DOC", "CšST.DOC"),
+    "cp773": (b"N\x9dRD.DOC", "NØRD.DOC"),
     "cp774": (b"C\xd5ST.DOC", "CšST.DOC"),
     "cp856": (b"H\x80LE.DOC", "HאLE.DOC"),
+    "cp867": (b"B\xadTA.DOC", "B€TA.DOC"),
     "cp868": (b"N\x9dRD.DOC", "NﺟRD.DOC"),
     "cp1125": (b"R\xf2ST.DOC", "RҐST.DOC"),
     "cp1133": (b"T\xa1ST.DOC", "TກST.DOC"),
+    "cp1161": (b"E\xfdST.DOC", "E¬ST.DOC"),
+    "cp1162": (b"H\x80LE.DOC", "H€LE.DOC"),
 }
 
 
@@ -4636,6 +4738,8 @@ def seed_fat32_oem_names(image, source):
         b"HALE    DOC": b"H\x80LE    DOC",
         b"TAST    DOC": b"T\xa1ST    DOC",
         b"REST    DOC": b"R\xf2ST    DOC",
+        b"BETA    DOC": b"B\xadTA    DOC",
+        b"EAST    DOC": b"E\xfdST    DOC",
         b"JP      DOC": b"\x95\x97      DOC",
         b"CN      DOC": b"\xd6\xd0\xce\xc4    DOC",
         b"KR      DOC": b"\xc7\xd1\xb1\xdb    DOC",
@@ -4661,6 +4765,53 @@ def seed_fat32_oem_names(image, source):
             raise RuntimeError(f"FAT32: short-name fixtures missing from root directory: {names!r}")
 
 
+def seed_ext4_recovery(image, source, checksum_version, block_size):
+    mkfs = ["mkfs.ext4", "-q", "-F", "-b", str(block_size), "-d", source]
+    if checksum_version == 1:
+        # debugfs chooses the legacy journal checksum on volumes without metadata_csum.
+        mkfs += ["-O", "^metadata_csum_seed,^metadata_csum,^orphan_file"]
+    subprocess.run([*mkfs, image], check=True)
+    with image.open("rb") as disk:
+        disk.seek(1024 + 92)
+        feature_compat, = struct.unpack("<I", disk.read(4))
+    with tempfile.TemporaryDirectory(dir=image.parent) as scratch:
+        scratch = Path(scratch)
+        (scratch / "before").write_bytes(b"ext4-before\n")
+        committed = b"ext4-replay\n".ljust(block_size, b"\0")
+        (scratch / "committed").write_bytes(committed * 2)
+        (scratch / "uncommitted").write_bytes(b"ext4-abort!\n".ljust(block_size, b"\0"))
+        debugfs = ["debugfs", "-w", image.resolve()]
+        blocks = {}
+        for name in ("visible", "revoked"):
+            path = f"/{name}"
+            subprocess.run([*debugfs, "-R", f"write before {path}"], cwd=scratch, check=True)
+            block = subprocess.check_output(["debugfs", "-R", f"bmap {path} 0", image], text=True)
+            blocks[name] = int(block)
+            if blocks[name] <= 0:
+                raise RuntimeError(f"EXT4: no data block allocated for {path}")
+        if checksum_version == 1:
+            # debugfs includes revoke blocks in its v1 CRC, unlike Linux's recovery
+            # path. Use two committed descriptors to exercise the CRC reset.
+            (scratch / "before-block").write_bytes(b"ext4-before\n".ljust(block_size, b"\0"))
+            start = (f"journal_open -c\n"
+                     f"journal_write -b {blocks['visible']} before-block\n"
+                     f"journal_write -b {blocks['visible']} committed\n")
+        else:
+            journal_open = f"journal_open -c -v {checksum_version}" if checksum_version else "journal_open"
+            start = (f"{journal_open}\n"
+                     f"journal_write -b {blocks['visible']},{blocks['revoked']} committed\n"
+                     f"journal_write -r {blocks['revoked']}\n")
+        commands = (
+            start +
+            f"journal_write -c -b {blocks['visible']} uncommitted\n"
+            "journal_close\n"
+        )
+        if feature_compat & 0x1000:  # EXT4_FEATURE_COMPAT_ORPHAN_FILE
+            commands += "feature orphan_present\n"
+        (scratch / "journal.commands").write_text(commands, encoding="ascii")
+        subprocess.run([*debugfs, "-f", "journal.commands"], cwd=scratch, check=True)
+
+
 def check_filesystem_images(arch, qemu, log, directory, fat32_stress_seconds=None):
     directory = Path(directory)
     source = directory / "source"
@@ -4676,7 +4827,10 @@ def check_filesystem_images(arch, qemu, log, directory, fat32_stress_seconds=Non
         file.seek(256 * 1024)
         file.write(b"\ndistributed-read-ok\n")
     makefs = os.environ.get("PLAN9_MAKEFS", "makefs")
-    formats = ("fat32", "ext4", "ntfs", "ufs1-le", "ufs1-be", "ufs2-le", "ufs2-be")
+    journals = {"ext4-journal-v3": (3, 4096), "ext4-journal-v2": (2, 1024),
+                "ext4-journal-v1": (1, 4096),
+                "ext4-journal-plain": (None, 4096)}
+    formats = ("ext4", *journals, "fat32", "ntfs", "ufs1-le", "ufs1-be", "ufs2-le", "ufs2-be")
     for kind in formats:
         image = directory / (kind + ".img")
         if kind.startswith("ufs"):
@@ -4692,6 +4846,8 @@ def check_filesystem_images(arch, qemu, log, directory, fat32_stress_seconds=Non
                 with image.open("r+b") as disk:
                     disk.seek(510)
                     disk.write(bytes((0x55, 0xAA)))
+            elif kind in journals:
+                seed_ext4_recovery(image, source, *journals[kind])
             elif kind == "fat32":
                 subprocess.run(["mkfs.fat", "-F", "32", image], check=True)
                 subprocess.run(["mmd", "-i", image, "::/nested"], check=True)
@@ -4719,6 +4875,9 @@ def check_filesystem_images(arch, qemu, log, directory, fat32_stress_seconds=Non
                 expect_line(shell, b"mkdir /tmp/fs-image && bind " + device + b" /tmp/fs-image && echo bound", b"bound")
                 path = b"/tmp/fs-image/message" if kind == "ntfs" else b"/tmp/fs-image/nested/message"
                 expect_line(shell, b"cat " + path, b"filesystem-image-ok")
+                if kind in journals:
+                    expect_line(shell, b"cat /tmp/fs-image/visible", b"ext4-replay")
+                    expect_line(shell, b"cat /tmp/fs-image/revoked", b"ext4-before")
                 if kind == "fat32":
                     expect_line(shell, "cat /tmp/fs-image/résumé.téx".encode(), b"filesystem-image-ok")
                 if kind in ("ext4", "ntfs") or kind.startswith("ufs"):
@@ -4869,29 +5028,140 @@ def check_fat32_writes(arch, qemu, log, image, stress_seconds=None):
     print(f"{arch}: FAT32 reads, writes, cross-directory moves, CP850, permissions, ELF execution and reboot passed", flush=True)
 
 
-def check_rootdisk_workload(shell, ctl, memory_mib, rounds, seconds):
+def with_ssh_forward(qemu):
+    qemu = qemu.copy()
+    for index, option in enumerate(qemu[:-1]):
+        if option == "-netdev" and qemu[index + 1].startswith("user,"):
+            with socket.socket() as reserve:
+                reserve.bind(("127.0.0.1", 0))
+                port = reserve.getsockname()[1]
+            qemu[index + 1] += f",hostfwd=tcp:127.0.0.1:{port}-:22"
+            return qemu, port
+    raise RuntimeError("the SSHD root workload requires a QEMU user-mode network")
+
+
+@contextmanager
+def root_workload_ssh_session(shell, directory, port):
+    identity = Path(directory) / "workload-client"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", identity], check=True)
+    public_key = identity.with_suffix(".pub").read_bytes().split()
+    key_file = b"/etc/ssh/authorized_keys/glenda"
+    expect_line(shell, b"mkdir -p /etc/ssh/authorized_keys && chmod 755 /etc/ssh/authorized_keys && "
+                b"echo " + b" ".join(public_key[:2]) + b" > " + key_file +
+                b" && chmod 600 " + key_file + b" && echo ssh-client-key-installed",
+                b"ssh-client-key-installed")
+    output = shell.command(b"/usr/sbin/sshd -K")
+    host_key = re.search(rb"(?m)^ssh-ed25519 [A-Za-z0-9+/=]+$", output)
+    if host_key is None:
+        raise RuntimeError(f"could not read the guest SSH host key: {output!r}")
+    known_hosts = Path(directory) / "workload-known-hosts"
+    known_hosts.write_bytes(f"[127.0.0.1]:{port} ".encode() + host_key[0] + b"\n")
+    expect_line(shell, b"rc-service sshd start && rc-service sshd status", b"sshd is started", 45)
+    ssh = ["ssh", "-F", "/dev/null", "-T", "-p", str(port), "-i", identity,
+           "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=15",
+           "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}",
+           "glenda@127.0.0.1", "/bin/cat"]
+
+    def check_new_connection(message):
+        reply = subprocess.run(ssh, input=message, capture_output=True, timeout=30)
+        if reply.returncode != 0 or reply.stdout != message:
+            raise RuntimeError(f"replacement SSH listener failed to echo {message!r}: "
+                               f"status {reply.returncode}, {reply.stdout!r}, {reply.stderr!r}")
+
+    with subprocess.Popen(ssh, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as client, \
+            selectors.DefaultSelector() as selector:
+        try:
+            selector.register(client.stdout, selectors.EVENT_READ)
+
+            def exchange(message):
+                client.stdin.write(message)
+                client.stdin.flush()
+                deadline = time.monotonic() + 30
+                reply = b""
+                while len(reply) < len(message):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise TimeoutError(f"SSH echo timed out for {message!r}, received {reply!r}")
+                    chunk = os.read(client.stdout.fileno(), len(message) - len(reply))
+                    if not chunk:
+                        raise RuntimeError(f"SSH echo connection closed after receiving {reply!r}")
+                    reply += chunk
+                if reply != message:
+                    raise RuntimeError(f"wrong SSH echo for {message!r}: {reply!r}")
+
+            exchange(b"ssh-session-before-pid1-recovery\n")
+            yield exchange, check_new_connection
+            client.stdin.close()
+            if client.wait(timeout=15):
+                raise RuntimeError(f"SSH echo command exited with status {client.returncode}")
+        finally:
+            if client.poll() is None:
+                client.kill()
+                client.wait(timeout=5)
+    expect_line(shell, b"rm " + key_file + b" && echo ssh-client-key-removed", b"ssh-client-key-removed")
+
+
+def check_repeated_init_pressure(shell, memory_mib, round_number):
+    command = f"/bin/aux/procsmoke init-recovery-pressure {memory_mib}".encode()
+    recovered = b"[init] PID 1 recovered from boot image"
+    deferred = b"[init] PID 1 recovery lacks pages; retrying"
+    for trial in range(1, 4):
+        output = shell.command(command, 120).partition(b"\n")[2]
+        if b"init-recovery-pressure-ok" in output and recovered in output and output.count(deferred) >= 2:
+            return
+        if b"init-recovery-pressure-recovered-early" not in output or recovered not in output:
+            break
+        print(f"root workload: round {round_number}, trial {trial}, "
+              f"PID 1 recovered before pressure release ({output.count(deferred)} deferrals)", flush=True)
+    raise RuntimeError(f"root workload failed to exercise PID 1 pressure on round {round_number}: {output!r}")
+
+
+def check_rootdisk_workload(shell, ctl, memory_mib, rounds, seconds, ssh_checks=None):
+    if ssh_checks:
+        ssh_echo, check_new_connection = ssh_checks
+        expect_line(shell, b"rc-service sshd status", b"sshd is started", 45)
     start = time.monotonic()
     round_number = 0
     while round_number < rounds or time.monotonic() - start < seconds:
         round_number += 1
+        if ssh_checks:
+            expect_line(shell, b"cp /run/sshd.pid /tmp/root-workload-sshd.pid && echo sshd-pid-recorded",
+                        b"sshd-pid-recorded")
         expect_line(shell, b"/bin/aux/procsmoke pipe-mux-budget", b"pipe-mux-budget-ok", 60)
-        output = shell.command(f"/bin/aux/procsmoke init-recovery-pressure {memory_mib}".encode(), 120)
-        if (b"init-recovery-pressure-ok" not in output
-                or output.count(b"[init] PID 1 recovery lacks pages; retrying") < 2):
-            raise RuntimeError(f"root workload failed to recover PID 1 on round {round_number}: {output!r}")
+        check_repeated_init_pressure(shell, memory_mib, round_number)
+        if ssh_checks:
+            ssh_echo(f"ssh-session-after-pid1-recovery-{round_number}\n".encode())
+            expect_line(shell, b"/usr/sbin/sshd --status && "
+                        b"~ `{cat /run/sshd.pid} `{cat /tmp/root-workload-sshd.pid} && echo sshd-kept",
+                        b"sshd-kept")
+            expect_line(shell, b"echo kill > /proc/^`{cat /tmp/root-workload-sshd.pid}^/ctl && echo sshd-killed",
+                        b"sshd-killed")
+            for _ in range(25):
+                output = shell.command(b"if(/usr/sbin/sshd --status && "
+                                       b"! ~ `{cat /run/sshd.pid} `{cat /tmp/root-workload-sshd.pid}) "
+                                       b"echo sshd-restarted; if not sleep 1")
+                if b"sshd-restarted" in output.partition(b"\n")[2].splitlines():
+                    break
+            else:
+                raise RuntimeError(f"OpenRC did not restart sshd on round {round_number}: {output!r}")
+            ssh_echo(f"ssh-session-after-listener-restart-{round_number}\n".encode())
+            check_new_connection(f"ssh-new-session-after-listener-restart-{round_number}\n".encode())
         expect_line(shell, b"/bin/aux/procsmoke ramfs-dependencies", b"ramfs-dependencies-ok", 60)
         marker = f"root-workload-{round_number}".encode()
         expect_line(shell, b"echo " + marker + b" > /usr/root/workload && echo rootsync > " + ctl +
                     b" && cat /usr/root/workload", marker, 90)
         if seconds and (round_number == 1 or round_number % 10 == 0):
             print(f"root workload: {round_number} rounds in {time.monotonic() - start:.1f}s", flush=True)
+    if ssh_checks:
+        expect_line(shell, b"rc-service sshd stop && ! /usr/sbin/sshd --status && echo sshd-stopped",
+                    b"sshd-stopped", 45)
     print(f"root workload: completed {round_number} rounds in {time.monotonic() - start:.1f}s", flush=True)
     return marker, round_number
 
 
 def check_rootdisk(arch, qemu, log, directory, workload_rounds=0, workload_seconds=0):
     block = 4096
-    size = 64 * 1024 * 1024
+    size = 128 * 1024 * 1024
     image = Path(directory) / "root.img"
     create_image(image, "root", size)
     command = qemu + checkpoint_drive(arch, image)
@@ -4900,6 +5170,9 @@ def check_rootdisk(arch, qemu, log, directory, workload_rounds=0, workload_secon
     workload_marker = None
     with_workload = workload_rounds > 0 or workload_seconds > 0
     memory_mib = int(qemu[qemu.index("-m") + 1]) if with_workload else None
+    with_ssh = with_workload and os.environ.get("PLAN9_ROOTDISK_WORKLOAD_SSHD") == "1"
+    if with_ssh:
+        workload_command, ssh_port = with_ssh_forward(command)
 
     def check_rescue(shell, boot):
         if b"[rootdisk] read-only rescue root" not in boot:
@@ -4937,7 +5210,8 @@ def check_rootdisk(arch, qemu, log, directory, workload_rounds=0, workload_secon
         if unrecoverable:
             with image.open("rb") as disk:
                 damaged_image = file_digest(disk, "sha256").digest()
-        with selectors.DefaultSelector() as selector, subprocess.Popen(command, stdin=subprocess.PIPE,
+        phase_command = workload_command if with_ssh and phase == "write" else command
+        with selectors.DefaultSelector() as selector, subprocess.Popen(phase_command, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
             try:
                 shell = SerialShell(process, selector, log)
@@ -4947,21 +5221,28 @@ def check_rootdisk(arch, qemu, log, directory, workload_rounds=0, workload_secon
                     if len(units) != 1:
                         raise RuntimeError(f"expected one local checkpoint device, found {units!r}")
                     ctl = units[0] + b"/ctl"
-                    expect_line(shell, b"echo part sdtest 130000 130016 > " + ctl + b" && echo partition-ok", b"partition-ok")
-                    expect_line(shell, b"/bin/aux/procsmoke sd-io " + units[0] + b"/raw " + units[0] + b"/sdtest 130000",
+                    start_sector = size // 512 - 32
+                    part_range = f"{start_sector} {start_sector + 16}".encode()
+                    expect_line(shell, b"echo part sdtest " + part_range + b" > " + ctl + b" && echo partition-ok",
+                                b"partition-ok")
+                    expect_line(shell, b"/bin/aux/procsmoke sd-io " + units[0] + b"/raw " + units[0] +
+                                f"/sdtest {start_sector}".encode(),
                                 b"sd-io-stress-ok", 120)
                     expect_line(shell, b"touch /usr/root/service.vol && chmod 600 /usr/root/service.vol && "
                                 b"/bin/aux/procsmoke ramfs-persistent /usr/root/service.vol",
                                 b"ramfs-persistent-ok", 45)
                     if with_workload:
-                        workload_marker, completed = check_rootdisk_workload(
-                            shell, ctl, memory_mib, workload_rounds, workload_seconds)
+                        with ExitStack() as workload:
+                            ssh_checks = workload.enter_context(root_workload_ssh_session(
+                                shell, directory, ssh_port)) if with_ssh else None
+                            workload_marker, completed = check_rootdisk_workload(
+                                shell, ctl, memory_mib, workload_rounds, workload_seconds, ssh_checks)
                         # Keep the two subsequent checkpoints in their usual slots.
                         if completed % 2:
                             expect_line(shell, b"echo rootsync > " + ctl + b" && echo synced", b"synced", 90)
                     expect_line(shell, b"cd /usr/root && echo previous > durable && chmod 600 durable && "
-                                b"ln -s durable durable-link && echo rootsync > " + ctl + b" && echo synced",
-                                b"synced", 90)
+                                b"ln -s durable durable-link && echo prepared", b"prepared")
+                    expect_line(shell, b"echo rootsync > " + ctl + b" && echo synced", b"synced", 90)
                     expect_line(shell, b"rm /usr/root/durable-link && cat /usr/root/durable", b"previous")
                     expect_line(shell, b"echo current > /usr/root/durable && ln -s ./durable /usr/root/durable-link "
                                 b"&& echo rootsync > " + ctl + b" && echo synced",
@@ -5050,8 +5331,12 @@ def check_rootdisk(arch, qemu, log, directory, workload_rounds=0, workload_secon
                 if len(units) != 1:
                     raise RuntimeError(f"expected one 4K NVMe device, found {units!r}")
                 unit = units[0]
-                expect_line(shell, b"echo part sdtest 16000 16002 > " + unit + b"/ctl && echo partition-ok", b"partition-ok")
-                expect_line(shell, b"/bin/aux/procsmoke sd-io " + unit + b"/raw " + unit + b"/sdtest 16000 4096",
+                start_sector = size // block - 4
+                part_range = f"{start_sector} {start_sector + 2}".encode()
+                expect_line(shell, b"echo part sdtest " + part_range + b" > " + unit + b"/ctl && echo partition-ok",
+                            b"partition-ok")
+                expect_line(shell, b"/bin/aux/procsmoke sd-io " + unit + b"/raw " + unit +
+                            f"/sdtest {start_sector} {block}".encode(),
                             b"sd-io-stress-ok", 120)
                 expect_line(shell, b"echo checkpoint-4k > /usr/root/durable4k && echo rootsync > " + unit +
                             b"/ctl && echo synced-4k", b"synced-4k", 90)
@@ -5457,6 +5742,7 @@ def main():
     parser.add_argument("--mount", action="store_true")
     parser.add_argument("--elf-abi-fixture", type=Path)
     parser.add_argument("--elf-dynamic-fixture", type=Path)
+    parser.add_argument("--elf-init-fixtures", type=Path, nargs=3)
     parser.add_argument("--elf-interpreter-fixture", type=Path, nargs=2, metavar=("PROGRAM", "INTERPRETER"))
     parser.add_argument("--native-abi", action="store_true")
     parser.add_argument("--native-plan9-echo", type=Path)
@@ -5507,6 +5793,8 @@ def main():
         parser.error("--elf-abi-fixture requires --mount and a local ELF test program")
     if args.elf_dynamic_fixture and (not args.mount or not args.elf_dynamic_fixture.is_file()):
         parser.error("--elf-dynamic-fixture requires --mount and a local ELF test program")
+    if args.elf_init_fixtures and (not args.mount or not all(path.is_file() for path in args.elf_init_fixtures)):
+        parser.error("--elf-init-fixtures requires --mount, two ELF programs, and their dependency")
     if args.elf_interpreter_fixture and (not args.mount or not all(path.is_file() for path in args.elf_interpreter_fixture)):
         parser.error("--elf-interpreter-fixture requires --mount and two local ELF test programs")
     if args.arch in ("x86-native", "i386", "i486", "i586", "i686"):
@@ -5647,7 +5935,8 @@ def main():
                 qmp_path = Path(tmp) / "qmp"
                 if args.open_firmware and args.native_abi:
                     qemu = prepare_native_of_image(args.arch, Path(tmp), qemu, args.native_plan9_echo)
-                if args.arch == "ppc32" and (args.elf_abi_fixture or args.elf_interpreter_fixture or args.elf_dynamic_fixture):
+                if args.arch == "ppc32" and (args.elf_abi_fixture or args.elf_interpreter_fixture
+                                            or args.elf_dynamic_fixture or args.elf_init_fixtures):
                     files = []
                     if args.elf_abi_fixture:
                         files.append("elf-abi-smoke")
@@ -5664,6 +5953,12 @@ def main():
                         files.append("elf-interpreter")
                         for source, name in zip(args.elf_interpreter_fixture, ("interp-main", "ld-plan9-smoke")):
                             files.append(f"elf-interpreter/{name}")
+                            fixture = qmp_path.parent / files[-1]
+                            shutil.copyfile(source, fixture)
+                            fixture.chmod(0o755)
+                    if args.elf_init_fixtures:
+                        for source, name in zip(args.elf_init_fixtures, ELF_INIT_FIXTURES):
+                            files.append(name.decode())
                             fixture = qmp_path.parent / files[-1]
                             shutil.copyfile(source, fixture)
                             fixture.chmod(0o755)
@@ -5857,6 +6152,8 @@ def run_qemu(args, qemu, qmp_path, peer, guest, workers, log, selector, sock, en
                             check_elf_interpreter(shell)
                         if args.elf_dynamic_fixture:
                             check_elf_dynamic(shell, b"/elf-dynamic-smoke")
+                        if args.elf_init_fixtures:
+                            check_elf_initializers(shell, b"")
                         check_pipe_mount(shell)
                         expect_line(shell, b"/bin/aux/procsmoke exportfs-pipe-io", b"exportfs-pipe-io-ok")
                         for check in (b"private-exportfs-mount", b"ramfs-mount", b"pipe-mux-budget"):
@@ -5911,6 +6208,11 @@ def run_qemu(args, qemu, qmp_path, peer, guest, workers, log, selector, sock, en
                         if interpreter_fixtures is None:
                             interpreter_fixtures = {}
                         interpreter_fixtures[b"elf-dynamic"] = args.elf_dynamic_fixture.read_bytes()
+                    if args.elf_init_fixtures:
+                        if interpreter_fixtures is None:
+                            interpreter_fixtures = {}
+                        interpreter_fixtures.update(
+                            (name, path.read_bytes()) for name, path in zip(ELF_INIT_FIXTURES, args.elf_init_fixtures))
                     check_9p_mount(shell, static_fixture, interpreter_fixtures)
                 elif args.native_abi:
                     boot = shell.read_prompt(90)
