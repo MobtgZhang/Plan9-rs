@@ -312,7 +312,25 @@ impl FatDirEntry {
     }
 
     pub fn name_with_code_page(&self, code_page: FatCodePage) -> String {
-        let mut name = alloc::string::String::new();
+        let mut name = String::new();
+        self.append_short_name(code_page, &mut name);
+        name
+    }
+
+    pub(crate) fn try_name_with_code_page(&self, code_page: FatCodePage) -> Result<String> {
+        let mut name = String::new();
+        let bytes_per_char = if self.name.is_ascii() && code_page != FatCodePage::Cp864 {
+            1
+        } else {
+            // The OEM decoder has at most eight output bytes per input byte.
+            8
+        };
+        name.try_reserve_exact(self.name.len() * bytes_per_char + 1).map_err(|_| Error::Enomem)?;
+        self.append_short_name(code_page, &mut name);
+        Ok(name)
+    }
+
+    fn append_short_name(&self, code_page: FatCodePage, name: &mut String) {
         let mut fields = self.name;
         // FAT escapes a leading OEM 0xe5 so it cannot look like a deleted slot.
         if fields[0] == 0x05 {
@@ -320,12 +338,11 @@ impl FatDirEntry {
         }
         let stem = fields[..8].split(|&byte| byte == b' ').next().unwrap();
         let extension = fields[8..].split(|&byte| byte == b' ').next().unwrap();
-        code_page.append(stem, &mut name);
+        code_page.append(stem, name);
         if !extension.is_empty() {
             name.push('.');
-            code_page.append(extension, &mut name);
+            code_page.append(extension, name);
         }
-        name
     }
 
     /// Check if this is "." entry
@@ -399,19 +416,17 @@ impl FatLfnEntry {
 
     /// Get name part (13 UTF-16LE characters, trailing 0xFFFF/0x0000 stripped).
     pub fn name_part(&self) -> Vec<u16> {
-        let mut result = alloc::vec::Vec::new();
-        result.extend_from_slice(&self.name1);
-        result.extend_from_slice(&self.name2);
-        result.extend_from_slice(&self.name3);
-        // Remove trailing 0xFFFF and 0x0000
-        while let Some(&last) = result.last() {
-            if last == 0xFFFF || last == 0x0000 {
-                result.pop();
-            } else {
-                break;
-            }
-        }
-        result
+        let (chars, len) = self.name_part_chars();
+        chars[..len].to_vec()
+    }
+
+    fn name_part_chars(&self) -> ([u16; Self::CHARS_PER_ENTRY], usize) {
+        let mut chars = [0; Self::CHARS_PER_ENTRY];
+        chars[..5].copy_from_slice(&self.name1);
+        chars[5..11].copy_from_slice(&self.name2);
+        chars[11..].copy_from_slice(&self.name3);
+        let len = chars.iter().rposition(|&c| !matches!(c, 0 | 0xffff)).map_or(0, |i| i + 1);
+        (chars, len)
     }
 
     /// Pack 13 UTF-16LE characters from `chars` (which may be shorter) into
@@ -447,28 +462,36 @@ pub fn lfn_checksum(short_name: &[u8; 11]) -> u8 {
 /// … first segment last) into the resulting long file name. Returns
 /// `None` if the entry set is empty.
 pub fn decode_lfn_sequence(entries: &[FatLfnEntry]) -> Option<alloc::string::String> {
+    try_decode_lfn_sequence(entries).expect("FAT long name allocation")
+}
+
+pub(crate) fn try_decode_lfn_sequence(entries: &[FatLfnEntry]) -> Result<Option<String>> {
     if entries.is_empty() {
-        return None;
+        return Ok(None);
     }
     // Sort by physical sequence number — the entry whose `is_last` is set
     // holds the highest sequence, so we use the explicit seq field.
-    let mut ordered: Vec<&FatLfnEntry> = entries.iter().collect();
-    ordered.sort_by_key(|e| e.seq_number());
+    let mut ordered = Vec::new();
+    ordered.try_reserve_exact(entries.len()).map_err(|_| Error::Enomem)?;
+    ordered.extend(entries.iter().enumerate());
+    ordered.sort_unstable_by_key(|&(index, entry)| (entry.seq_number(), index));
 
-    let mut chars: Vec<u16> = Vec::new();
-    for entry in ordered {
-        chars.extend_from_slice(&entry.name_part());
+    let mut chars = Vec::new();
+    let max_units = entries.len().checked_mul(FatLfnEntry::CHARS_PER_ENTRY).ok_or(Error::Enomem)?;
+    chars.try_reserve_exact(max_units).map_err(|_| Error::Enomem)?;
+    for (_, entry) in ordered {
+        let (part, len) = entry.name_part_chars();
+        chars.extend_from_slice(&part[..len]);
     }
     // Drop trailing terminators that survived the per-entry stripping.
     while matches!(chars.last(), Some(&0x0000) | Some(&0xFFFF)) {
         chars.pop();
     }
-    let s = alloc::string::String::from_utf16_lossy(&chars);
-    let mut result = alloc::string::String::with_capacity(s.len());
-    for c in s.chars() {
-        result.push(c);
-    }
-    Some(result)
+    let decode = || char::decode_utf16(chars.iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER));
+    let mut name = String::new();
+    name.try_reserve_exact(decode().map(char::len_utf8).sum()).map_err(|_| Error::Enomem)?;
+    name.extend(decode());
+    Ok(Some(name))
 }
 
 /// Generate an 8.3 short-name alias for a long file name using the
@@ -1030,7 +1053,7 @@ impl FatFileSystem {
                 let ok = !lfn_entries.is_empty()
                     && lfn_entries.iter().all(|e| e.checksum == want);
                 let long_name = if ok {
-                    decode_lfn_sequence(&lfn_entries)
+                    try_decode_lfn_sequence(&lfn_entries)?
                 } else {
                     None
                 };

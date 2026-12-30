@@ -3,15 +3,15 @@
 mod volume;
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::fmt::Write;
 
 use super::common::error::Error;
 use super::common::sync::Mutex;
 use super::fat::{
-    decode_lfn_sequence, fat_time_to_unix, lfn_checksum, unix_to_fat_time, FatBootSector,
+    fat_time_to_unix, lfn_checksum, try_decode_lfn_sequence, unix_to_fat_time, FatBootSector,
     FatCodePage, FatDevice, FatDirEntry, FatFileSystem, FatLfnEntry, FatType,
 };
 use super::generic::{Filesystem, FsNode, Result};
@@ -28,7 +28,6 @@ struct Slot {
     offset: usize,
 }
 
-#[derive(Clone)]
 struct Entry {
     slot: Slot,
     preceding: Vec<Slot>,
@@ -38,11 +37,24 @@ struct Entry {
 }
 
 impl Entry {
-    fn info(&self, id: u64) -> FsNode {
+    fn try_clone(&self) -> Result<Self> {
+        let mut preceding = Vec::new();
+        preceding.try_reserve_exact(self.preceding.len()).map_err(|_| Error::Enomem)?;
+        preceding.extend_from_slice(&self.preceding);
+        Ok(Self {
+            slot: self.slot,
+            preceding,
+            raw: self.raw,
+            name: copy_name(&self.name)?,
+            parent: self.parent,
+        })
+    }
+
+    fn info(&self, id: u64) -> Result<FsNode> {
         let is_dir = self.raw.is_directory();
-        FsNode {
+        Ok(FsNode {
             id,
-            name: self.name.as_bytes().to_vec(),
+            name: copy_name(&self.name)?.into_bytes(),
             size: if is_dir {
                 0
             } else {
@@ -50,11 +62,11 @@ impl Entry {
             },
             mode: if self.raw.is_readonly() { 0o555 } else { 0o755 },
             is_dir,
-        }
+        })
     }
 
-    fn matches(&self, name: &str, code_page: FatCodePage) -> bool {
-        same_name(&self.name, name) || same_name(&short_name(&self.raw, code_page), name)
+    fn matches(&self, name: &str, code_page: FatCodePage) -> Result<bool> {
+        Ok(same_name(&self.name, name) || same_name(&short_name(&self.raw, code_page)?, name))
     }
 }
 
@@ -66,14 +78,59 @@ struct Directory {
 }
 
 struct DirectoryIndex {
-    names: BTreeMap<String, u64>,
+    names: Vec<(String, usize)>,
     children: Vec<u64>,
 }
 
+// Sorted keys let lookup use binary search and let mutations reserve space
+// before a disk transaction can change the volume.
+struct NodeIndex<K, V>(Vec<(K, V)>);
+
+impl<K: Ord, V> NodeIndex<K, V> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn position(&self, key: &K) -> core::result::Result<usize, usize> {
+        self.0.binary_search_by(|(existing, _)| existing.cmp(key))
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.position(key).ok().map(|index| &self.0[index].1)
+    }
+
+    fn reserve_key(&mut self, key: &K) -> Result<()> {
+        if self.position(key).is_err() {
+            self.reserve(1)?;
+        }
+        Ok(())
+    }
+
+    fn reserve(&mut self, additional: usize) -> Result<()> {
+        self.0.try_reserve(additional).map_err(|_| Error::Enomem)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        match self.position(&key) {
+            Ok(index) => self.0[index].1 = value,
+            Err(index) => {
+                debug_assert!(self.0.len() < self.0.capacity());
+                self.0.insert(index, (key, value));
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &K) {
+        if let Ok(index) = self.position(key) {
+            self.0.remove(index);
+        }
+    }
+}
+
 struct State {
-    ids: BTreeMap<Slot, u64>,
-    entries: BTreeMap<u64, Entry>,
-    directories: BTreeMap<u64, DirectoryIndex>,
+    ids: NodeIndex<Slot, u64>,
+    entries: NodeIndex<u64, Entry>,
+    directories: NodeIndex<u64, DirectoryIndex>,
     mappings: Vec<MappedNode>,
     indexed: bool,
     next_id: u64,
@@ -108,16 +165,27 @@ impl State {
         }
     }
 
-    fn register(&mut self, entry: Entry) -> Result<u64> {
-        let id = if let Some(&known) = self.ids.get(&entry.slot) {
-            known
-        } else {
-            let id = self.next_id()?;
-            self.next_id += 1;
-            self.ids.insert(entry.slot, id);
-            id
+    fn reserve_entry(&mut self, slot: Slot) -> Result<u64> {
+        let id = match self.ids.get(&slot) {
+            Some(&known) => known,
+            None => self.next_id()?,
         };
+        self.ids.reserve_key(&slot)?;
+        self.entries.reserve_key(&id)?;
+        Ok(id)
+    }
+
+    fn publish_entry(&mut self, id: u64, entry: Entry) {
+        if id == self.next_id {
+            self.next_id += 1;
+        }
+        self.ids.insert(entry.slot, id);
         self.entries.insert(id, entry);
+    }
+
+    fn register(&mut self, entry: Entry) -> Result<u64> {
+        let id = self.reserve_entry(entry.slot)?;
+        self.publish_entry(id, entry);
         Ok(id)
     }
 
@@ -128,8 +196,8 @@ impl State {
                 self.free_hint = hint;
                 Ok(())
             }
-            Err(error) => {
-                self.failed = true;
+            Err((error, rollback_failed)) => {
+                self.failed = rollback_failed;
                 Err(error)
             }
         }
@@ -155,9 +223,9 @@ impl FatImage {
             volume,
             code_page,
             state: Mutex::new(State {
-                ids: BTreeMap::new(),
-                entries: BTreeMap::new(),
-                directories: BTreeMap::new(),
+                ids: NodeIndex(Vec::new()),
+                entries: NodeIndex(Vec::new()),
+                directories: NodeIndex(Vec::new()),
                 mappings: Vec::new(),
                 next_id: ROOT + 1,
                 free_hint: 2,
@@ -290,17 +358,19 @@ impl FatImage {
                         if part.is_last() || pending.len() == MAX_LFN_SLOTS {
                             pending.clear();
                         }
+                        pending.try_reserve(1).map_err(|_| Error::Enomem)?;
                         pending.push((slot, part));
                         continue;
                     }
                     if !raw.is_volume_label() && !raw.is_dot() {
-                        let long = long_name(&pending, &raw);
-                        let preceding = if long.is_some() {
-                            pending.iter().map(|(slot, _)| *slot).collect()
+                        let mut preceding = Vec::new();
+                        let name = if let Some(name) = long_name(&pending, &raw)? {
+                            preceding.try_reserve_exact(pending.len()).map_err(|_| Error::Enomem)?;
+                            preceding.extend(pending.iter().map(|(slot, _)| *slot));
+                            name
                         } else {
-                            Vec::new()
+                            short_name(&raw, self.code_page)?
                         };
-                        let name = long.unwrap_or_else(|| short_name(&raw, self.code_page));
                         directory
                             .entries
                             .try_reserve(1)
@@ -325,19 +395,32 @@ impl FatImage {
             .read_directory(state, &self.edits(state)?, dir)?
             .entries;
         let mut index = DirectoryIndex {
-            names: BTreeMap::new(),
+            names: Vec::new(),
             children: Vec::new(),
         };
         index
             .children
             .try_reserve_exact(entries.len())
             .map_err(|_| Error::Enomem)?;
+        let name_count = entries.len().checked_mul(2).ok_or(Error::Enomem)?;
+        index.names.try_reserve_exact(name_count).map_err(|_| Error::Enomem)?;
+        for (position, entry) in entries.iter().enumerate() {
+            index.names.push((folded_name(&entry.name)?, position));
+            index.names.push((folded_name(&short_name(&entry.raw, self.code_page)?)?, position));
+        }
+        // Keep the first directory slot when malformed volumes contain duplicates.
+        index.names.sort_unstable();
+        index.names.dedup_by(|next, first| next.0 == first.0);
+
+        let new_ids = entries.iter().filter(|entry| state.ids.get(&entry.slot).is_none()).count();
+        if new_ids as u64 > (MAX_NODE_ID + 1).saturating_sub(state.next_id) {
+            return Err(Error::Enospc);
+        }
+        state.ids.reserve(new_ids)?;
+        state.entries.reserve(new_ids)?;
         for entry in entries {
-            let name = folded_name(&entry.name);
-            let alias = folded_name(&short_name(&entry.raw, self.code_page));
-            let id = state.register(entry)?;
-            index.names.entry(name).or_insert(id);
-            index.names.entry(alias).or_insert(id);
+            let id = state.ids.get(&entry.slot).copied().unwrap_or(state.next_id);
+            state.publish_entry(id, entry);
             index.children.push(id);
         }
         Ok(index)
@@ -347,7 +430,8 @@ impl FatImage {
         if state.failed {
             return Err(Error::Eio);
         }
-        if !state.directories.contains_key(&dir) {
+        if state.directories.get(&dir).is_none() {
+            state.directories.reserve_key(&dir)?;
             let index = self.build_index(state, dir)?;
             state.directories.insert(dir, index);
         }
@@ -372,7 +456,6 @@ impl FatImage {
         validate_name(name)?;
         let mut state = self.state.lock();
         Self::check_parent(&state, parent)?;
-        state.next_id()?;
         let mut edits = self.mutation(&state)?;
         let (time, date) = unix_to_fat_time(now);
         let mut entry = FatDirEntry {
@@ -415,9 +498,11 @@ impl FatImage {
             entry.set_first_cluster(cluster);
         }
         let entry = self.insert(&state, &mut edits, parent, name, entry)?;
+        let id = state.reserve_entry(entry.slot)?;
         state.commit(edits)?;
         state.directories.remove(&parent);
-        state.register(entry)
+        state.publish_entry(id, entry);
+        Ok(id)
     }
 
     fn insert(
@@ -429,20 +514,25 @@ impl FatImage {
         mut raw: FatDirEntry,
     ) -> Result<Entry> {
         let mut directory = self.read_directory(state, edits, parent)?;
-        if directory.entries.iter().any(|entry| entry.matches(name, self.code_page)) {
-            return Err(Error::Eexist);
+        for entry in &directory.entries {
+            if entry.matches(name, self.code_page)? {
+                return Err(Error::Eexist);
+            }
         }
         let short = choose_alias(name, &directory.entries, self.code_page)?;
         raw.name = short;
         raw.nt_reserved &= !0x18;
         let mut slots = Vec::new();
-        if short_name(&raw, self.code_page) != name {
-            let mut chars: Vec<u16> = name.encode_utf16().collect();
+        if short_name(&raw, self.code_page)? != name {
+            let mut chars = Vec::new();
+            chars.try_reserve_exact(name.encode_utf16().count() + 1).map_err(|_| Error::Enomem)?;
+            chars.extend(name.encode_utf16());
             if chars.len() % FatLfnEntry::CHARS_PER_ENTRY != 0 {
                 chars.push(0);
             }
             let segments = chars.chunks(FatLfnEntry::CHARS_PER_ENTRY);
             let count = segments.len();
+            slots.try_reserve_exact(count + 1).map_err(|_| Error::Enomem)?;
             for (i, part) in segments.rev().enumerate() {
                 slots.push(encode_lfn(
                     part,
@@ -450,12 +540,16 @@ impl FatImage {
                     lfn_checksum(&short),
                 ));
             }
+        } else {
+            slots.try_reserve_exact(1).map_err(|_| Error::Enomem)?;
         }
         slots.push(FatFileSystem::entry_to_bytes(&raw));
         let bpc = self.volume.boot.bytes_per_cluster();
         let slots_per_cluster = bpc / SLOT_SIZE;
         let begin = free_run(&directory, slots.len());
         let end = begin + slots.len();
+        let extra_clusters = end.div_ceil(slots_per_cluster).saturating_sub(directory.chain.len());
+        directory.chain.try_reserve_exact(extra_clusters).map_err(|_| Error::Enomem)?;
         while end > directory.chain.len() * slots_per_cluster {
             let cluster = edits.allocate()?;
             edits.set_link(*directory.chain.last().ok_or(Error::Eio)?, cluster)?;
@@ -467,6 +561,7 @@ impl FatImage {
             edits.patch(slot.sector, slot.offset, &[0])?;
         }
         let mut preceding = Vec::new();
+        preceding.try_reserve_exact(slots.len()).map_err(|_| Error::Enomem)?;
         let mut locations = (begin..end).map(|i| self.slot(&directory.chain, i));
         for (bytes, location) in slots.iter().zip(&mut locations) {
             let slot = location?;
@@ -478,7 +573,7 @@ impl FatImage {
             slot,
             preceding,
             raw,
-            name: name.to_string(),
+            name: copy_name(name)?,
             parent,
         })
     }
@@ -552,13 +647,17 @@ impl FatImage {
         raw.set_first_cluster(chain.first().copied().filter(|_| need != 0).unwrap_or(0));
         raw.file_size = size;
 
-        let last = (need != 0 && need < chain.len()).then(|| chain[need - 1]);
-        Ok((last, chain.split_off(need)))
+        if need == chain.len() {
+            return Ok((None, Vec::new()));
+        }
+        let last = (need != 0).then(|| chain[need - 1]);
+        drop(chain.drain(..need));
+        Ok((last, chain))
     }
 
     pub fn write(&self, id: u64, offset: u64, data: &[u8], now: u64) -> Result<usize> {
         let mut state = self.state.lock();
-        let mut entry = state.entry(id)?.clone();
+        let mut entry = state.entry(id)?.try_clone()?;
         if entry.raw.is_directory() {
             return Err(Error::Eisdir);
         }
@@ -595,7 +694,7 @@ impl FatImage {
         if state.is_unlinked(id) {
             return Err(Error::Enoent);
         }
-        let entry = state.entry(id)?.clone();
+        let entry = state.entry(id)?.try_clone()?;
         Self::check_parent(&state, entry.parent)?;
         if entry.raw.is_readonly() {
             return Err(Error::Eperm);
@@ -634,7 +733,7 @@ impl FatImage {
         if state.is_unlinked(id) {
             return Err(Error::Enoent);
         }
-        let entry = state.entry(id)?.clone();
+        let entry = state.entry(id)?.try_clone()?;
         Self::check_parent(&state, entry.parent)?;
         Self::check_parent(&state, parent)?;
         if entry.raw.is_readonly() {
@@ -729,7 +828,7 @@ impl FatImage {
         mtime: u32,
     ) -> Result<()> {
         let mut state = self.state.lock();
-        let mut entry = state.entry(id)?.clone();
+        let mut entry = state.entry(id)?.try_clone()?;
         let old_slot = entry.slot;
         let rename = name != entry.name;
         let unlinked = state.is_unlinked(id);
@@ -818,13 +917,13 @@ impl Filesystem for FatImage {
         if id == ROOT {
             return Ok(FsNode {
                 id,
-                name: b"fs".to_vec(),
+                name: copy_name("fs")?.into_bytes(),
                 size: 0,
                 mode: 0o755,
                 is_dir: true,
             });
         }
-        Ok(state.entry(id)?.info(id))
+        state.entry(id)?.info(id)
     }
 
     fn lookup(&self, dir: u64, name: &[u8]) -> Result<u64> {
@@ -832,19 +931,18 @@ impl Filesystem for FatImage {
         let mut state = self.state.lock();
         if state.indexed {
             self.ensure_index(&mut state, dir)?;
-            return state.directories[&dir]
-                .names
-                .get(&folded_name(name))
-                .copied()
-                .ok_or(Error::Enoent);
+            let name = folded_name(name)?;
+            let index = state.directories.get(&dir).ok_or(Error::Eio)?;
+            let position = index.names.binary_search_by(|(key, _)| key.cmp(&name))
+                .map_err(|_| Error::Enoent)?;
+            return Ok(index.children[index.names[position].1]);
         }
-        let entry = self
-            .read_directory(&state, &self.edits(&state)?, dir)?
-            .entries
-            .into_iter()
-            .find(|entry| entry.matches(name, self.code_page))
-            .ok_or(Error::Enoent)?;
-        state.register(entry)
+        for entry in self.read_directory(&state, &self.edits(&state)?, dir)?.entries {
+            if entry.matches(name, self.code_page)? {
+                return state.register(entry);
+            }
+        }
+        Err(Error::Enoent)
     }
 
     fn list_dir(&self, dir: u64) -> Result<Vec<FsNode>> {
@@ -852,7 +950,7 @@ impl Filesystem for FatImage {
         let uncached;
         let index = if state.indexed {
             self.ensure_index(&mut state, dir)?;
-            &state.directories[&dir]
+            state.directories.get(&dir).ok_or(Error::Eio)?
         } else {
             uncached = self.build_index(&mut state, dir)?;
             &uncached
@@ -861,8 +959,9 @@ impl Filesystem for FatImage {
         nodes
             .try_reserve_exact(index.children.len())
             .map_err(|_| Error::Enomem)?;
+        // The index is protected by the same lock as the entries.
         for &id in &index.children {
-            nodes.push(state.entry(id)?.info(id));
+            nodes.push(state.entry(id)?.info(id)?);
         }
         Ok(nodes)
     }
@@ -916,8 +1015,23 @@ fn set_mode(raw: &mut FatDirEntry, mode: u32) {
     }
 }
 
-fn folded_name(name: &str) -> String {
-    name.chars().flat_map(char::to_uppercase).collect()
+fn copy_name(name: &str) -> Result<String> {
+    let mut copy = String::new();
+    copy.try_reserve_exact(name.len()).map_err(|_| Error::Enomem)?;
+    copy.push_str(name);
+    Ok(copy)
+}
+
+fn append_chars(name: &mut String, chars: impl Iterator<Item = char> + Clone) -> Result<()> {
+    name.try_reserve_exact(chars.clone().map(char::len_utf8).sum()).map_err(|_| Error::Enomem)?;
+    name.extend(chars);
+    Ok(())
+}
+
+fn folded_name(name: &str) -> Result<String> {
+    let mut folded = String::new();
+    append_chars(&mut folded, name.chars().flat_map(char::to_uppercase))?;
+    Ok(folded)
 }
 
 fn same_name(a: &str, b: &str) -> bool {
@@ -926,30 +1040,31 @@ fn same_name(a: &str, b: &str) -> bool {
         .eq(b.chars().flat_map(char::to_uppercase))
 }
 
-fn short_name(entry: &FatDirEntry, code_page: FatCodePage) -> String {
-    let name = entry.name_with_code_page(code_page);
+fn short_name(entry: &FatDirEntry, code_page: FatCodePage) -> Result<String> {
+    let name = entry.try_name_with_code_page(code_page)?;
     if entry.nt_reserved & 0x18 == 0 {
-        return name;
+        return Ok(name);
     }
     let (base, ext) = name.split_once('.').unwrap_or((&name, ""));
-    let mut name = if entry.nt_reserved & 8 != 0 {
-        base.chars().flat_map(char::to_lowercase).collect()
+    let mut result = String::new();
+    if entry.nt_reserved & 8 != 0 {
+        append_chars(&mut result, base.chars().flat_map(char::to_lowercase))?;
     } else {
-        base.to_string()
-    };
+        append_chars(&mut result, base.chars())?;
+    }
     if !ext.is_empty() {
-        name.push('.');
+        let dot = core::iter::once('.');
         if entry.nt_reserved & 16 != 0 {
-            name.extend(ext.chars().flat_map(char::to_lowercase));
+            append_chars(&mut result, dot.chain(ext.chars().flat_map(char::to_lowercase)))?;
         } else {
-            name.push_str(ext);
+            append_chars(&mut result, dot.chain(ext.chars()))?;
         }
     }
-    name
+    Ok(result)
 }
 
-fn long_name(pending: &[(Slot, FatLfnEntry)], entry: &FatDirEntry) -> Option<String> {
-    let first = &pending.first()?.1;
+fn long_name(pending: &[(Slot, FatLfnEntry)], entry: &FatDirEntry) -> Result<Option<String>> {
+    let Some((_, first)) = pending.first() else { return Ok(None) };
     let checksum = lfn_checksum(&entry.name);
     if !first.is_last()
         || usize::from(first.seq_number()) != pending.len()
@@ -961,10 +1076,13 @@ fn long_name(pending: &[(Slot, FatLfnEntry)], entry: &FatDirEntry) -> Option<Str
                 && part.first_cluster == 0
         })
     {
-        return None;
+        return Ok(None);
     }
-    let parts: Vec<_> = pending.iter().map(|(_, part)| *part).collect();
-    decode_lfn_sequence(&parts).filter(|name| validate_name(name).is_ok())
+    let mut parts = [FatLfnEntry::default(); MAX_LFN_SLOTS];
+    for (output, (_, part)) in parts.iter_mut().zip(pending) {
+        *output = *part;
+    }
+    Ok(try_decode_lfn_sequence(&parts[..pending.len()])?.filter(|name| validate_name(name).is_ok()))
 }
 
 fn validate_name(name: &str) -> Result<()> {
@@ -985,44 +1103,59 @@ fn sfn_byte(byte: u8) -> bool {
 }
 
 fn choose_alias(name: &str, entries: &[Entry], code_page: FatCodePage) -> Result<[u8; 11]> {
-    let upper = name.to_ascii_uppercase();
+    let mut upper = copy_name(name)?;
+    upper.make_ascii_uppercase();
     let (base, extension) = upper.rsplit_once('.').unwrap_or((&upper, ""));
-    let used = |alias: &[u8; 11]| {
+    let used = |alias: &[u8; 11]| -> Result<bool> {
         let raw = FatDirEntry {
             name: *alias,
             ..FatDirEntry::default()
         };
-        let alias = raw.name_with_code_page(code_page);
-        entries.iter().any(|entry| entry.matches(&alias, code_page))
+        let alias = raw.try_name_with_code_page(code_page)?;
+        for entry in entries {
+            if entry.matches(&alias, code_page)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     };
     let mut short = [b' '; 11];
-    let extension_bytes: Vec<u8> = extension.bytes().filter(|&b| sfn_byte(b)).take(3).collect();
-    short[8..8 + extension_bytes.len()].copy_from_slice(&extension_bytes);
+    let extension_len = copy_alias_bytes(&mut short[8..], extension);
     if !base.is_empty()
         && base.len() <= 8
-        && extension.len() == extension_bytes.len()
+        && extension.len() == extension_len
         && base.bytes().all(sfn_byte)
     {
         short[..base.len()].copy_from_slice(base.as_bytes());
-        if !used(&short) {
+        if !used(&short)? {
             return Ok(short);
         }
     }
-    let mut prefix: Vec<u8> = base.bytes().filter(|&b| sfn_byte(b)).take(6).collect();
-    if prefix.is_empty() {
-        prefix.push(b'_');
-    }
+    let mut prefix = [b'_'; 6];
+    let prefix_len = copy_alias_bytes(&mut prefix, base).max(1);
+    let mut suffix = String::new();
+    suffix.try_reserve_exact(7).map_err(|_| Error::Enomem)?;
     for i in 1..=999_999 {
-        let suffix = alloc::format!("~{i}");
-        let take = prefix.len().min(8 - suffix.len());
+        suffix.clear();
+        write!(suffix, "~{i}").map_err(|_| Error::Eio)?;
+        let take = prefix_len.min(8 - suffix.len());
         short[..8].fill(b' ');
         short[..take].copy_from_slice(&prefix[..take]);
         short[take..take + suffix.len()].copy_from_slice(suffix.as_bytes());
-        if !used(&short) {
+        if !used(&short)? {
             return Ok(short);
         }
     }
     Err(Error::Enospc)
+}
+
+fn copy_alias_bytes(output: &mut [u8], field: &str) -> usize {
+    let mut len = 0;
+    for (slot, byte) in output.iter_mut().zip(field.bytes().filter(|&byte| sfn_byte(byte))) {
+        *slot = byte;
+        len += 1;
+    }
+    len
 }
 
 fn encode_lfn(chars: &[u16], sequence: u8, checksum: u8) -> [u8; SLOT_SIZE] {
@@ -1063,6 +1196,7 @@ fn free_run(dir: &Directory, count: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::collections::BTreeMap;
     use core::sync::atomic::{AtomicU32, Ordering};
 
     const SECTORS: u32 = 131_072;
@@ -1070,9 +1204,20 @@ mod tests {
     struct MemoryDisk {
         sectors: Mutex<BTreeMap<u32, [u8; 512]>>,
         fail_sector: AtomicU32,
+        fail_operation: AtomicU32,
     }
 
     struct Device(Arc<MemoryDisk>);
+
+    impl Device {
+        fn complete_io(&self) -> Result<()> {
+            let countdown = self.0.fail_operation.load(Ordering::Relaxed);
+            if countdown != 0 && self.0.fail_operation.fetch_sub(1, Ordering::Relaxed) == 1 {
+                return Err(Error::Eio);
+            }
+            Ok(())
+        }
+    }
 
     impl FatDevice for Device {
         fn sector_size(&self) -> usize {
@@ -1082,7 +1227,7 @@ mod tests {
             u64::from(SECTORS)
         }
         fn flush(&self) -> Result<()> {
-            Ok(())
+            self.complete_io()
         }
 
         fn read_sector(&self, sector: u32, buf: &mut [u8]) -> Result<()> {
@@ -1105,7 +1250,7 @@ mod tests {
                 .sectors
                 .lock()
                 .insert(sector, buf.try_into().map_err(|_| Error::Einval)?);
-            Ok(())
+            self.complete_io()
         }
     }
 
@@ -1113,6 +1258,7 @@ mod tests {
         let disk = Arc::new(MemoryDisk {
             sectors: Mutex::new(BTreeMap::new()),
             fail_sector: AtomicU32::new(u32::MAX),
+            fail_operation: AtomicU32::new(0),
         });
         let mut boot = [0; 512];
         boot[..3].copy_from_slice(&[0xeb, 0x58, 0x90]);
@@ -1166,8 +1312,12 @@ mod tests {
         let fixtures = [
             (FatCodePage::Cp720, 0x9d, "إ.TXT", "إ.txt"),
             (FatCodePage::Cp737, 0x9d, "Ζ.TXT", "ζ.txt"),
+            (FatCodePage::Cp770, 0x80, "Č.TXT", "č.txt"),
+            (FatCodePage::Cp772, 0xb5, "Ą.TXT", "ą.txt"),
+            (FatCodePage::Cp773, 0x80, "Ć.TXT", "ć.txt"),
             (FatCodePage::Cp775, 0x9d, "Ø.TXT", "ø.txt"),
             (FatCodePage::Cp850, 0x9d, "Ø.TXT", "ø.txt"),
+            (FatCodePage::Cp851, 0xa4, "Α.TXT", "α.txt"),
             (FatCodePage::Cp852, 0xa4, "Ą.TXT", "ą.txt"),
             (FatCodePage::Cp855, 0x9d, "Ю.TXT", "ю.txt"),
             (FatCodePage::Cp857, 0x9d, "Ø.TXT", "ø.txt"),
@@ -1181,6 +1331,8 @@ mod tests {
             (FatCodePage::Cp866, 0x8f, "П.TXT", "п.txt"),
             (FatCodePage::Cp869, 0x9d, "Έ.TXT", "έ.txt"),
             (FatCodePage::Cp874, 0xa1, "ก.TXT", "ก.txt"),
+            (FatCodePage::Cp1006, 0xa1, "۰.TXT", "۰.txt"),
+            (FatCodePage::Cp1046, 0x9d, "ﻸ.TXT", "ﻸ.txt"),
             (FatCodePage::Cp771, 0xf2, "Ė.TXT", "ė.txt"),
             (FatCodePage::Cp774, 0xd5, "Š.TXT", "š.txt"),
             (FatCodePage::Cp856, 0x80, "א.TXT", "א.txt"),
@@ -1209,6 +1361,23 @@ mod tests {
             assert_eq!(reopened.lookup(ROOT, uppercase.as_bytes()), Err(Error::Enoent));
             assert!(reopened.lookup(ROOT, "新文件.txt".as_bytes()).is_ok());
         }
+    }
+
+    #[test]
+    fn indexed_lookup_keeps_the_first_case_insensitive_match() {
+        let (disk, image) = disk();
+        let mut sector = [0; 512];
+        sector[..11].copy_from_slice(b"FIRST   TXT");
+        sector[32..43].copy_from_slice(b"first   TXT");
+        disk.sectors.lock().insert(image.volume.cluster_sector(2).unwrap(), sector);
+
+        let first = image.lookup(ROOT, b"first.txt").unwrap();
+        image.check_writable().unwrap();
+        let nodes = image.list_dir(ROOT).unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].id, first);
+        assert_ne!(nodes[1].id, first);
+        assert_eq!(image.lookup(ROOT, b"FIRST.TXT"), Ok(first));
     }
 
     #[test]
@@ -1444,5 +1613,42 @@ mod tests {
         assert_eq!(image.read_file(id, 0, &mut bytes), Err(Error::Eio));
         let reopened = FatImage::new(Box::new(Device(disk))).unwrap();
         assert_eq!(reopened.check_writable(), Err(Error::Eio));
+    }
+
+    #[test]
+    fn transient_write_and_flush_failures_restore_fat_data_and_metadata() {
+        // A write that changes the data and directory entry uses two FAT
+        // header writes plus a flush at either end, with a flush of its own.
+        for operation in 1..=9 {
+            let (disk, image) = disk();
+            let id = image.create(ROOT, "FILE.TXT", false, 0o644, 0).unwrap();
+            image.write(id, 0, b"old", 0).unwrap();
+            let before = disk.sectors.lock().clone();
+            disk.fail_operation.store(operation, Ordering::Relaxed);
+            assert_eq!(image.write(id, 0, b"new!", 0), Err(Error::Eio), "I/O {operation}");
+            assert_eq!(*disk.sectors.lock(), before, "I/O {operation}");
+            let reopened = FatImage::new(Box::new(Device(disk))).unwrap();
+            reopened.check_writable().unwrap();
+            let mut data = [0; 3];
+            assert_eq!(image.read_file(id, 0, &mut data), Ok(3));
+            assert_eq!(&data, b"old");
+            assert_eq!(image.write(id, 0, b"retry", 0), Ok(5));
+        }
+    }
+
+    #[test]
+    fn failed_create_leaves_index_and_next_node_id_available_for_retry() {
+        let (disk, image) = disk();
+        let root_sector = image.volume.cluster_sector(2).unwrap();
+        disk.sectors.lock().insert(root_sector, [0; 512]);
+        let before = disk.sectors.lock().clone();
+        let next_id = image.state.lock().next_id().unwrap();
+        disk.fail_operation.store(4, Ordering::Relaxed);
+        assert_eq!(image.create(ROOT, "Long filename.txt", false, 0o644, 0), Err(Error::Eio));
+        assert_eq!(*disk.sectors.lock(), before);
+        assert_eq!(image.lookup(ROOT, b"Long filename.txt"), Err(Error::Enoent));
+        let id = image.create(ROOT, "Long filename.txt", false, 0o644, 0).unwrap();
+        assert_eq!(id, next_id);
+        assert_eq!(image.lookup(ROOT, b"LONG FILENAME.TXT"), Ok(id));
     }
 }

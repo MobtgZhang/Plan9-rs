@@ -1,7 +1,6 @@
 //! Sector I/O and allocation for the FAT32 image adapter.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use super::{Error, FatBootSector, FatDevice, Result};
@@ -106,25 +105,24 @@ impl Volume {
         Edits {
             volume: self,
             sectors: Vec::new(),
-            index: BTreeMap::new(),
+            index: Vec::new(),
             free_delta: 0,
             free_hint,
         }
     }
 
-    fn set_clean(&self, clean: bool) -> Result<()> {
-        let mut bytes = buffer(self.boot.bytes_per_sector())?;
+    fn set_clean(&self, clean: bool, bytes: &mut [u8]) -> Result<()> {
         for copy in self.copies() {
             let (sector, offset) = self.fat_slot(copy, 1);
-            self.read(sector, &mut bytes)?;
-            let previous = le32(&bytes, offset);
+            self.read(sector, bytes)?;
+            let previous = le32(bytes, offset);
             let value = if clean {
                 previous | CLEAN
             } else {
                 previous & !CLEAN
             };
             bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-            self.device.write_sector(sector, &bytes)?;
+            self.device.write_sector(sector, bytes)?;
         }
         self.device.flush()
     }
@@ -145,10 +143,16 @@ impl Volume {
 
 pub(super) struct Edits<'a> {
     volume: &'a Volume,
-    sectors: Vec<(u32, Vec<u8>)>,
-    index: BTreeMap<u32, usize>,
+    sectors: Vec<SectorEdit>,
+    index: Vec<(u32, usize)>,
     free_delta: i64,
     pub free_hint: u32,
+}
+
+struct SectorEdit {
+    sector: u32,
+    before: Vec<u8>,
+    after: Vec<u8>,
 }
 
 impl Edits<'_> {
@@ -157,8 +161,8 @@ impl Edits<'_> {
     }
 
     pub fn read(&self, sector: u32, bytes: &mut [u8]) -> Result<()> {
-        if let Some(&i) = self.index.get(&sector) {
-            bytes.copy_from_slice(&self.sectors[i].1);
+        if let Ok(i) = self.index.binary_search_by_key(&sector, |&(sector, _)| sector) {
+            bytes.copy_from_slice(&self.sectors[self.index[i].1].after);
         } else {
             self.volume.read(sector, bytes)?;
         }
@@ -166,23 +170,30 @@ impl Edits<'_> {
     }
 
     fn edit(&mut self, sector: u32, clear: bool) -> Result<&mut [u8]> {
-        if let Some(&i) = self.index.get(&sector) {
-            if clear {
-                self.sectors[i].1.fill(0);
+        let index = match self.index.binary_search_by_key(&sector, |&(sector, _)| sector) {
+            Ok(i) => {
+                let bytes = &mut self.sectors[self.index[i].1].after;
+                if clear {
+                    bytes.fill(0);
+                }
+                return Ok(bytes);
             }
-            return Ok(&mut self.sectors[i].1);
-        }
+            Err(index) => index,
+        };
         if self.sectors.len() >= MAX_EDIT_BYTES / self.sector_size() {
             return Err(Error::E2big);
         }
-        let mut bytes = buffer(self.sector_size())?;
+        let mut before = buffer(self.sector_size())?;
+        self.volume.read(sector, &mut before)?;
+        let mut after = buffer(self.sector_size())?;
         if !clear {
-            self.volume.read(sector, &mut bytes)?;
+            after.copy_from_slice(&before);
         }
         self.sectors.try_reserve(1).map_err(|_| Error::Enomem)?;
-        self.index.insert(sector, self.sectors.len());
-        self.sectors.push((sector, bytes));
-        Ok(&mut self.sectors.last_mut().unwrap().1)
+        self.index.try_reserve(1).map_err(|_| Error::Enomem)?;
+        self.index.insert(index, (sector, self.sectors.len()));
+        self.sectors.push(SectorEdit { sector, before, after });
+        Ok(&mut self.sectors.last_mut().unwrap().after)
     }
 
     pub fn zero_cluster(&mut self, cluster: u32) -> Result<()> {
@@ -312,23 +323,49 @@ impl Edits<'_> {
         Ok(())
     }
 
-    pub fn commit(self) -> Result<u32> {
+    pub fn commit(mut self) -> core::result::Result<u32, (Error, bool)> {
         if self.sectors.is_empty() {
             return Ok(self.free_hint);
         }
-        self.volume.set_clean(false)?;
-        for (sector, mut bytes) in self.sectors {
+        let mut scratch = buffer(self.sector_size()).map_err(|error| (error, false))?;
+        // FAT sectors written during either phase must retain the dirty bit.
+        for edit in &mut self.sectors {
             for copy in self.volume.copies() {
                 let (header, offset) = self.volume.fat_slot(copy, 1);
-                if header == sector {
-                    let value = le32(&bytes, offset) & !CLEAN;
-                    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+                if header == edit.sector {
+                    for bytes in [&mut edit.before, &mut edit.after] {
+                        let value = le32(bytes, offset) & !CLEAN;
+                        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+                    }
                 }
             }
-            self.volume.device.write_sector(sector, &bytes)?;
         }
-        self.volume.device.flush()?;
-        self.volume.set_clean(true)?;
-        Ok(self.free_hint)
+        let device = self.volume.device.as_ref();
+        let mut attempted = 0;
+        let result = (|| {
+            self.volume.set_clean(false, &mut scratch)?;
+            for edit in &self.sectors {
+                // A device may write part of a sector before reporting an error.
+                attempted += 1;
+                device.write_sector(edit.sector, &edit.after)?;
+            }
+            device.flush()?;
+            self.volume.set_clean(true, &mut scratch)?;
+            Ok(self.free_hint)
+        })();
+        result.map_err(|error| {
+            let restored = (|| {
+                self.volume.set_clean(false, &mut scratch)?;
+                for edit in self.sectors[..attempted].iter().rev() {
+                    device.write_sector(edit.sector, &edit.before)?;
+                }
+                device.flush()?;
+                self.volume.set_clean(true, &mut scratch)
+            })();
+            if restored.is_err() {
+                let _ = self.volume.set_clean(false, &mut scratch);
+            }
+            (error, restored.is_err())
+        })
     }
 }
