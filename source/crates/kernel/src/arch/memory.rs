@@ -34,6 +34,25 @@ pub fn boot_memory_virt(address: u64) -> VirtAddr {
     VirtAddr::new(address)
 }
 
+/// Read x86 firmware tables during boot, before starting secondary CPUs.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub(crate) unsafe fn copy_boot_physical(address: u64, output: &mut [u8]) -> Option<()> {
+    #[cfg(target_arch = "x86")]
+    return super::ia32::copy_boot_physical(address, output);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if address.checked_add(output.len() as u64)? > PHYS_MAP_LIMIT {
+            return None;
+        }
+        core::ptr::copy_nonoverlapping(
+            boot_memory_virt(address).as_u64() as *const u8,
+            output.as_mut_ptr(),
+            output.len(),
+        );
+        Some(())
+    }
+}
+
 /// Phys-map windows served by the kernel's own page table (see
 /// `init_kernel_page_table`): each is a PML4 slot backed by a PDPT of
 /// 1 GiB huge pages, so `window | phys` translates directly to `phys`

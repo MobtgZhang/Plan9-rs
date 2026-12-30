@@ -28,6 +28,37 @@ pub(crate) unsafe fn init() {
     mmu::enable_large_pages(directory);
 }
 
+/// Copy firmware data before AP startup, while the BSP still uses the boot root.
+pub(super) unsafe fn copy_boot_physical(mut address: u64, mut output: &mut [u8]) -> Option<()> {
+    let directory = addr_of_mut!(BOOT_DIRECTORY);
+    if mmu::cr3_read().as_u64() != directory as u64
+        || address.checked_add(output.len() as u64)? > 1u64 << 32
+    {
+        return None;
+    }
+    let page_size = paging::LARGE_PAGE_SIZE;
+    while !output.is_empty() {
+        let offset = address as usize & (page_size - 1);
+        let count = output.len().min(page_size - offset);
+        let slot = (address >> paging::LARGE_PAGE_SHIFT) as usize;
+        let previous = (*directory).entry(slot);
+        if !previous.is_present() {
+            let base = address - offset as u64;
+            let flags = paging::PteFlags::KERNEL_RO | paging::PteFlags::PS;
+            (*directory).set_entry(slot, paging::PageTableEntry::new(PhysAddr::new(base), flags));
+            mmu::flush_tlb();
+        }
+        core::ptr::copy_nonoverlapping(address as *const u8, output.as_mut_ptr(), count);
+        if !previous.is_present() {
+            (*directory).set_entry(slot, previous);
+            mmu::flush_tlb();
+        }
+        address += count as u64;
+        output = &mut output[count..];
+    }
+    Some(())
+}
+
 fn saved_user_frame(frame: &UserFrame) -> SavedUserFrame {
     let registers = &frame.common;
     SavedUserFrame {

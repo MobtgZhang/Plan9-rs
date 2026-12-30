@@ -176,90 +176,39 @@ fn scan_rsdp_range(start: u64, end: u64) -> Option<u64> {
     None
 }
 
-/// Extract the RSDT/XSDT address from the RSDP at `rsdp`.  Returns the
-/// table address plus whether it is an XSDT (64-bit entry format).
-unsafe fn rsdt_address(rsdp: u64) -> Option<(u64, bool)> {
-    let revision = core::ptr::read_unaligned((rsdp as *const u8).add(15));
-    if revision >= 2 {
-        let xsdt = core::ptr::read_unaligned((rsdp as *const u64).add(3)); // offset 24
-        if xsdt != 0 {
-            return Some((xsdt, true));
-        }
+/// Find enabled local APICs in the MADT referenced by the RSDP.
+fn madt_apic_ids(rsdp: u64) -> Option<alloc::vec::Vec<u8>> {
+    let rsdp = unsafe { &*(rsdp as *const crate::acpi::Rsdp) };
+    if !rsdp.verify_checksum() {
+        return None;
     }
-    // RSDT pointer is at offset 16 (four u32 slots past the signature).
-    let rsdt = core::ptr::read_unaligned((rsdp as *const u32).add(4)) as u64;
-    if rsdt != 0 {
-        return Some((rsdt, false));
+    let root = crate::acpi::read_sdt(rsdp.sdt_address())?;
+    for address in crate::acpi::sdt_entries(&root)? {
+        if let Some(table) = crate::acpi::read_sdt(address) {
+            if table.starts_with(b"APIC") {
+                return parse_madt(&table);
+            }
+        }
     }
     None
 }
 
-/// Walk the RSDT/XSDT (a table of pointers to other SDTs), find the MADT
-/// ("APIC" table) and return the APIC IDs of every enabled CPU.
-fn madt_apic_ids(rsdt: u64, xsdt: bool) -> Option<alloc::vec::Vec<u8>> {
-    unsafe {
-        // ACPI SDT header: 32-bit length field at offset 4. Firmware tables
-        // are not guaranteed to be aligned for the entry width, so every
-        // multi-byte access uses `read_unaligned`.
-        let table_len = core::ptr::read_unaligned((rsdt as *const u32).add(1)) as usize;
-        // 36-byte SDT header, then the pointer entries (u32 for RSDT,
-        // u64 for XSDT).
-        let stride = if xsdt { 8usize } else { 4usize };
-        let mut off = 36usize;
-        while off + stride <= table_len {
-            let ptr = if xsdt {
-                core::ptr::read_unaligned((rsdt + off as u64) as *const u64)
-            } else {
-                core::ptr::read_unaligned((rsdt + off as u64) as *const u32) as u64
-            };
-            if ptr != 0 {
-                let sig = core::ptr::read_unaligned(ptr as *const [u8; 4]);
-                if sig == *b"APIC" {
-                    return parse_madt(ptr);
-                }
+fn parse_madt(madt: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    let mut ids = alloc::vec::Vec::new();
+    // A 36-byte SDT header and two u32 values precede the MADT entries.
+    let mut entries = madt.get(44..)?;
+    while let [kind, length, ..] = entries {
+        let entry = entries.get(..usize::from(*length)).filter(|entry| entry.len() >= 2)?;
+        if *kind == 0 && entry.len() >= 8 {
+            let flags = u32::from_le_bytes(entry[4..8].try_into().ok()?);
+            if flags & 1 != 0 {
+                ids.try_reserve(1).ok()?;
+                ids.push(entry[3]);
             }
-            off += stride;
         }
-        None
+        entries = &entries[entry.len()..];
     }
-}
-
-/// Parse a MADT ("APIC") table: return the APIC IDs of every enabled CPU.
-///
-/// Entry layout for type 0 (Processor Local APIC, 8 bytes):
-/// [0]=type [1]=len [2]=ACPI UID [3]=APIC ID [4..8]=flags (bit 0 = enabled).
-fn parse_madt(madt: u64) -> Option<alloc::vec::Vec<u8>> {
-    unsafe {
-        let table_len = core::ptr::read_unaligned((madt as *const u32).add(1)) as usize;
-        if table_len <= 44 {
-            return None;
-        }
-        let mut ids = alloc::vec::Vec::new();
-        // 36-byte SDT header + u32 local APIC controller address + u32
-        // flags; variable entries start right after.
-        let mut off = 44usize;
-        while off + 2 <= table_len {
-            let entry = madt + off as u64;
-            let etype = core::ptr::read_unaligned(entry as *const u8);
-            let elen = core::ptr::read_unaligned((entry + 1) as *const u8) as usize;
-            if elen < 2 || off + elen > table_len {
-                break;
-            }
-            if etype == 0 && elen >= 8 {
-                let apic_id = core::ptr::read_unaligned((entry + 3) as *const u8);
-                let flags = core::ptr::read_unaligned((entry + 4) as *const u32);
-                if flags & 1 != 0 {
-                    ids.push(apic_id);
-                }
-            }
-            off += elen;
-        }
-        if ids.is_empty() {
-            None
-        } else {
-            Some(ids)
-        }
-    }
+    (!ids.is_empty()).then_some(ids)
 }
 
 // ============================================================================
@@ -271,23 +220,11 @@ fn parse_madt(madt: u64) -> Option<alloc::vec::Vec<u8>> {
 pub fn init_aps() {
     KERNEL_ROOT.store(mmu::cr3_read().as_u64(), Ordering::Relaxed);
     ONLINE[0].store(true, Ordering::Relaxed);
-    let cpus = unsafe {
-        let rsdp = match find_rsdp() {
-            Some(a) => a,
-            None => {
-                crate::serial::put_bytes(b"[smp] no RSDP found, single CPU\n");
-                return;
-            }
-        };
-        let (rsdt, xsdt) = match rsdt_address(rsdp) {
-            Some(a) => a,
-            None => {
-                crate::serial::put_bytes(b"[smp] no RSDT/XSDT, single CPU\n");
-                return;
-            }
-        };
-        madt_apic_ids(rsdt, xsdt)
+    let Some(rsdp) = find_rsdp() else {
+        crate::serial::put_bytes(b"[smp] no RSDP found, single CPU\n");
+        return;
     };
+    let cpus = madt_apic_ids(rsdp);
     let cpus = match cpus {
         Some(c) => c,
         None => {

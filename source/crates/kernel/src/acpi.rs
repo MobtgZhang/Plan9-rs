@@ -41,25 +41,6 @@ pub struct AcpiSdtHeader {
 }
 
 impl AcpiSdtHeader {
-    /// Verify checksum
-    pub fn verify_checksum(&self) -> bool {
-        let length = self.length as usize;
-        if !(core::mem::size_of::<Self>()..=1024 * 1024).contains(&length) {
-            return false;
-        }
-        let mut sum: u8 = 0;
-        let data = unsafe {
-            core::slice::from_raw_parts(
-                self as *const AcpiSdtHeader as *const u8,
-                length
-            )
-        };
-        for &b in data {
-            sum = sum.wrapping_add(b);
-        }
-        sum == 0
-    }
-
     /// Get signature as string
     pub fn signature_str(&self) -> [u8; 5] {
         let mut s = [0u8; 5];
@@ -285,7 +266,7 @@ pub struct Acpi {
     /// Information
     info: AcpiInfo,
     /// Tables cache
-    tables: core::cell::UnsafeCell<Vec<(*const AcpiSdtHeader, u64)>>,
+    tables: Vec<(u64, Vec<u8>)>,
 }
 
 impl Acpi {
@@ -293,7 +274,7 @@ impl Acpi {
     pub fn new() -> Self {
         Self {
             info: AcpiInfo::default(),
-            tables: core::cell::UnsafeCell::new(Vec::new()),
+            tables: Vec::new(),
         }
     }
 
@@ -308,14 +289,10 @@ impl Acpi {
     }
 
     /// Find a table by signature
-    pub fn find_table(&self, signature: &[u8; 4]) -> Option<*const AcpiSdtHeader> {
-        let tables = unsafe { &*self.tables.get() };
-        for (header, _) in tables {
-            if unsafe { (**header).signature == *signature } {
-                return Some(*header);
-            }
-        }
-        None
+    fn find_table(&self, signature: &[u8; 4]) -> Option<(u64, &[u8])> {
+        self.tables.iter().find_map(|(address, table)| {
+            table.starts_with(signature).then_some((*address, table.as_slice()))
+        })
     }
 }
 
@@ -338,7 +315,7 @@ pub fn init_acpi(rsdp_address: u64) -> Result<(), &'static str> {
         return Err("RSDP checksum failed");
     }
 
-    let mut acpi = Box::new(Acpi::new());
+    let mut acpi = Box::try_new(Acpi::new()).map_err(|_| "ACPI allocation failed")?;
 
     // Fill in basic info
     acpi.info.rsdp_address = rsdp_address;
@@ -346,18 +323,18 @@ pub fn init_acpi(rsdp_address: u64) -> Result<(), &'static str> {
     acpi.info.version = rsdp.revision;
 
     parse_sdt(rsdp.sdt_address(), &mut acpi)?;
-    if let Some(fadt) = acpi.find_table(b"FACP").and_then(|header| {
-        (unsafe { (*header).length } as usize >= core::mem::size_of::<Fadt>())
-            .then(|| unsafe { &*header.cast::<Fadt>() })
-    }) {
-        acpi.info.fadt_address = fadt as *const Fadt as u64;
-        acpi.info.dsdt_address = fadt.dsdt as u64;
-        acpi.info.sci_interrupt = fadt.sci_interrupt;
-        acpi.info.smi_command = fadt.smi_command;
-        acpi.info.pm1a_cnt = fadt.pm1a_cnt_blk;
-        acpi.info.pm1b_cnt = fadt.pm1b_cnt_blk;
-        if fadt.pm1_cnt_len >= 2 && fadt.dsdt != 0 {
-            acpi.info.s5_types = dsdt_s5(fadt.dsdt as usize);
+    if let Some((address, table)) = acpi.find_table(b"FACP") {
+        if table.len() >= core::mem::size_of::<Fadt>() {
+            let fadt = unsafe { table.as_ptr().cast::<Fadt>().read_unaligned() };
+            acpi.info.fadt_address = address;
+            acpi.info.dsdt_address = u64::from(fadt.dsdt);
+            acpi.info.sci_interrupt = fadt.sci_interrupt;
+            acpi.info.smi_command = fadt.smi_command;
+            acpi.info.pm1a_cnt = fadt.pm1a_cnt_blk;
+            acpi.info.pm1b_cnt = fadt.pm1b_cnt_blk;
+            if fadt.pm1_cnt_len >= 2 {
+                acpi.info.s5_types = dsdt_s5(u64::from(fadt.dsdt));
+            }
         }
     }
 
@@ -368,47 +345,60 @@ pub fn init_acpi(rsdp_address: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Parse SDT (RSDT/XSDT)
-fn parse_sdt(sdt_address: u64, acpi: &mut Acpi) -> Result<(), &'static str> {
-    if sdt_address == 0 {
-        return Err("No root ACPI table address");
-    }
-    let header = unsafe { &*(sdt_address as *const AcpiSdtHeader) };
+const SDT_HEADER_SIZE: usize = core::mem::size_of::<AcpiSdtHeader>();
+const MAX_SDT_SIZE: usize = 1024 * 1024;
 
-    if !header.verify_checksum() {
-        return Err("Invalid root ACPI table");
+pub(crate) fn read_sdt(address: u64) -> Option<Vec<u8>> {
+    if address == 0 {
+        return None;
     }
+    let mut header = [0; SDT_HEADER_SIZE];
+    unsafe { crate::arch::memory::copy_boot_physical(address, &mut header)? };
+    let length = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
+    if !(SDT_HEADER_SIZE..=MAX_SDT_SIZE).contains(&length) {
+        return None;
+    }
+    let mut table = Vec::new();
+    table.try_reserve_exact(length).ok()?;
+    table.extend_from_slice(&header);
+    table.resize(length, 0);
+    let payload_address = address.checked_add(SDT_HEADER_SIZE as u64)?;
+    unsafe {
+        crate::arch::memory::copy_boot_physical(payload_address, &mut table[SDT_HEADER_SIZE..])?;
+    }
+    (table.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte)) == 0).then_some(table)
+}
 
-    let entry_size = match &header.signature {
+pub(crate) fn sdt_entries(root: &[u8]) -> Option<impl Iterator<Item = u64> + '_> {
+    let stride = match root.get(..4)? {
         b"XSDT" => 8,
         b"RSDT" => 4,
-        _ => return Err("Unknown root ACPI table signature"),
+        _ => return None,
     };
-    let num_entries = (header.length as usize - core::mem::size_of::<AcpiSdtHeader>()) / entry_size;
+    let payload = root.get(SDT_HEADER_SIZE..)?;
+    if payload.len() % stride != 0 {
+        return None;
+    }
+    Some(payload.chunks_exact(stride).map(move |entry| {
+        let mut bytes = [0; 8];
+        bytes[..stride].copy_from_slice(entry);
+        u64::from_le_bytes(bytes)
+    }))
+}
 
-    // Parse each entry
-    let entries_base = unsafe { (sdt_address as *const AcpiSdtHeader as *const u8).add(core::mem::size_of::<AcpiSdtHeader>()) };
-
-    for i in 0..num_entries {
-        let entry_addr = if entry_size == 8 {
-            unsafe { entries_base.add(i * 8).cast::<u64>().read_unaligned() }
-        } else {
-            unsafe { entries_base.add(i * 4).cast::<u32>().read_unaligned() as u64 }
-        };
-
-        if entry_addr != 0 && usize::try_from(entry_addr).is_ok() {
-            let entry_header = unsafe { &*(entry_addr as *const AcpiSdtHeader) };
-            if entry_header.verify_checksum() {
-                unsafe { (*acpi.tables.get()).push((entry_header, entry_addr)); }
-            }
+fn parse_sdt(sdt_address: u64, acpi: &mut Acpi) -> Result<(), &'static str> {
+    let root = read_sdt(sdt_address).ok_or("Invalid root ACPI table")?;
+    for address in sdt_entries(&root).ok_or("Invalid ACPI table directory")? {
+        if let Some(table) = read_sdt(address) {
+            acpi.tables.try_reserve(1).map_err(|_| "ACPI allocation failed")?;
+            acpi.tables.push((address, table));
         }
     }
     Ok(())
 }
 
-/// Get global ACPI
-pub fn acpi() -> &'static Acpi {
-    unsafe { &*ACPI.load(Ordering::SeqCst) }
+pub fn acpi() -> Option<&'static Acpi> {
+    unsafe { ACPI.load(Ordering::Acquire).as_ref() }
 }
 
 // ============================================================================
@@ -421,10 +411,7 @@ pub fn acpi_enter_sstate(state: AcpiPowerState) {
         return;  // Can't enter S0
     }
 
-    let info = acpi().info();
-    if !info.available {
-        return;
-    }
+    let Some(info) = acpi().map(Acpi::info) else { return };
 
     // Get the sleep type
     let sleep_type = state as u16;
@@ -450,15 +437,9 @@ pub fn acpi_enter_sstate(state: AcpiPowerState) {
 }
 
 /// Read the two sleep types from a literal AML _S5 package.
-fn dsdt_s5(address: usize) -> Option<(u16, u16)> {
-    let header = unsafe { (address as *const AcpiSdtHeader).read_unaligned() };
-    let size = header.length as usize;
-    let header_size = core::mem::size_of::<AcpiSdtHeader>();
-    if &header.signature != b"DSDT" || !(header_size..=1024 * 1024).contains(&size) {
-        return None;
-    }
-    let table = unsafe { core::slice::from_raw_parts(address as *const u8, size) };
-    if table.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)) != 0 {
+fn dsdt_s5(address: u64) -> Option<(u16, u16)> {
+    let table = read_sdt(address)?;
+    if !table.starts_with(b"DSDT") {
         return None;
     }
 
@@ -472,7 +453,7 @@ fn dsdt_s5(address: usize) -> Option<(u16, u16)> {
         }
     }
 
-    for (offset, name) in table.windows(5).enumerate().skip(header_size) {
+    for (offset, name) in table.windows(5).enumerate().skip(SDT_HEADER_SIZE) {
         if name != b"_S5_\x12" || !(table[offset - 1] == 0x08
             || (table[offset - 1] == b'\\' && table[offset - 2] == 0x08))
         {
@@ -565,7 +546,8 @@ impl Dev for AcpiDev {
     }
 
     fn read(&mut self, _ch: &mut Chan, buf: &mut [u8], _offset: u64) -> Result<usize, Error> {
-        let info = acpi().info();
+        let default = AcpiInfo::default();
+        let info = acpi().map_or(&default, Acpi::info);
 
         let s = format!(
             "ACPI available: {}\n\
@@ -621,7 +603,6 @@ impl Dev for AcpiDev {
     }
 
     fn stat(&mut self, _ch: &mut Chan) -> Result<DirEntry, Error> {
-        let _info =acpi().info();
         Ok(DirEntry {
             dev: devtype::NONE,
             qid: Qid::new(0, 0, qidtype::NONE),
