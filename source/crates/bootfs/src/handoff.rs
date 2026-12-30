@@ -11,6 +11,8 @@ pub const SABRE_INTX: u32 = 0x504c_0002;
 pub const RNG_SEED: u32 = 0x504c_0003;
 pub const PSERIES_PCI: u32 = 0x504c_0004;
 pub const PSERIES_REBOOT: u32 = 0x504c_0005;
+pub const PSERIES_POWEROFF: u32 = 0x504c_0006;
+pub const UNI_NORTH_PCI: u32 = 0x504c_0007;
 pub const MAX_BOOT_ARGS: usize = 256;
 pub const RNG_SEED_SIZE: usize = 32;
 pub const LOADER_MEMORY: u32 = 1;
@@ -18,8 +20,19 @@ pub const USABLE_MEMORY: u32 = 7;
 pub const MAX_REGIONS: usize = 192;
 pub const MAX_SABRE_ROUTES: usize = 64;
 
+/// Reject obvious stuck-source patterns before accepting a trusted seed.
+pub fn usable_rng_seed(seed: &[u8; RNG_SEED_SIZE]) -> bool {
+    seed[8..].chunks_exact(8).any(|word| word != &seed[..8])
+}
+
 /// Upper bound for the native-endian handoff block shared by Plan9-rs loaders.
 pub const MAX_HANDOFF_SIZE: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PseriesPower {
+    pub reboot: Option<u32>,
+    pub poweroff: Option<u32>,
+}
 
 pub fn handoff_size(header: &[u8]) -> Option<usize> {
     let total = u32::from_ne_bytes(header.get(..4)?.try_into().ok()?) as usize;
@@ -75,6 +88,46 @@ pub struct PciWindow {
     pub bus: u64,
     pub host: u64,
     pub length: u64,
+}
+
+/// The root PCI bus on the 32-bit UniNorth host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UniNorthPci {
+    pub registers: u32,
+    pub bus_start: u32,
+    pub host_start: u32,
+    pub length: u32,
+}
+
+impl UniNorthPci {
+    fn encode(self) -> [u8; 16] {
+        let mut bytes = [0; 16];
+        for (destination, value) in bytes.chunks_exact_mut(4).zip([
+            self.registers, self.bus_start, self.host_start, self.length,
+        ]) {
+            destination.copy_from_slice(&value.to_ne_bytes());
+        }
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let read = |offset| Some(u32::from_ne_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?));
+        let pci = Self {
+            registers: read(0)?,
+            bus_start: read(4)?,
+            host_start: read(8)?,
+            length: read(12)?,
+        };
+        (bytes.len() == 16 && pci.valid()).then_some(pci)
+    }
+
+    pub fn valid(self) -> bool {
+        self.registers >= 0x4000_0000 && self.registers % 4096 == 0
+            && self.registers.checked_add(0xc0_1000).is_some()
+            && self.bus_start != 0 && self.host_start >= 0x4000_0000 && self.length != 0
+            && self.bus_start.checked_add(self.length).is_some()
+            && self.host_start.checked_add(self.length).is_some()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -200,8 +253,9 @@ impl Block {
         sabre_routes: &[u8],
         seed: Option<&[u8; RNG_SEED_SIZE]>,
         pseries_pci: Option<PseriesPci>,
-        pseries_reboot: Option<u32>,
+        pseries_power: PseriesPower,
         cmdline: Option<&CStr>,
+        uni_north_pci: Option<UniNorthPci>,
     ) -> Option<&[u8]> {
         const MAP_OFFSET: usize = 8;
         const ENTRIES_OFFSET: usize = MAP_OFFSET + 8;
@@ -236,8 +290,16 @@ impl Block {
         if let Some(pci) = pseries_pci {
             end = tag(&mut self.bytes, end, PSERIES_PCI, &[&pci.encode()])?;
         }
-        if let Some(token) = pseries_reboot {
-            end = tag(&mut self.bytes, end, PSERIES_REBOOT, &[&token.to_ne_bytes()])?;
+        if let Some(pci) = uni_north_pci {
+            if !pci.valid() {
+                return None;
+            }
+            end = tag(&mut self.bytes, end, UNI_NORTH_PCI, &[&pci.encode()])?;
+        }
+        for (kind, token) in [(PSERIES_REBOOT, pseries_power.reboot), (PSERIES_POWEROFF, pseries_power.poweroff)] {
+            if let Some(token) = token {
+                end = tag(&mut self.bytes, end, kind, &[&token.to_ne_bytes()])?;
+            }
         }
         if let Some(command) = cmdline {
             let command = command.to_bytes_with_nul();
@@ -311,13 +373,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn carries_a_bounded_uni_north_pci_window() {
+        let pci = UniNorthPci {
+            registers: 0xf200_0000,
+            bus_start: 0x8000_0000,
+            host_start: 0x8000_0000,
+            length: 0x1000_0000,
+        };
+        let mut block = Block::new();
+        let length = block.generate(
+            c"firmware",
+            |map| map.push(0x10_0000..0x20_0000),
+            [(0x11_0000..0x11_1000, c"init"), (0x12_0000..0x12_1000, c"rootfs.cpio")],
+            &[], None, None, PseriesPower::default(), None, Some(pci),
+        ).unwrap().len();
+        let (kind, bytes) = Tags::new(&mut block.bytes[..length]).unwrap().last().unwrap().unwrap();
+        assert_eq!(kind, UNI_NORTH_PCI);
+        assert_eq!(UniNorthPci::decode(bytes), Some(pci));
+        assert_eq!(UniNorthPci::decode(&bytes[..15]), None);
+        assert_eq!(UniNorthPci::decode(&UniNorthPci { host_start: 0xf000_0000, ..pci }.encode()), None);
+        assert_eq!(UniNorthPci::decode(&UniNorthPci { registers: 0xff80_0000, ..pci }.encode()), None);
+    }
+
+    #[test]
     fn verifies_tag_bounds_and_terminal_marker() {
         let mut block = Block::new();
         let total = block.generate(
             c"firmware",
             |map| map.push(0x10_0000..0x20_0000),
             [(0x11_0000..0x11_1000, c"init"), (0x12_0000..0x12_1000, c"rootfs.cpio")],
-            &[], None, None, Some(0x1234), Some(c"service=cpu"),
+            &[], None, None, PseriesPower { reboot: Some(0x1234), poweroff: Some(0x5678) }, Some(c"service=cpu"), None,
         ).unwrap().len();
         let mut good = block.bytes;
         let mut tags = Tags::new(&mut good[..total]).unwrap();
@@ -326,6 +411,9 @@ mod tests {
         let (kind, bytes) = tags.next().unwrap().unwrap();
         assert_eq!(kind, PSERIES_REBOOT);
         assert_eq!(bytes, &0x1234u32.to_ne_bytes());
+        let (kind, bytes) = tags.next().unwrap().unwrap();
+        assert_eq!(kind, PSERIES_POWEROFF);
+        assert_eq!(bytes, &0x5678u32.to_ne_bytes());
         let (kind, bytes) = tags.next().unwrap().unwrap();
         assert_eq!(kind, CMDLINE);
         assert_eq!(bytes, b"service=cpu\0");

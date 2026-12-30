@@ -48,6 +48,7 @@ mod ia32;
 #[cfg(target_arch = "mips64")]
 mod loongson_virt;
 mod smbios;
+mod entropy;
 
 // ===========================================================================
 // Minimal UEFI API surface
@@ -262,27 +263,6 @@ const GOP_GUID: EfiGuid = EfiGuid::new(
     0x4a38,
     [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a],
 );
-
-const RNG_GUID: EfiGuid = EfiGuid::new(
-    0x3152bca5, 0xeade, 0x433d, [0x86, 0x2e, 0xc0, 0x1c, 0xdc, 0x29, 0x1f, 0x44],
-);
-
-#[repr(C)]
-struct RngProtocol {
-    get_info: usize,
-    get_rng: efi_fn!(fn(*const RngProtocol, *const EfiGuid, usize, *mut u8) -> usize),
-}
-
-fn firmware_random(seed: &mut [u8; plan9_bootfs::handoff::RNG_SEED_SIZE]) -> bool {
-    let locate: efi_fn!(fn(*const EfiGuid, *const u8, *mut *const RngProtocol) -> usize) =
-        bs_call(SLOT_LOCATE_PROTOCOL);
-    let mut protocol: *const RngProtocol = core::ptr::null();
-    if locate(&RNG_GUID, core::ptr::null(), &mut protocol) != EFI_SUCCESS || protocol.is_null() {
-        return false;
-    }
-    let status = unsafe { ((*protocol).get_rng)(protocol, core::ptr::null(), seed.len(), seed.as_mut_ptr()) };
-    status == EFI_SUCCESS && seed.iter().any(|byte| *byte != 0)
-}
 
 #[repr(C)]
 pub struct SimpleFileSystemProtocol {
@@ -2157,8 +2137,12 @@ fn efi_main_impl(image_handle: EfiHandle, system_table: *const SystemTable) -> u
         }
 
         let wallclock_ns = firmware_time();
-        let mut random_seed = [0; plan9_bootfs::handoff::RNG_SEED_SIZE];
-        let have_random_seed = firmware_random(&mut random_seed);
+        let mut random_seed = entropy::Seed::new();
+        let source = entropy::collect(&mut random_seed);
+        if let Some(source) = source {
+            out("bootloader: entropy from ");
+            outln(source);
+        }
         let (_, mmap) = match get_memmap() {
             Ok(v) => v,
             Err(e) => {
@@ -2176,11 +2160,9 @@ fn efi_main_impl(image_handle: EfiHandle, system_table: *const SystemTable) -> u
             &mods[..nmods],
             choice == CPU_SERVER_MENU_ENTRY,
             wallclock_ns,
-            have_random_seed.then_some(&random_seed),
+            source.map(|_| &random_seed.0),
         );
-        for byte in &mut random_seed {
-            core::ptr::write_volatile(byte, 0);
-        }
+        drop(random_seed);
 
         // Re-fetch the memory map QUIETLY right before ExitBootServices:
         // console output can change the memory map and invalidate the

@@ -182,7 +182,11 @@ fn handoff(
             );
             return None;
         };
-        let info = prepare_handoff(firmware, console, chosen, block, archive, Some(loaded_kernel))?;
+        let pci = uni_north_pci(firmware, macio);
+        if let Some(pci) = pci {
+            writeln!(console, "open-firmware {PLATFORM}: UniNorth PCI at {:#x}", pci.registers).ok()?;
+        }
+        let info = prepare_handoff(firmware, console, chosen, block, archive, Some(loaded_kernel), pci)?;
         writeln!(console, "open-firmware {PLATFORM}: probe passed").ok()?;
         writeln!(
             console,
@@ -200,7 +204,7 @@ fn handoff(
     #[cfg(not(plan9_of_kernel))]
     {
         let _ = hz;
-        prepare_handoff(firmware, console, chosen, block, archive, None)?;
+        prepare_handoff(firmware, console, chosen, block, archive, None, None)?;
         writeln!(console, "open-firmware {PLATFORM}: probe passed").ok()
     }
 }
@@ -374,6 +378,59 @@ fn pci_memory_address(
             if end <= 1 << 32 {
                 return u32::try_from(start).ok();
             }
+        }
+    }
+    None
+}
+
+#[cfg(plan9_of_kernel)]
+fn uni_north_pci(firmware: &Firmware, device: u32) -> Option<handoff::UniNorthPci> {
+    let bus = firmware.relation(c"parent", device)?;
+    let root = firmware.find(c"/")?;
+    if firmware.relation(c"parent", bus)? != root {
+        return None;
+    }
+    let mut compatible = [0; 64];
+    let length = firmware.property(bus, c"compatible", &mut compatible)?;
+    if !compatible[..length].split(|&byte| byte == 0).any(|name| name == b"uni-north") {
+        return None;
+    }
+    let mut buses = [0; 8];
+    if firmware.property(bus, c"bus-range", &mut buses)? != buses.len() || buses != [0; 8] {
+        return None;
+    }
+    let root_cells = firmware.property_u32(root, c"#address-cells").unwrap_or(1);
+    if !(1..=2).contains(&root_cells) || firmware.property_u32(root, c"#size-cells").unwrap_or(1) != 1 {
+        return None;
+    }
+    let address_bytes = root_cells as usize * 4;
+    let mut reg = [0; 12];
+    if firmware.property(bus, c"reg", &mut reg)? != address_bytes + 4
+        || crate::be_cells(&reg[address_bytes..address_bytes + 4]) < 0xc0_1000
+    {
+        return None;
+    }
+    let registers = u32::try_from(crate::be_cells(&reg[..address_bytes])).ok()?;
+    let size_offset = 12 + address_bytes;
+    let stride = size_offset + 8;
+    let mut ranges = [0; 128];
+    let length = firmware.property(bus, c"ranges", &mut ranges)?;
+    if length % stride != 0 {
+        return None;
+    }
+    for range in ranges[..length].chunks_exact(stride) {
+        let flags = u32::from_be_bytes(range[..4].try_into().ok()?);
+        if flags & 0x4300_0000 != 0x0200_0000 {
+            continue;
+        }
+        let pci = handoff::UniNorthPci {
+            registers,
+            bus_start: u32::try_from(crate::be_cells(&range[4..12])).ok()?,
+            host_start: u32::try_from(crate::be_cells(&range[12..size_offset])).ok()?,
+            length: u32::try_from(crate::be_cells(&range[size_offset..])).ok()?,
+        };
+        if pci.valid() {
+            return Some(pci);
         }
     }
     None

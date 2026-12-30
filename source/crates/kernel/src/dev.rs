@@ -705,6 +705,10 @@ const CONS_TIME: u64 = 2;
 const CONS_BINTIME: u64 = 3;
 const CONS_RANDOM: u64 = 4;
 const CONS_SMPSTAT: u64 = 5;
+const CONS_POWERCTL: u64 = 6;
+const CONS_URANDOM: u64 = 7;
+const CONS_RANDOMSTAT: u64 = 8;
+const CONS_WINSIZE: u64 = 9;
 
 fn clock_adjustment(path: u64, data: &[u8]) -> Result<crate::rtc::Adjustment, Error> {
     use crate::rtc::Adjustment;
@@ -747,11 +751,15 @@ impl ConsDev {
     fn qid(name: &str) -> Result<Qid, Error> {
         Ok(match name {
             "" | "." | ".." => Qid::new(CONS_ROOT, 0, qidtype::DIR),
+            "winsize" => Qid::new(CONS_WINSIZE, 0, qidtype::FILE),
             "cons" => Qid::new(CONS_IO, 0, qidtype::FILE),
             "time" => Qid::new(CONS_TIME, 0, qidtype::FILE),
             "bintime" => Qid::new(CONS_BINTIME, 0, qidtype::FILE),
             "random" => Qid::new(CONS_RANDOM, 0, qidtype::FILE),
+            "urandom" => Qid::new(CONS_URANDOM, 0, qidtype::FILE),
+            "randomstat" => Qid::new(CONS_RANDOMSTAT, 0, qidtype::FILE),
             "smpstat" => Qid::new(CONS_SMPSTAT, 0, qidtype::FILE),
+            "powerctl" => Qid::new(CONS_POWERCTL, 0, qidtype::FILE),
             _ => return Err(Error::Enoent),
         })
     }
@@ -938,11 +946,15 @@ impl Dev for ConsDev {
     fn stat(&mut self, ch: &mut Chan) -> Result<DirEntry, Error> {
         let (name, mode, length): (&[u8], _, _) = match ch.qid.path {
             CONS_ROOT => (b".", 0x8000_0000 | 0o555, 0),
+            CONS_WINSIZE => (b"winsize", 0o444, 0),
             CONS_IO => (b"cons", 0o666, 0),
             CONS_TIME => (b"time", 0o664, 12 + 3 * 22),
             CONS_BINTIME => (b"bintime", 0o664, 24),
             CONS_RANDOM => (b"random", 0o444, 0),
+            CONS_URANDOM => (b"urandom", 0o444, 0),
+            CONS_RANDOMSTAT => (b"randomstat", 0o444, 0),
             CONS_SMPSTAT => (b"smpstat", 0o444, 0),
+            CONS_POWERCTL => (b"powerctl", 0o200, 0),
             _ => return Err(Error::Enoent),
         };
         Ok(DirEntry { mode, length, ..device_file_stat(ch, name) })
@@ -960,7 +972,12 @@ impl Dev for ConsDev {
 
     fn open(&mut self, ch: &mut Chan, mode: u8) -> Result<(), Error> {
         let access = mode & 3;
-        if matches!(ch.qid.path, CONS_ROOT | CONS_RANDOM | CONS_SMPSTAT) && access != 0 {
+        if matches!(ch.qid.path, CONS_ROOT | CONS_RANDOM | CONS_URANDOM | CONS_RANDOMSTAT | CONS_SMPSTAT | CONS_WINSIZE) && access != 0 {
+            return Err(Error::Eperm);
+        }
+        if ch.qid.path == CONS_POWERCTL
+            && (access != 1 || !crate::proc::curproc().is_some_and(|proc| proc.uid == 0))
+        {
             return Err(Error::Eperm);
         }
         if matches!(ch.qid.path, CONS_TIME | CONS_BINTIME) && (access == 3
@@ -978,10 +995,17 @@ impl Dev for ConsDev {
         }
         match ch.qid.path {
             CONS_ROOT => {
-                let entries = b"cons\ntime\nbintime\nrandom\nsmpstat\n";
+                let entries = b"cons\ntime\nbintime\nrandom\nurandom\nrandomstat\nsmpstat\npowerctl\nwinsize\n";
                 return Ok(read_bytes(entries, buf, offset));
             }
-            CONS_RANDOM => {
+            CONS_WINSIZE => {
+                let (cols, rows) = crate::console::dimensions();
+                return Ok(read_bytes(alloc::format!("{cols} {rows}\n").as_bytes(), buf, offset));
+            }
+            CONS_RANDOMSTAT => {
+                return Ok(read_bytes(crate::krandom::status().as_bytes(), buf, offset));
+            }
+            CONS_RANDOM | CONS_URANDOM => {
                 let count = buf.len().min(4096);
                 crate::krandom::fill(&mut buf[..count])?;
                 return Ok(count);
@@ -1015,9 +1039,15 @@ impl Dev for ConsDev {
                         "lock_waits {waits:20}\nlock_wait_ticks {ticks:20}\nlock_max_wait_ticks {max_ticks:20}\nclock_hz {frequency:20}\n{text}",
                     )
                 };
+                #[cfg(target_arch = "mips64")]
+                let text = {
+                    let acks = crate::smp::mips::tlb_ipi_acks();
+                    alloc::format!("tlb_ipi_acks {acks:20}\n{text}")
+                };
                 return Ok(read_bytes(text.as_bytes(), buf, offset));
             }
             CONS_IO => {}
+            CONS_POWERCTL => return Err(Error::Eperm),
             _ => return Err(Error::Enoent),
         }
         let mut count = 0;
@@ -1055,7 +1085,13 @@ impl Dev for ConsDev {
                 crate::rtc::adjust_clock(change).ok_or(Error::Eio)?;
             }
             CONS_ROOT => return Err(Error::Eisdir),
-            CONS_RANDOM | CONS_SMPSTAT => return Err(Error::Eperm),
+            CONS_POWERCTL => {
+                if ch.mode & 3 != 1 || !crate::proc::curproc().is_some_and(|proc| proc.uid == 0) {
+                    return Err(Error::Eperm);
+                }
+                crate::power::control(buf)?;
+            }
+            CONS_RANDOM | CONS_URANDOM | CONS_RANDOMSTAT | CONS_SMPSTAT => return Err(Error::Eperm),
             _ => return Err(Error::Enoent),
         }
         Ok(buf.len())

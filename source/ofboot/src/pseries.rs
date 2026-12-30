@@ -1,4 +1,4 @@
-use plan9_bootfs::handoff::{PciWindow, PseriesPci};
+use plan9_bootfs::handoff::{PciWindow, PseriesPci, PseriesPower};
 
 use crate::{be_cells, Firmware};
 
@@ -12,9 +12,10 @@ fn qemu_rtas(firmware: &Firmware) -> Option<(crate::Cell, crate::Cell)> {
     Some((root, firmware.find(c"/rtas")?))
 }
 
-pub(super) fn reboot_token(firmware: &Firmware) -> Option<u32> {
-    let (_, rtas) = qemu_rtas(firmware)?;
-    firmware.property_u32(rtas, c"system-reboot").filter(|&token| token != 0)
+pub(super) fn power_tokens(firmware: &Firmware) -> PseriesPower {
+    let Some((_, rtas)) = qemu_rtas(firmware) else { return PseriesPower::default() };
+    let token = |name| firmware.property_u32(rtas, name).filter(|&token| token != 0);
+    PseriesPower { reboot: token(c"system-reboot"), poweroff: token(c"power-off") }
 }
 
 pub(super) fn pci(firmware: &Firmware) -> Option<PseriesPci> {

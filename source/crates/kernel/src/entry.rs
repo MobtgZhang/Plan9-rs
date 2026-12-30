@@ -140,10 +140,12 @@ pub struct BootInfo {
     /// Framebuffer config.
     pub framebuffer: Option<FramebufferConfig>,
     pub wallclock_ns: Option<i64>,
+    #[cfg(target_arch = "powerpc")]
+    uni_north_pci: Option<plan9_bootfs::handoff::UniNorthPci>,
     #[cfg(target_arch = "powerpc64")]
     pseries_pci: Option<plan9_bootfs::handoff::PseriesPci>,
     #[cfg(target_arch = "powerpc64")]
-    pseries_reboot: Option<u32>,
+    pseries_power: plan9_bootfs::handoff::PseriesPower,
     #[cfg(target_arch = "sparc64")]
     sabre_routes: [Option<plan9_bootfs::handoff::SabreRoute>; plan9_bootfs::handoff::MAX_SABRE_ROUTES],
     /// Modules loaded by GRUB (`module2 /path`).
@@ -225,10 +227,12 @@ impl BootInfo {
             memory_map: BootMemoryMap::new(),
             framebuffer: None,
             wallclock_ns: None,
+            #[cfg(target_arch = "powerpc")]
+            uni_north_pci: None,
             #[cfg(target_arch = "powerpc64")]
             pseries_pci: None,
             #[cfg(target_arch = "powerpc64")]
-            pseries_reboot: None,
+            pseries_power: plan9_bootfs::handoff::PseriesPower::default(),
             #[cfg(target_arch = "sparc64")]
             sabre_routes: [None; plan9_bootfs::handoff::MAX_SABRE_ROUTES],
             modules: BootModules::new(),
@@ -334,7 +338,7 @@ fn parse_boot_info(bytes: &mut [u8]) -> Option<BootInfo> {
         let (kind, payload) = tag.ok()?;
         match kind {
             handoff::RNG_SEED => {
-                if crate::krandom::init(payload.try_into().ok()?) {
+                if crate::krandom::init_firmware(payload.try_into().ok()?) {
                     serial::put_bytes(b"[kernel] firmware RNG initialized\n");
                 }
             }
@@ -353,6 +357,12 @@ fn parse_boot_info(bytes: &mut [u8]) -> Option<BootInfo> {
                 let ns = i64::from_ne_bytes(payload.try_into().ok()?);
                 boot.wallclock_ns = (ns > 0).then_some(ns);
             }
+            #[cfg(target_arch = "powerpc")]
+            handoff::UNI_NORTH_PCI => {
+                if boot.uni_north_pci.replace(handoff::UniNorthPci::decode(payload)?).is_some() {
+                    return None;
+                }
+            }
             #[cfg(target_arch = "powerpc64")]
             handoff::PSERIES_PCI => {
                 if payload.len() != handoff::PseriesPci::SIZE {
@@ -361,9 +371,11 @@ fn parse_boot_info(bytes: &mut [u8]) -> Option<BootInfo> {
                 boot.pseries_pci = Some(handoff::PseriesPci::decode(payload)?);
             }
             #[cfg(target_arch = "powerpc64")]
-            handoff::PSERIES_REBOOT => {
+            handoff::PSERIES_REBOOT | handoff::PSERIES_POWEROFF => {
                 let token = u32::from_ne_bytes(payload.try_into().ok()?);
-                if token == 0 || boot.pseries_reboot.replace(token).is_some() {
+                let target = if kind == handoff::PSERIES_REBOOT { &mut boot.pseries_power.reboot }
+                    else { &mut boot.pseries_power.poweroff };
+                if token == 0 || target.replace(token).is_some() {
                     return None;
                 }
             }
@@ -415,7 +427,7 @@ fn parse_boot_info(bytes: &mut [u8]) -> Option<BootInfo> {
                 if payload.len() < 20 {
                     return None;
                 }
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 crate::smp::store_rsdp_copy(payload);
             }
             _ => {}
@@ -544,7 +556,7 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
         .any(|word| word == "service=cpu");
     REBOOT_ON_PANIC.store(cpu_service, Ordering::Relaxed);
     #[cfg(target_arch = "powerpc64")]
-    PSERIES_REBOOT_TOKEN.store(boot_info.pseries_reboot.unwrap_or(0), Ordering::Relaxed);
+    crate::power::configure_pseries(boot_info.pseries_power);
     let fb_cfg: Option<crate::entry::FramebufferConfig> = boot_info.framebuffer.clone();
 
     // GOP framebuffer is at physical 0x80000000. `early_paging_init`
@@ -617,6 +629,10 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
     // Step 4 — PCI scan.  Device drivers consume the kernel's PCI iterator,
     // so the real bus must be published before `dev::init_devs()` runs.
     serial::put_bytes(b"[kstart] pci scan\n");
+    #[cfg(target_arch = "powerpc")]
+    if let Some(host) = boot_info.uni_north_pci {
+        plan9_drivers::pci::configure_uni_north(host.registers, host.bus_start, host.host_start, host.length);
+    }
     #[cfg(target_arch = "sparc64")]
     crate::sparc64::sabre::set_firmware_routes(boot_info.sabre_routes);
     #[cfg(target_arch = "powerpc64")]
@@ -636,7 +652,7 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
         .then_some("x86");
     crate::dev::init_devs(boot_arch);
     init_registered_devices();
-    crate::krandom::init_pci();
+    crate::krandom::init_devices();
 
     #[cfg(target_arch = "sparc64")]
     init_network();
@@ -685,7 +701,7 @@ pub extern "C" fn kstart(magic: u64, info: u64) -> ! {
 
     // Step 4 — ACPI + timer. We do this after the heap because the
     // tables are allocated from it.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if let Some(rsdp) = crate::smp::rsdp_from_copy() {
         if let Err(reason) = crate::acpi::init_acpi(rsdp) {
             serial::put_bytes(b"[kstart] ACPI unavailable: ");
@@ -1004,7 +1020,11 @@ fn mount_standard_devices() {
         (b"#ctime", b"/dev/time", b"cons"),
         (b"#cbintime", b"/dev/bintime", b"cons"),
         (b"#crandom", b"/dev/random", b"cons"),
+        (b"#curandom", b"/dev/urandom", b"cons"),
+        (b"#cwinsize", b"/dev/winsize", b"cons"),
+        (b"#crandomstat", b"/dev/randomstat", b"cons"),
         (b"#csmpstat", b"/dev/smpstat", b"cons"),
+        (b"#cpowerctl", b"/dev/powerctl", b"cons"),
         (b"#n", b"/dev/null", b"null"),
         (b"#z", b"/dev/zero", b"zero"),
         (b"#e", b"/env", b"env"),
@@ -1107,6 +1127,13 @@ fn switch_to_user(image: crate::init_loader::InitImage, program: init_loader::In
     #[cfg(not(target_arch = "sparc64"))]
     use plan9_arch::hal::switch_to_user;
 
+    #[cfg(target_arch = "mips64")]
+    {
+        crate::smp::mips::enter_kernel();
+        // The initial and recovered PID 1 frames inherit the local IPI mask.
+        crate::smp::mips::start_aps();
+    }
+
     let proc = crate::proc::curproc_mut().expect("missing init process");
     let mut frame = crate::proc::SavedUserFrame::default();
     frame.set_entry(image.entry);
@@ -1136,11 +1163,7 @@ fn switch_to_user(image: crate::init_loader::InitImage, program: init_loader::In
             inject_heap_fault: false,
         });
         #[cfg(target_arch = "mips64")]
-        {
-            crate::smp::mips::enter_kernel();
-            crate::smp::mips::start_aps();
-            crate::syscall::resume_user(proc)
-        }
+        crate::syscall::resume_user(proc);
         #[cfg(target_arch = "x86_64")]
         {
             crate::smp::start_scheduling();
@@ -1171,8 +1194,6 @@ pub(crate) fn hlt_loop() -> ! {
 static PANICKING: AtomicBool = AtomicBool::new(false);
 static REBOOT_ON_PANIC: AtomicBool = AtomicBool::new(false);
 
-#[cfg(target_arch = "powerpc64")]
-static PSERIES_REBOOT_TOKEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 #[cfg(feature = "panic-smoke")]
 #[inline(never)]
@@ -1255,7 +1276,7 @@ fn panic(info: &PanicInfo) -> ! {
             }
             core::hint::spin_loop();
         }
-        reboot_after_panic();
+        crate::power::reboot();
     }
     let _ = writeln!(console, "System halted.");
     hlt_loop();
@@ -1405,54 +1426,5 @@ fn panic_backtrace(console: &mut PanicConsole) {
             break;
         }
         frame = parent;
-    }
-}
-
-fn reboot_after_panic() {
-    #[cfg(target_arch = "powerpc")]
-    crate::power32::reboot();
-    #[cfg(target_arch = "powerpc64")]
-    {
-        let token = PSERIES_REBOOT_TOKEN.load(Ordering::Relaxed);
-        if token != 0 {
-            let mut packet = [token, 0, 1, u32::MAX];
-            // The kernel stack is in identity-mapped real memory.
-            unsafe { plan9_arch::power64::qemu_rtas(packet.as_mut_ptr()); }
-        }
-    }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    plan9_arch::hal::outb(0xcf9, 0x06);
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        core::arch::asm!("hvc #0", inout("x0") 0x8400_0009u64 => _, clobber_abi("C"), options(nostack));
-    }
-    #[cfg(target_arch = "riscv64")]
-    unsafe {
-        core::arch::asm!("ecall", in("a7") 0x5352_5354usize, in("a6") 0usize,
-            inout("a0") 1usize => _, inout("a1") 1usize => _, options(nostack));
-    }
-    #[cfg(target_arch = "loongarch64")]
-    unsafe {
-        let register = plan9_arch::loongarch64::mmu::mmio_phys_to_virt(0x100e_001e);
-        (register as *mut u8).write_volatile(0x42);
-    }
-    #[cfg(target_arch = "mips64")]
-    unsafe {
-        let register = plan9_arch::mips64::mmu::mmio_phys_to_virt(0x1008_0010);
-        (register as *mut u8).write_volatile(0);
-    }
-    #[cfg(target_arch = "sparc64")]
-    {
-        // QEMU sun4u exposes an i8042 command port on the Sabre EBus.
-        const COMMAND_PORT: u16 = 0x64;
-        const INPUT_BUFFER_FULL: u8 = 1 << 1;
-        const PULSE_RESET: u8 = 0xfe;
-        for _ in 0..1024 {
-            if plan9_arch::sparc64::io::inb(COMMAND_PORT) & INPUT_BUFFER_FULL == 0 {
-                plan9_arch::sparc64::io::outb(COMMAND_PORT, PULSE_RESET);
-                break;
-            }
-            core::hint::spin_loop();
-        }
     }
 }

@@ -17,7 +17,7 @@ use crate::dev::{Chan, Qid, Error, devtype, qidtype, Dev, DirEntry};
 // ============================================================================
 
 /// ACPI table header
-#[repr(C)]
+#[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct AcpiSdtHeader {
     /// Signature (4 bytes)
@@ -43,11 +43,15 @@ pub struct AcpiSdtHeader {
 impl AcpiSdtHeader {
     /// Verify checksum
     pub fn verify_checksum(&self) -> bool {
+        let length = self.length as usize;
+        if !(core::mem::size_of::<Self>()..=1024 * 1024).contains(&length) {
+            return false;
+        }
         let mut sum: u8 = 0;
         let data = unsafe {
             core::slice::from_raw_parts(
                 self as *const AcpiSdtHeader as *const u8,
-                self.length as usize
+                length
             )
         };
         for &b in data {
@@ -108,7 +112,7 @@ impl Rsdp {
 
     /// Get RSDT/XSDT address
     pub fn sdt_address(&self) -> u64 {
-        if self.is_acpi20() {
+        if self.is_acpi20() && self.xsdt_address != 0 && usize::try_from(self.xsdt_address).is_ok() {
             self.xsdt_address
         } else {
             self.rsdt_address as u64
@@ -117,10 +121,12 @@ impl Rsdp {
 }
 
 /// ACPI FADT (Fixed ACPI Description Table)
-#[repr(C)]
+#[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct Fadt {
     pub header: AcpiSdtHeader,
+    /// Physical address of the firmware ACPI control structure
+    pub firmware_ctrl: u32,
     /// Physical address of the DSDT
     pub dsdt: u32,
     /// Reserved
@@ -191,6 +197,7 @@ pub struct Fadt {
     pub century: u8,
     /// Boot architecture flags
     pub iapc_boot_arch: u16,
+    pub reserved2: u8,
     /// Flags
     pub flags: u32,
 }
@@ -252,6 +259,7 @@ pub struct AcpiInfo {
     pub pm1a_cnt: u32,
     /// PM1b control port
     pub pm1b_cnt: u32,
+    s5_types: Option<(u16, u16)>,
 }
 
 impl Default for AcpiInfo {
@@ -267,6 +275,7 @@ impl Default for AcpiInfo {
             smi_command: 0,
             pm1a_cnt: 0,
             pm1b_cnt: 0,
+            s5_types: None,
         }
     }
 }
@@ -336,20 +345,23 @@ pub fn init_acpi(rsdp_address: u64) -> Result<(), &'static str> {
     acpi.info.sdt_address = rsdp.sdt_address();
     acpi.info.version = rsdp.revision;
 
-    // Parse RSDT/XSDT to find FADT
-    if let Some(fadt) = find_table::<Fadt>(rsdp.sdt_address(), b"FACP") {
+    parse_sdt(rsdp.sdt_address(), &mut acpi)?;
+    if let Some(fadt) = acpi.find_table(b"FACP").and_then(|header| {
+        (unsafe { (*header).length } as usize >= core::mem::size_of::<Fadt>())
+            .then(|| unsafe { &*header.cast::<Fadt>() })
+    }) {
         acpi.info.fadt_address = fadt as *const Fadt as u64;
         acpi.info.dsdt_address = fadt.dsdt as u64;
         acpi.info.sci_interrupt = fadt.sci_interrupt;
         acpi.info.smi_command = fadt.smi_command;
         acpi.info.pm1a_cnt = fadt.pm1a_cnt_blk;
         acpi.info.pm1b_cnt = fadt.pm1b_cnt_blk;
+        if fadt.pm1_cnt_len >= 2 && fadt.dsdt != 0 {
+            acpi.info.s5_types = dsdt_s5(fadt.dsdt as usize);
+        }
     }
 
     acpi.info.available = true;
-
-    // Parse all tables from RSDT/XSDT
-    parse_sdt(rsdp.sdt_address(), &mut acpi);
 
     ACPI.store(Box::into_raw(acpi), Ordering::SeqCst);
 
@@ -357,15 +369,21 @@ pub fn init_acpi(rsdp_address: u64) -> Result<(), &'static str> {
 }
 
 /// Parse SDT (RSDT/XSDT)
-fn parse_sdt(sdt_address: u64, acpi: &mut Acpi) {
+fn parse_sdt(sdt_address: u64, acpi: &mut Acpi) -> Result<(), &'static str> {
+    if sdt_address == 0 {
+        return Err("No root ACPI table address");
+    }
     let header = unsafe { &*(sdt_address as *const AcpiSdtHeader) };
 
     if !header.verify_checksum() {
-        return;
+        return Err("Invalid root ACPI table");
     }
 
-    // Calculate number of entries
-    let entry_size = if header.signature == *b"XSDT" { 8 } else { 4 };
+    let entry_size = match &header.signature {
+        b"XSDT" => 8,
+        b"RSDT" => 4,
+        _ => return Err("Unknown root ACPI table signature"),
+    };
     let num_entries = (header.length as usize - core::mem::size_of::<AcpiSdtHeader>()) / entry_size;
 
     // Parse each entry
@@ -375,43 +393,17 @@ fn parse_sdt(sdt_address: u64, acpi: &mut Acpi) {
         let entry_addr = if entry_size == 8 {
             unsafe { entries_base.add(i * 8).cast::<u64>().read_unaligned() }
         } else {
-            unsafe { *(entries_base.add(i * 4) as *const u32) as u64 }
+            unsafe { entries_base.add(i * 4).cast::<u32>().read_unaligned() as u64 }
         };
 
-        if entry_addr != 0 {
+        if entry_addr != 0 && usize::try_from(entry_addr).is_ok() {
             let entry_header = unsafe { &*(entry_addr as *const AcpiSdtHeader) };
             if entry_header.verify_checksum() {
                 unsafe { (*acpi.tables.get()).push((entry_header, entry_addr)); }
             }
         }
     }
-}
-
-/// Find a table by type
-fn find_table<T>(sdt_address: u64, signature: &[u8; 4]) -> Option<&'static T> {
-    let header = unsafe { &*(sdt_address as *const AcpiSdtHeader) };
-
-    let entry_size = if header.signature == *b"XSDT" { 8 } else { 4 };
-    let num_entries = (header.length as usize - core::mem::size_of::<AcpiSdtHeader>()) / entry_size;
-
-    let entries_base = unsafe { (sdt_address as *const AcpiSdtHeader as *const u8).add(core::mem::size_of::<AcpiSdtHeader>()) };
-
-    for i in 0..num_entries {
-        let entry_addr = if entry_size == 8 {
-            unsafe { entries_base.add(i * 8).cast::<u64>().read_unaligned() }
-        } else {
-            unsafe { *(entries_base.add(i * 4) as *const u32) as u64 }
-        };
-
-        if entry_addr != 0 {
-            let entry_header = unsafe { &*(entry_addr as *const AcpiSdtHeader) };
-            if &entry_header.signature == signature {
-                return Some(unsafe { &*(entry_addr as *const T) });
-            }
-        }
-    }
-
-    None
+    Ok(())
 }
 
 /// Get global ACPI
@@ -457,10 +449,68 @@ pub fn acpi_enter_sstate(state: AcpiPowerState) {
     }
 }
 
-/// Trigger system shutdown via ACPI
+/// Read the two sleep types from a literal AML _S5 package.
+fn dsdt_s5(address: usize) -> Option<(u16, u16)> {
+    let header = unsafe { (address as *const AcpiSdtHeader).read_unaligned() };
+    let size = header.length as usize;
+    let header_size = core::mem::size_of::<AcpiSdtHeader>();
+    if &header.signature != b"DSDT" || !(header_size..=1024 * 1024).contains(&size) {
+        return None;
+    }
+    let table = unsafe { core::slice::from_raw_parts(address as *const u8, size) };
+    if table.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)) != 0 {
+        return None;
+    }
+
+    fn integer(aml: &[u8]) -> Option<(u16, &[u8])> {
+        let (&op, bytes) = aml.split_first()?;
+        match op {
+            0 | 1 => Some((u16::from(op), bytes)),
+            0x0a => Some((u16::from(*bytes.first()?), bytes.get(1..)?)),
+            0x0b => Some((u16::from_le_bytes(bytes.get(..2)?.try_into().ok()?), bytes.get(2..)?)),
+            _ => None,
+        }
+    }
+
+    for (offset, name) in table.windows(5).enumerate().skip(header_size) {
+        if name != b"_S5_\x12" || !(table[offset - 1] == 0x08
+            || (table[offset - 1] == b'\\' && table[offset - 2] == 0x08))
+        {
+            continue;
+        }
+        let pkg = &table[offset + name.len()..];
+        let Some(&lead) = pkg.first() else { continue };
+        let follow = usize::from(lead >> 6);
+        let mut length = usize::from(lead & if follow == 0 { 0x3f } else { 0x0f });
+        for (index, byte) in pkg.get(1..1 + follow)?.iter().enumerate() {
+            length |= usize::from(*byte) << (4 + index * 8);
+        }
+        let (&count, elements) = pkg.get(1 + follow..length)?.split_first()?;
+        if count >= 2 {
+            let (a, tail) = integer(elements)?;
+            let (b, _) = integer(tail)?;
+            if a < 8 && b < 8 {
+                return Some((a, b));
+            }
+        }
+    }
+    None
+}
+
+/// Trigger S5 on platforms with legacy I/O PM1 control blocks.
 pub fn acpi_shutdown() {
-    // Enter S5 (soft off)
-    acpi_enter_sstate(AcpiPowerState::S5);
+    let pointer = ACPI.load(Ordering::Acquire);
+    let Some(acpi) = (unsafe { pointer.as_ref() }) else { return };
+    let info = acpi.info();
+    let Some((a, b)) = info.s5_types else { return };
+    for (address, sleep_type) in [(info.pm1a_cnt, a), (info.pm1b_cnt, b)] {
+        if let Ok(port) = u16::try_from(address) {
+            if port != 0 {
+                let value = plan9_arch::hal::inw(port) & !((7 << 10) | (1 << 13));
+                plan9_arch::hal::outw(port, value | (sleep_type << 10) | (1 << 13));
+            }
+        }
+    }
 }
 
 /// Trigger system reset via ACPI

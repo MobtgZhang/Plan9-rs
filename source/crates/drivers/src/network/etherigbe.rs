@@ -190,6 +190,8 @@ impl E1000 {
             plan9_arch::loongarch64::cpu::dbar();
             #[cfg(target_arch = "mips64")]
             plan9_arch::mips64::cpu::sync();
+            #[cfg(target_arch = "powerpc")]
+            plan9_arch::power32::cpu::sync();
             u32::from_le(value)
         }
     }
@@ -214,6 +216,8 @@ impl E1000 {
             plan9_arch::loongarch64::cpu::dbar();
             #[cfg(target_arch = "mips64")]
             plan9_arch::mips64::cpu::sync();
+            #[cfg(target_arch = "powerpc")]
+            plan9_arch::power32::cpu::sync();
             unsafe { core::ptr::write_volatile(address as *mut u32, val.to_le()) };
             #[cfg(target_arch = "riscv64")]
             plan9_arch::riscv64::cpu::fence_io();

@@ -445,6 +445,14 @@ pub(crate) fn sync(unit: &SdUnit) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn sync_for_power() -> Result<()> {
+    let unit = ROOT.try_lock().ok_or(Error::Eagain)?.as_ref().map(|disk| disk.unit);
+    if let Some(unit) = unit {
+        sync(SdDev::get_global().get_unit(unit).ok_or(Error::Eio)?)?;
+    }
+    Ok(())
+}
+
 fn checkpoint_buffer() -> Result<Vec<u8>> {
     let mut buffer = Vec::new();
     buffer.try_reserve_exact(BLOCK).map_err(|_| Error::Enomem)?;

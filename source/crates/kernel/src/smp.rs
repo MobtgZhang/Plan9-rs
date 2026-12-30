@@ -167,7 +167,13 @@ pub(crate) mod mips {
     use plan9_common::types::{PhysAddr, VirtAddr};
 
     const FW_CFG: u64 = 0x1008_0100;
-    const MAILBOX_BASE: u64 = 0x3ff0_1000;
+    const IPI_BASE: u64 = 0x3ff0_1000;
+    const IPI_ENABLE: u64 = 0x04;
+    const IPI_SET: u64 = 0x08;
+    const IPI_CLEAR: u64 = 0x0c;
+    const IPI_MAILBOX: u64 = 0x20;
+    const TLB_IPI: u32 = 1;
+    pub const IPI_PENDING: u32 = 1 << 14;
     pub const STACK_SIZE: usize = 128 * 1024;
 
     static NEXT_TICKET: AtomicUsize = AtomicUsize::new(0);
@@ -177,6 +183,7 @@ pub(crate) mod mips {
     static TLB_ADDRESS: AtomicU64 = AtomicU64::new(0);
     static TLB_GENERATION: AtomicUsize = AtomicUsize::new(0);
     static TLB_SEEN: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+    static TLB_IPI_ACKS: AtomicUsize = AtomicUsize::new(0);
 
     pub fn enter_kernel() {
         let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
@@ -192,13 +199,15 @@ pub(crate) mod mips {
         super::record_lock_wait(u64::from(elapsed));
     }
 
-    pub fn service_tlb() {
+    pub fn service_tlb() -> bool {
         let generation = TLB_GENERATION.load(Ordering::Acquire);
         let seen = &TLB_SEEN[cpu::cpu_id()];
         if generation != seen.load(Ordering::Relaxed) {
             mmu::invlpg(VirtAddr::new(TLB_ADDRESS.load(Ordering::Relaxed)));
             seen.store(generation, Ordering::Release);
+            return true;
         }
+        false
     }
 
     pub fn invalidate_page(root: PhysAddr, address: u64) {
@@ -219,6 +228,12 @@ pub(crate) mod mips {
         let generation = TLB_GENERATION.load(Ordering::Relaxed).wrapping_add(1);
         TLB_SEEN[current].store(generation, Ordering::Relaxed);
         TLB_GENERATION.store(generation, Ordering::Release);
+        cpu::sync();
+        for id in 0..MAX_CPUS {
+            if targets & (1 << id) != 0 {
+                unsafe { ipi_register(id, IPI_SET).write_volatile(TLB_IPI) };
+            }
+        }
         let start = timer::counter() as u32;
         while TLB_SEEN.iter().enumerate().any(|(id, seen)|
             targets & (1 << id) != 0 && seen.load(Ordering::Acquire) != generation)
@@ -241,9 +256,34 @@ pub(crate) mod mips {
         QUANTUM[cpu::cpu_id()].fetch_add(1, Ordering::Relaxed) % crate::sched::SCHED_QUANTUM as usize == 0
     }
 
-    fn mailbox(id: usize) -> *mut u32 {
-        let address = MAILBOX_BASE + (((id / 4) as u64) << 44) + (id % 4) as u64 * 0x100;
-        mmu::mmio_phys_to_virt(address + 0x20) as *mut u32
+    fn ipi_register(id: usize, offset: u64) -> *mut u32 {
+        let address = IPI_BASE + (((id / 4) as u64) << 44) + (id % 4) as u64 * 0x100;
+        mmu::mmio_phys_to_virt(address + offset) as *mut u32
+    }
+
+    fn enable_tlb_ipi(id: usize) {
+        unsafe {
+            // Firmware is finished with this bank. QEMU lowers IP6 only
+            // when all pending bits have been cleared.
+            ipi_register(id, IPI_ENABLE).write_volatile(TLB_IPI);
+            ipi_register(id, IPI_CLEAR).write_volatile(u32::MAX);
+            cpu::sync();
+            cpu::write_cp0::<12, 0>(cpu::read_cp0::<12, 0>() | u64::from(IPI_PENDING));
+        }
+    }
+
+    pub fn handle_tlb_ipi() {
+        // Clear the interrupt before acknowledging the generation. A new
+        // request can be sent as soon as the issuing CPU observes that ACK.
+        unsafe { ipi_register(cpu::cpu_id(), IPI_CLEAR).write_volatile(u32::MAX) };
+        cpu::sync();
+        if service_tlb() {
+            TLB_IPI_ACKS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn tlb_ipi_acks() -> usize {
+        TLB_IPI_ACKS.load(Ordering::Relaxed)
     }
 
     unsafe fn fw_config_cpus() -> usize {
@@ -263,14 +303,17 @@ pub(crate) mod mips {
             static _mips_trap_stacks: u8;
         }
         let boot_cpu = cpu::cpu_id();
-        ONLINE_MASK.store(1 << boot_cpu, Ordering::Release);
         let count = unsafe { fw_config_cpus() };
+        if count > 1 {
+            enable_tlb_ipi(boot_cpu);
+        }
+        ONLINE_MASK.store(1 << boot_cpu, Ordering::Release);
         CPU_COUNT.store(count, Ordering::Release);
         let secondary = (0..count).filter(|&id| id != boot_cpu);
         for id in secondary.clone() {
             let stack_top = (&raw const _mips_trap_stacks as usize) + (id + 1) * STACK_SIZE;
             unsafe {
-                let mail = mailbox(id);
+                let mail = ipi_register(id, IPI_MAILBOX);
                 for word in 1..8 {
                     mail.add(word).write_volatile(0);
                 }
@@ -300,7 +343,8 @@ pub(crate) mod mips {
         let id = cpu::cpu_id();
         mmu::init_local();
         timer::init_timer();
-        unsafe { mailbox(id).write_volatile(0) };
+        unsafe { ipi_register(id, IPI_MAILBOX).write_volatile(0) };
+        enable_tlb_ipi(id);
         CPUS_ONLINE.fetch_add(1, Ordering::Relaxed);
         ONLINE_MASK.fetch_or(1 << id, Ordering::Release);
         enter_kernel();
@@ -320,7 +364,7 @@ static mut RSDP_COPY_LEN: usize = 0;
 
 /// Record the RSDP bytes handed over by the bootloader.  Called from
 /// `parse_boot_info` when it sees the Multiboot2 ACPI tags.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub fn store_rsdp_copy(bytes: &[u8]) {
     let n = bytes.len().min(36);
     unsafe {
@@ -332,7 +376,7 @@ pub fn store_rsdp_copy(bytes: &[u8]) {
 /// Validate the stored RSDP copy and return its address.  The copy lives in
 /// the kernel image, which is identity-mapped, so the address can be used
 /// directly as an RSDP pointer (the bytes are identical to the original).
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub(crate) fn rsdp_from_copy() -> Option<u64> {
     unsafe {
         if RSDP_COPY_LEN < 20 {

@@ -28,6 +28,8 @@ pub(crate) fn virtio_mmio(bars: &[PciBarResource; 6], base: u64, length: u32) ->
     return crate::sparc64::sabre::memory_address(base, length).map(|address| address.as_u64());
     #[cfg(target_arch = "powerpc64")]
     return crate::power64::pci::memory_address(base, length);
+    #[cfg(target_arch = "powerpc")]
+    return pci::uni_north_memory_address(base, length);
     #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
     {
         let address = unsafe { crate::vm::map_phys_range(base, length) };
@@ -38,7 +40,7 @@ pub(crate) fn virtio_mmio(bars: &[PciBarResource; 6], base: u64, length: u32) ->
         (end <= plan9_arch::aarch64::RAM_PHYS_BASE)
             .then(|| pci::mmio_address(base))
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "sparc64", target_arch = "powerpc64")))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "sparc64", target_arch = "powerpc", target_arch = "powerpc64")))]
     {
         (end <= (4u64 << 30)).then(|| pci::mmio_address(base))
     }

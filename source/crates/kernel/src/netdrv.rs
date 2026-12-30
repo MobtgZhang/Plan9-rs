@@ -152,9 +152,9 @@ impl Link {
             let header = pci::PciHeader::read(bus, slot, func);
             let Some(bars) = crate::devpci::bar_resources(&device) else { continue };
             let Some((base, _size)) = bars[0].memory_range(0x6000) else { continue };
-            #[cfg(any(target_arch = "x86_64", target_arch = "powerpc64"))]
+            #[cfg(any(target_arch = "x86_64", target_arch = "powerpc", target_arch = "powerpc64"))]
             let Some(registers) = crate::devpci::virtio_mmio(&bars, base, 0x6000).map(PhysAddr::new) else { continue };
-            #[cfg(not(any(target_arch = "sparc64", target_arch = "x86_64", target_arch = "powerpc64")))]
+            #[cfg(not(any(target_arch = "sparc64", target_arch = "x86_64", target_arch = "powerpc", target_arch = "powerpc64")))]
             let Some(registers) = crate::devpci::virtio_mmio(&bars, base, 0x6000).map(|_| PhysAddr::new(base)) else { continue };
             #[cfg(target_arch = "sparc64")]
             let registers = {
@@ -165,7 +165,7 @@ impl Link {
 
             let Some(pages) = dma_pages::<19>() else { break };
             let command = header.command;
-            #[cfg(any(target_arch = "sparc64", target_arch = "powerpc64"))]
+            #[cfg(any(target_arch = "sparc64", target_arch = "powerpc", target_arch = "powerpc64"))]
             let command = command | (1 << 10);
             pci::pci_config_write_word(bus, slot, func, 4, (command | 2) & !4);
             let mut nic = Box::new(if pcie { E1000::new_82574(registers) } else { E1000::new(registers) });

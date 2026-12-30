@@ -362,12 +362,69 @@ pub fn pci_config_write(addr: PciConfigAddr, val: u32) {
     pseries_config(addr, 0, 4, Some(val));
 }
 
-// Until the Mac mini's PCI host is configured, report an empty bus.
 #[cfg(target_arch = "powerpc")]
-pub fn pci_config_read(_addr: PciConfigAddr) -> u32 { u32::MAX }
+mod uni_north {
+    use super::PciConfigAddr;
+    use plan9_arch::power32::cpu::sync;
+    use plan9_common::sync::Spinlock;
+
+    struct RootBus {
+        registers: u32,
+        bus_start: u64,
+        host_start: u64,
+        length: u64,
+    }
+
+    static HOST: Spinlock<Option<RootBus>> = Spinlock::new(None);
+
+    pub fn configure(registers: u32, bus_start: u32, host_start: u32, length: u32) {
+        *HOST.lock() = Some(RootBus {
+            registers, bus_start: bus_start.into(), host_start: host_start.into(), length: length.into(),
+        });
+    }
+
+    pub fn memory_address(base: u64, length: u64) -> Option<u64> {
+        let host = HOST.lock();
+        let host = host.as_ref()?;
+        let offset = base.checked_sub(host.bus_start)?;
+        (length != 0 && offset.checked_add(length)? <= host.length).then(|| host.host_start + offset)
+    }
+
+    pub(super) fn access<T>(address: PciConfigAddr, offset: u8, operation: impl FnOnce(usize) -> T) -> Option<T> {
+        let bus = (address.0 >> 16) as u8;
+        let device = (address.0 >> 11) & 31;
+        if bus != 0 || device < 11 {
+            return None;
+        }
+        let host = HOST.lock();
+        let base = host.as_ref()?.registers as usize;
+        let selection = (1 << device) | (address.0 & 0x7f8);
+        // UniNorth uses an eight-byte configuration data aperture.
+        let offset = (address.0 & 4) as usize + usize::from(offset);
+        // SAFETY: firmware selected a UniNorth root bus and handed off
+        // its physical register range. The lock covers both MMIO cycles.
+        unsafe { ((base + 0x80_0000) as *mut u32).write_volatile(selection.to_le()) };
+        sync();
+        let result = operation(base + 0xc0_0000 + offset);
+        sync();
+        drop(host);
+        Some(result)
+    }
+}
 
 #[cfg(target_arch = "powerpc")]
-pub fn pci_config_write(_addr: PciConfigAddr, _val: u32) {}
+pub use uni_north::{configure as configure_uni_north, memory_address as uni_north_memory_address};
+
+#[cfg(target_arch = "powerpc")]
+pub fn pci_config_read(addr: PciConfigAddr) -> u32 {
+    uni_north::access(addr, 0, |ptr| u32::from_le(unsafe { (ptr as *const u32).read_volatile() }))
+        .unwrap_or(u32::MAX)
+}
+
+#[cfg(target_arch = "powerpc")]
+pub fn pci_config_write(addr: PciConfigAddr, val: u32) {
+    uni_north::access(addr, 0, |ptr| unsafe { (ptr as *mut u32).write_volatile(val.to_le()) });
+}
 
 /// Read PCI vendor/device ID
 pub fn pci_vendor_id(bus: u8, dev: u8, func: u8) -> u32 {
@@ -378,9 +435,7 @@ pub fn pci_vendor_id(bus: u8, dev: u8, func: u8) -> u32 {
 macro_rules! config_access {
     ($read:ident, $write:ident, $width:ty, $mask:literal, $in:ident, $out:ident, $load:literal, $store:literal) => {
         pub fn $read(bus: u8, dev: u8, func: u8, reg: u8) -> $width {
-            #[cfg(not(target_arch = "powerpc"))]
             let address = PciConfigAddr::new(bus, dev, func, reg);
-            #[cfg(not(target_arch = "powerpc"))]
             let offset = reg & $mask;
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
@@ -401,17 +456,15 @@ macro_rules! config_access {
             }
             #[cfg(target_arch = "powerpc")]
             {
-                let _ = (bus, dev, func, reg);
-                <$width>::MAX
+                uni_north::access(address, offset, |ptr| <$width>::from_le(unsafe { (ptr as *const $width).read_volatile() }))
+                    .unwrap_or(<$width>::MAX)
             }
             #[cfg(target_arch = "powerpc64")]
             { pseries_config(address, offset, size_of::<$width>() as u32, None).unwrap_or(u32::MAX) as $width }
         }
 
         pub fn $write(bus: u8, dev: u8, func: u8, reg: u8, value: $width) {
-            #[cfg(not(target_arch = "powerpc"))]
             let address = PciConfigAddr::new(bus, dev, func, reg);
-            #[cfg(not(target_arch = "powerpc"))]
             let offset = reg & $mask;
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
@@ -427,7 +480,7 @@ macro_rules! config_access {
                     value = in(reg) u64::from(value), options(nostack, preserves_flags));
             }
             #[cfg(target_arch = "powerpc")]
-            let _ = (bus, dev, func, reg, value);
+            { uni_north::access(address, offset, |ptr| unsafe { (ptr as *mut $width).write_volatile(value.to_le()) }); }
             #[cfg(target_arch = "powerpc64")]
             { pseries_config(address, offset, size_of::<$width>() as u32, Some(u32::from(value))); }
         }

@@ -1,285 +1,86 @@
-//! Cryptographically Secure Random Number Generation
-//!
-//! Provides cryptographically secure random number generation using ChaCha20-based
-//! Deterministic Random Bit Generator (DRBG).
-//!
-//! ## Security
-//!
-//! This module implements a ChaCha20-based DRBG that provides:
-//! - Forward secrecy (past outputs don't reveal future outputs)
-//! - Backtracking resistance (future outputs don't reveal past outputs)
-//!
-//! ## Usage
-//!
-//! ```rust
-//! use plan9_security::random;
-//!
-//! // Get random bytes
-//! let mut buf = [0u8; 32];
-//! random::fill(&mut buf);
-//!
-//! // Get random integers
-//! let value = random::u32();
-//! ```
-//!
-//! ## Migration
-//!
-//! The simple LCG implementation has been replaced with ChaCha20 DRBG.
-//! All existing APIs (`fill`, `fill_secure`, `u32`, `u64`, `usize`) are preserved.
+//! ChaCha20 random generation with fast key erasure. The caller must supply
+//! a 256-bit seed from a trusted source.
 
 use crate::SecurityError;
+use chacha20::{
+    cipher::{KeyIvInit, StreamCipher},
+    ChaCha20,
+};
 use plan9_common::sync::Spinlock;
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
 
-/// Seed size in bytes (256-bit)
 const SEED_SIZE: usize = 32;
 
-/// ChaCha20 quarter round
-fn quarter_round(a: u32, b: u32, c: u32, d: u32) -> (u32, u32, u32, u32) {
-    let mut a = a;
-    let mut b = b;
-    let mut c = c;
-    let mut d = d;
-    
-    a = a.wrapping_add(b);
-    d ^= a;
-    d = d.rotate_left(16);
-    
-    c = c.wrapping_add(d);
-    b ^= c;
-    b = b.rotate_left(12);
-    
-    a = a.wrapping_add(b);
-    d ^= a;
-    d = d.rotate_left(8);
-    
-    c = c.wrapping_add(d);
-    b ^= c;
-    b = b.rotate_left(7);
-    
-    (a, b, c, d)
-}
-
-/// ChaCha20 block function
-fn chacha20_block(key: &[u8; 32], nonce: &[u8; 12], counter: u32) -> [u8; 64] {
-    let mut state = [0u32; 16];
-    
-    // Constants: "expand 32-byte k"
-    state[0] = 0x61707865;
-    state[1] = 0x3320646e;
-    state[2] = 0x79622d32;
-    state[3] = 0x6b206574;
-    
-    // Key (8 words)
-    for i in 0..8 {
-        state[4 + i] = u32::from_le_bytes(
-            key[i * 4..(i + 1) * 4].try_into().unwrap()
-        );
-    }
-    
-    // Counter and nonce
-    state[12] = counter;
-    state[13] = u32::from_le_bytes(nonce[0..4].try_into().unwrap());
-    state[14] = u32::from_le_bytes(nonce[4..8].try_into().unwrap());
-    state[15] = u32::from_le_bytes(nonce[8..12].try_into().unwrap());
-    
-    let mut working = state;
-    
-    // 20 rounds (10 iterations of 4 quarter rounds)
-    for _ in 0..10 {
-        // Column rounds
-        (working[0], working[4], working[8], working[12]) = 
-            quarter_round(working[0], working[4], working[8], working[12]);
-        (working[1], working[5], working[9], working[13]) = 
-            quarter_round(working[1], working[5], working[9], working[13]);
-        (working[2], working[6], working[10], working[14]) = 
-            quarter_round(working[2], working[6], working[10], working[14]);
-        (working[3], working[7], working[11], working[15]) = 
-            quarter_round(working[3], working[7], working[11], working[15]);
-        
-        // Diagonal rounds
-        (working[0], working[5], working[10], working[15]) = 
-            quarter_round(working[0], working[5], working[10], working[15]);
-        (working[1], working[6], working[11], working[12]) = 
-            quarter_round(working[1], working[6], working[11], working[12]);
-        (working[2], working[7], working[8], working[13]) = 
-            quarter_round(working[2], working[7], working[8], working[13]);
-        (working[3], working[4], working[9], working[14]) = 
-            quarter_round(working[3], working[4], working[9], working[14]);
-    }
-    
-    // Add original state
-    for i in 0..16 {
-        working[i] = working[i].wrapping_add(state[i]);
-    }
-    
-    // Serialize
-    let mut output = [0u8; 64];
-    for (i, &word) in working.iter().enumerate() {
-        output[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
-    }
-    
-    output
-}
-
-/// ChaCha20-based Deterministic Random Bit Generator (DRBG)
-///
-/// This implementation follows NIST SP 800-90A design principles adapted for
-/// ChaCha20. It provides:
-/// - Forward secrecy
-/// - Backtracking resistance (via internal state update)
+/// A seeded generator that erases the key used for each output block.
 pub struct Csprng {
-    /// Internal ChaCha20 key (32 bytes)
-    key: [u8; 32],
-    /// Nonce for ChaCha20 (12 bytes)
-    nonce: [u8; 12],
-    /// Block counter
-    counter: u32,
-    /// Leftover bytes from last generation
-    leftover: [u8; 64],
-    /// Number of valid bytes in leftover
-    leftover_len: usize,
+    key: [u8; SEED_SIZE],
+    pending: [u8; SEED_SIZE],
+    consumed: usize,
 }
 
 impl Csprng {
-    /// Create a new CSPRNG with the given seed
-    ///
-    /// # Arguments
-    ///
-    /// * `seed` - 32-byte seed value. Must be from a secure entropy source.
-    ///
-    /// # Security Note
-    ///
-    /// The security of this CSPRNG depends on the entropy of the seed.
-    /// Use hardware RNG (RDRAND, RDSEED) or kernel entropy sources when
-    /// available.
     pub fn new(seed: &[u8; SEED_SIZE]) -> Self {
-        let mut key = [0u8; 32];
-        key.copy_from_slice(seed);
-        
-        // Initialize nonce with random-looking data derived from key
-        let mut nonce = [0u8; 12];
-        let nonce_block = chacha20_block(&key, &[0u8; 12], 0);
-        nonce.copy_from_slice(&nonce_block[0..12]);
-        
-        let mut csprng = Self {
-            key,
-            nonce,
-            counter: 0,
-            leftover: [0u8; 64],
-            leftover_len: 0,
-        };
-        
-        // Generate first block to initialize state
-        csprng.stir();
-        
-        csprng
+        Self {
+            key: *seed,
+            pending: [0; SEED_SIZE],
+            consumed: SEED_SIZE,
+        }
     }
-    
-    /// Mix additional entropy into the state
-    ///
-    /// This provides backtracking resistance by mixing new entropy
-    /// into the internal state.
+
+    /// Mix trusted entropy into the existing key and discard unused output.
     pub fn mix_entropy(&mut self, entropy: &[u8]) {
-        // Use the entropy to modify the key via ChaCha20
-        let mut new_key = self.key;
-        let mut i = 0;
-        
-        for &byte in entropy.iter().cycle() {
-            if i >= 32 { break; }
-            new_key[i] = new_key[i].wrapping_add(byte);
-            i += 1;
+        if entropy.is_empty() {
+            return;
         }
-        
-        self.key = new_key;
-        self.stir();
+        let mut hash = Sha256::new();
+        hash.update(b"Plan 9 CSPRNG reseed");
+        hash.update(&self.key);
+        hash.update(entropy);
+        let mut key = hash.finalize();
+        self.key.copy_from_slice(&key);
+        key.zeroize();
+        self.pending.zeroize();
+        self.consumed = SEED_SIZE;
     }
-    
-    /// Generate random bytes
-    ///
-    /// Fills the provided buffer with cryptographically secure random bytes.
-    pub fn fill(&mut self, buf: &mut [u8]) {
-        let mut offset = 0;
-        
-        // First, use any leftover bytes
-        if self.leftover_len > 0 {
-            let to_copy = core::cmp::min(self.leftover_len, buf.len());
-            buf[..to_copy].copy_from_slice(&self.leftover[..to_copy]);
-            
-            if to_copy < self.leftover_len {
-                // Move remaining leftover to front
-                let remaining_len = self.leftover_len - to_copy;
-                let mut temp = [0u8; 64];
-                temp[..remaining_len].copy_from_slice(&self.leftover[to_copy..self.leftover_len]);
-                self.leftover[..remaining_len].copy_from_slice(&temp[..remaining_len]);
-                self.leftover_len = remaining_len;
-            } else {
-                self.leftover_len = 0;
+
+    pub fn fill(&mut self, mut output: &mut [u8]) {
+        while !output.is_empty() {
+            if self.consumed == SEED_SIZE {
+                self.refill();
             }
-            
-            offset = to_copy;
-        }
-        
-        // Generate new blocks as needed
-        while offset < buf.len() {
-            self.stir();
-            let remaining = buf.len() - offset;
-            let to_copy = core::cmp::min(64, remaining);
-            buf[offset..offset + to_copy].copy_from_slice(&self.leftover[..to_copy]);
-            
-            if to_copy < 64 {
-                self.leftover_len = 64 - to_copy;
-                // Move remaining bytes to front using temp buffer
-                let mut temp = [0u8; 64];
-                temp[..self.leftover_len].copy_from_slice(&self.leftover[to_copy..64]);
-                self.leftover[..self.leftover_len].copy_from_slice(&temp[..self.leftover_len]);
-            }
-            
-            offset += to_copy;
+            let count = output.len().min(SEED_SIZE - self.consumed);
+            let take = &mut self.pending[self.consumed..self.consumed + count];
+            output[..count].copy_from_slice(take);
+            take.zeroize();
+            self.consumed += count;
+            output = &mut output[count..];
         }
     }
-    
-    /// Update internal state (stir)
-    fn stir(&mut self) {
-        let block = chacha20_block(&self.key, &self.nonce, self.counter);
-        self.leftover.copy_from_slice(&block);
-        self.leftover_len = 64;
-        
-        // Update counter
-        self.counter = self.counter.wrapping_add(1);
-        
-        // Update key with new keystream (provides forward secrecy)
-        let new_key_block = chacha20_block(&self.key, &self.nonce, self.counter.wrapping_add(0xFFFFFFFF));
-        self.key.copy_from_slice(&new_key_block[..32]);
-        
-        // Update nonce (simpler approach: just increment)
-        let nonce_val = u128::from_le_bytes([
-            self.nonce[0], self.nonce[1], self.nonce[2], self.nonce[3],
-            self.nonce[4], self.nonce[5], self.nonce[6], self.nonce[7],
-            self.nonce[8], self.nonce[9], self.nonce[10], self.nonce[11],
-            0, 0, 0, 0
-        ]);
-        let new_nonce_val = nonce_val.wrapping_add(1);
-        let new_nonce_bytes = new_nonce_val.to_le_bytes();
-        self.nonce.copy_from_slice(&new_nonce_bytes[..12]);
+
+    fn refill(&mut self) {
+        // A new key is used for each block. Its first half is retained as the
+        // next key and only its second half can leave the generator.
+        let mut block = Zeroizing::new([0u8; 64]);
+        ChaCha20::new((&self.key).into(), (&[0u8; 12]).into()).apply_keystream(&mut *block);
+        self.key.copy_from_slice(&block[..SEED_SIZE]);
+        self.pending.copy_from_slice(&block[SEED_SIZE..]);
+        self.consumed = 0;
     }
 }
 
 impl Drop for Csprng {
     fn drop(&mut self) {
-        use zeroize::Zeroize;
-
         self.key.zeroize();
-        self.nonce.zeroize();
-        self.counter.zeroize();
-        self.leftover.zeroize();
-        self.leftover_len.zeroize();
+        self.pending.zeroize();
     }
 }
 
 #[cfg(all(feature = "std", not(target_os = "none")))]
 impl Default for Csprng {
     fn default() -> Self {
-        Self::new(&system_seed().expect("system RNG unavailable"))
+        let seed = Zeroizing::new(system_seed().expect("system RNG unavailable"));
+        Self::new(&seed)
     }
 }
 
@@ -313,9 +114,7 @@ pub fn init(seed: &[u8; SEED_SIZE]) {
 ///
 /// # Security
 ///
-/// This function uses ChaCha20-based DRBG which provides:
-/// - Forward secrecy
-/// - Backtracking resistance
+/// The ChaCha20 generator erases past keys to provide backtracking resistance.
 ///
 /// # Example
 ///
@@ -340,7 +139,8 @@ pub fn fill_secure(buf: &mut [u8]) -> Result<(), SecurityError> {
 fn fill_inner(buf: &mut [u8]) -> Result<(), SecurityError> {
     let mut guard = CSPRNG.lock();
     if guard.is_none() {
-        *guard = Some(Csprng::new(&system_seed()?));
+        let seed = Zeroizing::new(system_seed()?);
+        *guard = Some(Csprng::new(&seed));
     }
     if let Some(generator) = guard.as_mut() {
         generator.fill(buf);
@@ -387,7 +187,7 @@ pub fn rand_bound(bound: u32) -> u32 {
     if bound == 0 {
         return 0;
     }
-    
+
     // Rejection sampling for uniform distribution
     let limit = u32::MAX - (u32::MAX % bound);
     loop {
@@ -395,5 +195,48 @@ pub fn rand_bound(bound: u32) -> u32 {
         if r < limit {
             return r % bound;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Csprng;
+
+    #[test]
+    fn output_excludes_the_next_key() {
+        let mut generator = Csprng::new(&[0; 32]);
+        let mut output = [0; 32];
+        generator.fill(&mut output);
+        // The second half of the zero-key, zero-nonce ChaCha20 block.
+        assert_eq!(
+            output,
+            [
+                0xda, 0x41, 0x59, 0x7c, 0x51, 0x57, 0x48, 0x8d, 0x77, 0x24, 0xe0, 0x3f, 0xb8, 0xd8,
+                0x4a, 0x37, 0x6a, 0x43, 0xb8, 0xf4, 0x15, 0x18, 0xa1, 0x1c, 0xc3, 0x87, 0xb6, 0x69,
+                0xb2, 0xee, 0x65, 0x86,
+            ]
+        );
+        assert_eq!(&generator.key[..4], &[0x76, 0xb8, 0xe0, 0xad]);
+        assert_eq!(generator.pending, [0; 32]);
+    }
+
+    #[test]
+    fn partial_reads_match_one_read_and_reseed_discards_pending_output() {
+        let seed = [3; 32];
+        let mut whole = Csprng::new(&seed);
+        let mut split = Csprng::new(&seed);
+        let mut expected = [0; 97];
+        let mut actual = [0; 97];
+        whole.fill(&mut expected);
+        for chunk in actual.chunks_mut(13) {
+            split.fill(chunk);
+        }
+        assert_eq!(actual, expected);
+        split.mix_entropy(&[42; 32]);
+        assert_eq!(split.pending, [0; 32]);
+        assert_eq!(split.consumed, 32);
+        split.fill(&mut actual);
+        whole.fill(&mut expected);
+        assert_ne!(actual, expected);
     }
 }

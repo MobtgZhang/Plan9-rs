@@ -131,13 +131,14 @@ pub mod gpu;
 
 // System
 mod atomic;
+mod power;
 pub mod kmesg;
 pub mod profiler;
 pub mod syscall_trace;
 pub mod debug;
 pub mod debug_gating;
 pub mod watchdog;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod acpi;
 pub mod smp;
 pub mod sema;

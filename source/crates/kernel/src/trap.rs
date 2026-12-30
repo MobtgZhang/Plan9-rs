@@ -1514,6 +1514,12 @@ pub unsafe extern "C" fn mips_trap(saved: &mut SavedUserFrame) {
     let address = saved.badvaddr;
     let code = (cause >> 2) & 31;
     let user = saved.status & 0x18 == 0x10;
+    if code == 0 && cause & saved.status as u32 & crate::smp::mips::IPI_PENDING != 0 {
+        crate::smp::mips::handle_tlb_ipi();
+        if cause & (1 << 15) == 0 {
+            return;
+        }
+    }
     if user {
         crate::smp::mips::enter_kernel();
     }

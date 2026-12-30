@@ -244,6 +244,7 @@ fn prepare_handoff(
     block: &mut handoff::Block,
     archive: &payload::Payload,
     mut loaded_kernel: Option<Range<u64>>,
+    uni_north_pci: Option<handoff::UniNorthPci>,
 ) -> Option<u64> {
     let rootfs = archive.rootfs()?;
     let root_range = archive.physical_range();
@@ -260,9 +261,9 @@ fn prepare_handoff(
     #[cfg(target_arch = "powerpc64")]
     let pseries_pci = pseries::pci(firmware);
     #[cfg(target_arch = "powerpc64")]
-    let pseries_reboot = pseries::reboot_token(firmware);
+    let pseries_power = pseries::power_tokens(firmware);
     #[cfg(not(target_arch = "powerpc64"))]
-    let pseries_reboot = None;
+    let pseries_power = handoff::PseriesPower::default();
     #[cfg(not(target_arch = "powerpc64"))]
     let pseries_pci: Option<handoff::PseriesPci> = None;
     if let Some(pci) = pseries_pci {
@@ -288,7 +289,7 @@ fn prepare_handoff(
             map.push_loaded_kernel(kernel)?;
         }
         Some(())
-    }, modules, routes, have_seed.then_some(&seed), pseries_pci, pseries_reboot, cmdline);
+    }, modules, routes, have_seed.then_some(&seed), pseries_pci, pseries_power, cmdline, uni_north_pci);
     for byte in &mut seed {
         unsafe { core::ptr::write_volatile(byte, 0) };
     }
@@ -410,7 +411,7 @@ extern "C" fn ofboot_main(client: Client) -> ! {
         let _ = writeln!(console, "Plan 9 Rust Open Firmware entry ({PLATFORM})");
         let handoff = check_memory_capacity(&firmware, &mut console)
             .and_then(|()| payload::Payload::locate(&firmware, chosen)).and_then(|archive| {
-            let info = prepare_handoff(&firmware, &mut console, chosen, &mut boot_info, &archive, None)?;
+            let info = prepare_handoff(&firmware, &mut console, chosen, &mut boot_info, &archive, None, None)?;
             Some((info, archive))
         });
         if handoff.is_none() {

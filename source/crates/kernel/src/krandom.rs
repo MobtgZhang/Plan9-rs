@@ -1,23 +1,92 @@
+use plan9_bootfs::handoff::{usable_rng_seed, RNG_SEED_SIZE as SEED_SIZE};
 use plan9_drivers::{network::DmaPage, pci, virtio::rng};
-use plan9_security::{hash::sha256, Csprng};
+use plan9_security::Csprng;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::dev::Error;
 
-const SEED_SIZE: usize = plan9_bootfs::handoff::RNG_SEED_SIZE;
-static GENERATOR: spin::Mutex<Option<Csprng>> = spin::Mutex::new(None);
+const RESEED_BYTES: usize = 1024 * 1024;
 
-pub fn init(seed: &mut [u8; SEED_SIZE]) -> bool {
-    let mut generator = GENERATOR.lock();
-    let accepted = generator.is_none() && seed.iter().any(|byte| *byte != 0);
-    if accepted {
-        *generator = Some(Csprng::new(seed));
+struct State {
+    generator: Option<Csprng>,
+    firmware: bool,
+    virtio: bool,
+    hardware: Option<&'static str>,
+    until_reseed: usize,
+}
+
+static STATE: spin::Mutex<State> = spin::Mutex::new(State {
+    generator: None,
+    firmware: false,
+    virtio: false,
+    hardware: None,
+    until_reseed: RESEED_BYTES,
+});
+
+impl State {
+    fn mix(&mut self, seed: &[u8; SEED_SIZE]) -> bool {
+        if !usable_rng_seed(seed) {
+            return false;
+        }
+        match self.generator.as_mut() {
+            Some(generator) => generator.mix_entropy(seed),
+            None => self.generator = Some(Csprng::new(seed)),
+        }
+        self.until_reseed = RESEED_BYTES;
+        true
     }
+
+    fn reseed_hardware(&mut self) -> bool {
+        let mut seed = Zeroizing::new([0; SEED_SIZE]);
+        if let Some(source) = hardware_seed(&mut seed) {
+            if self.mix(&seed) {
+                self.hardware = Some(source);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub fn init_firmware(seed: &mut [u8; SEED_SIZE]) -> bool {
+    let mut state = STATE.lock();
+    let accepted = !state.firmware && state.mix(seed);
+    state.firmware |= accepted;
     seed.zeroize();
     accepted
 }
 
-pub(crate) fn init_pci() {
+pub(crate) fn init_devices() {
+    init_pci();
+    let mut state = STATE.lock();
+    if state.reseed_hardware() {
+        crate::serial::put_bytes(b"[kernel] hardware RNG initialized\n");
+    }
+    if state.generator.is_none() {
+        crate::serial::put_bytes(b"[kernel] secure RNG unseeded; /dev/random unavailable\n");
+    }
+}
+
+pub(crate) fn status() -> alloc::string::String {
+    let (ready, firmware, virtio, hardware) = {
+        let state = STATE.lock();
+        (
+            state.generator.is_some(),
+            state.firmware,
+            state.virtio,
+            state.hardware,
+        )
+    };
+    alloc::format!(
+        "{}\nfirmware {}\nvirtio {}\nhardware {}\n",
+        if ready { "ready" } else { "unseeded" },
+        if firmware { "seeded" } else { "-" },
+        if virtio { "seeded" } else { "-" },
+        hardware.unwrap_or("-"),
+    )
+}
+
+fn init_pci() {
     for device in crate::dev::pci_iter().filter(|dev| rng::matches(dev.vendor_id, dev.device_id)) {
         let Some(bars) = crate::devpci::bar_resources(&device) else {
             continue;
@@ -76,15 +145,9 @@ pub(crate) fn init_pci() {
             crate::serial::put_bytes(message);
             continue;
         }
-        if entropy.iter().any(|byte| *byte != 0) {
-            let mut generator = GENERATOR.lock();
-            if let Some(prior) = generator.as_mut() {
-                let mut inputs = Zeroizing::new([0; 2 * SEED_SIZE]);
-                prior.fill(&mut inputs[..SEED_SIZE]);
-                inputs[SEED_SIZE..].copy_from_slice(&*entropy);
-                *entropy = sha256::hash(&*inputs);
-            }
-            *generator = Some(Csprng::new(&entropy));
+        let mut state = STATE.lock();
+        if state.mix(&entropy) {
+            state.virtio = true;
             crate::serial::put_bytes(b"[kernel] virtio RNG initialized\n");
             break;
         }
@@ -95,78 +158,102 @@ pub fn fill(output: &mut [u8]) -> Result<(), Error> {
     if output.is_empty() {
         return Ok(());
     }
-    let mut generator = GENERATOR.lock();
-    if generator.is_none() {
-        let mut seed = Zeroizing::new([0; SEED_SIZE]);
-        hardware_seed(&mut seed)?;
-        *generator = Some(Csprng::new(&seed));
+    let mut state = STATE.lock();
+    if state.generator.is_none() || state.until_reseed == 0 {
+        // If a refresh fails, keep the existing generator and retry at the
+        // next interval. An unseeded system must always fail the read.
+        state.until_reseed = RESEED_BYTES;
+        state.reseed_hardware();
     }
-    generator.as_mut().ok_or(Error::Eio)?.fill(output);
+    state.generator.as_mut().ok_or(Error::Eio)?.fill(output);
+    state.until_reseed = state.until_reseed.saturating_sub(output.len());
     Ok(())
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-fn hardware_seed(seed: &mut [u8; SEED_SIZE]) -> Result<(), Error> {
+fn hardware_seed(seed: &mut [u8; SEED_SIZE]) -> Option<&'static str> {
     #[cfg(target_arch = "x86")]
-    use core::arch::x86::{__cpuid, _rdrand32_step};
+    use core::arch::x86::{__cpuid, __cpuid_count, _rdrand32_step, _rdseed32_step};
     #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::{__cpuid, _rdrand32_step};
+    use core::arch::x86_64::{__cpuid, __cpuid_count, _rdrand32_step, _rdseed32_step};
 
-    if __cpuid(1).ecx & (1 << 30) == 0 {
-        return Err(Error::Enotsup);
+    let max_leaf = __cpuid(0).eax;
+    let mut collect = |next: unsafe fn(&mut u32) -> i32, retries| {
+        let complete = seed.chunks_exact_mut(4).all(|word| {
+            let mut value = Zeroizing::new(0);
+            for _ in 0..retries {
+                if unsafe { next(&mut value) } == 1 {
+                    word.copy_from_slice(&value.to_le_bytes());
+                    return true;
+                }
+                core::hint::spin_loop();
+            }
+            false
+        });
+        complete && usable_rng_seed(seed)
+    };
+
+    if max_leaf >= 7 && __cpuid_count(7, 0).ebx & (1 << 18) != 0 && collect(_rdseed32_step, 100) {
+        Some("RDSEED")
+    } else if max_leaf >= 1 && __cpuid(1).ecx & (1 << 30) != 0 && collect(_rdrand32_step, 10) {
+        Some("RDRAND")
+    } else {
+        None
     }
-    for word in seed.chunks_exact_mut(4) {
-        let mut value = 0;
-        if !(0..10).any(|_| unsafe { _rdrand32_step(&mut value) } == 1) {
-            return Err(Error::Eio);
-        }
-        word.copy_from_slice(&value.to_ne_bytes());
-    }
-    Ok(())
 }
 
 #[cfg(target_arch = "aarch64")]
-fn hardware_seed(seed: &mut [u8; SEED_SIZE]) -> Result<(), Error> {
+fn hardware_seed(seed: &mut [u8; SEED_SIZE]) -> Option<&'static str> {
     let features: u64;
     unsafe {
-        core::arch::asm!("mrs {features}, ID_AA64ISAR0_EL1", features = out(reg) features, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mrs {features}, ID_AA64ISAR0_EL1", features = out(reg) features,
+            options(nomem, nostack, preserves_flags));
     }
     if features >> 60 == 0 {
-        return Err(Error::Enotsup);
+        return None;
     }
-    for word in seed.chunks_exact_mut(8) {
-        let mut value: u64 = 0;
-        if !(0..10).any(|_| {
-            let success: u32;
-            unsafe {
-                core::arch::asm!(
-                    "mrs {value}, S3_3_C2_C4_0",
-                    "cset {success:w}, ne",
-                    value = out(reg) value,
-                    success = out(reg) success,
-                    options(nomem, nostack),
-                );
+
+    fn collect<const RESEED: bool>(seed: &mut [u8; SEED_SIZE]) -> bool {
+        seed.chunks_exact_mut(8).all(|word| {
+            for _ in 0..10 {
+                let mut value = Zeroizing::new(0u64);
+                let success: u32;
+                unsafe {
+                    core::arch::asm!(
+                        "mrs {value}, S3_3_C2_C4_{register}",
+                        "cset {success:w}, ne",
+                        register = const RESEED as u8,
+                        value = out(reg) *value,
+                        success = out(reg) success,
+                        options(nomem, nostack),
+                    );
+                }
+                if success != 0 {
+                    word.copy_from_slice(&value.to_le_bytes());
+                    return true;
+                }
+                core::hint::spin_loop();
             }
-            success != 0
-        }) {
-            return Err(Error::Eio);
-        }
-        word.copy_from_slice(&value.to_ne_bytes());
+            false
+        })
     }
-    Ok(())
+
+    if collect::<true>(seed) && usable_rng_seed(seed) {
+        Some("RNDRRS")
+    } else if collect::<false>(seed) && usable_rng_seed(seed) {
+        Some("RNDR")
+    } else {
+        None
+    }
 }
 
 #[cfg(target_arch = "powerpc64")]
-fn hardware_seed(seed: &mut [u8; SEED_SIZE]) -> Result<(), Error> {
-    const H_FUNCTION: i64 = -2;
+fn hardware_seed(seed: &mut [u8; SEED_SIZE]) -> Option<&'static str> {
     for word in seed.chunks_exact_mut(8) {
-        let value = plan9_arch::power64::random_word().map_err(|status| match status {
-            H_FUNCTION => Error::Enotsup,
-            _ => Error::Eio,
-        })?;
-        word.copy_from_slice(&value.to_ne_bytes());
+        let value = Zeroizing::new(plan9_arch::power64::random_word().ok()?);
+        word.copy_from_slice(&value.to_le_bytes());
     }
-    Ok(())
+    Some("H_RANDOM")
 }
 
 #[cfg(not(any(
@@ -175,6 +262,6 @@ fn hardware_seed(seed: &mut [u8; SEED_SIZE]) -> Result<(), Error> {
     target_arch = "x86",
     target_arch = "x86_64"
 )))]
-fn hardware_seed(_seed: &mut [u8; SEED_SIZE]) -> Result<(), Error> {
-    Err(Error::Enotsup)
+fn hardware_seed(_seed: &mut [u8; SEED_SIZE]) -> Option<&'static str> {
+    None
 }
