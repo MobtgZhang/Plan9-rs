@@ -27,6 +27,9 @@ SECTIONS {
     .text : { *(.text .text.*) } :text
 
     . = ALIGN(8192);
+    .preinit_array : { KEEP(*(.preinit_array)) } :data :relro
+    .init_array : { KEEP(*(.init_array)) } :data :relro
+    .fini_array : { KEEP(*(.fini_array)) } :data :relro
     .data.rel.ro : { *(.data.rel.ro .data.rel.ro.*) } :data :relro
     .got : { *(.got .got.*) . = ALIGN(8192); } :data :relro
     .data : { *(.data .data.*) } :data

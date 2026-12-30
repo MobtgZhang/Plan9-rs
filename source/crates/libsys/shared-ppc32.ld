@@ -25,6 +25,8 @@ SECTIONS {
     .dynamic : { *(.dynamic) } :data :dynamic
     .got2 : { *(.got2) } :data
     .got : { *(.got .got.* .plt) } :data
+    .init_array : { KEEP(*(.init_array)) } :data
+    .fini_array : { KEEP(*(.fini_array)) } :data
     .data : { *(.data .data.*) } :data
     .bss : { *(.bss .bss.*) } :data
 

@@ -78,6 +78,7 @@ fn compile_c_probe() {
 
     compile_interpreter_main(&compile, &linker, target, abi, &object, &sdk, &arch);
     compile_dynamic_main(&compile, &linker, target, abi, &object, &sdk, &arch);
+    compile_init_fixture(&compile, &linker, target, abi, &object, &sdk, &arch);
 
     let archive = sdk.join("libplan9sys.a");
     println!("cargo:rustc-link-arg-bin=plan9-elf-smoke={}", object.display());
@@ -109,7 +110,7 @@ fn compile_interpreter_main(
         .arg(&main)
         .status().expect("compile the ELF interpreter's C program");
     assert!(status.success(), "compile the ELF interpreter's C program for {target}");
-    link_pie(linker, arch, &main, "interp_main", "/tmp/mnt9p/ld-plan9-smoke", None);
+    link_pie(linker, arch, &main, "interp_main", "/tmp/mnt9p/ld-plan9-smoke", &[], &[]);
     println!("cargo:rerun-if-changed=interp_main.c");
     std::fs::copy(main.with_extension("elf"), sdk.with_file_name("plan9-interp-main"))
         .expect("install the PT_INTERP test program");
@@ -132,10 +133,67 @@ fn compile_dynamic_main(
         .status().expect("compile the shared-library C probe");
     assert!(status.success(), "compile the shared-library C probe for {target}");
     let shared = sdk.join("libplan9sys.so");
-    link_pie(linker, arch, &main, "dynamic_main", "/lib/ld-plan9.so.1", Some(&shared));
+    link_pie(linker, arch, &main, "dynamic_main", "/lib/ld-plan9.so.1", &[], &[&shared]);
     println!("cargo:rerun-if-changed=dynamic_main.c");
     std::fs::copy(main.with_extension("elf"), sdk.with_file_name("plan9-dynamic-main"))
         .expect("install the shared-library C probe");
+}
+
+fn compile_init_fixture(
+    compiler: &std::process::Command,
+    linker: &std::ffi::OsStr,
+    target: &str,
+    abi: &[&str],
+    object: &std::path::Path,
+    sdk: &std::path::Path,
+    arch: &str,
+) {
+    let compile = |source: &str, name: &str| {
+        println!("cargo:rerun-if-changed={source}");
+        let out = object.with_file_name(name);
+        let status = std::process::Command::new(compiler.get_program())
+            .arg(format!("--target={target}")).args(abi)
+            .args(["-Os", "-fPIC", "-ffreestanding", "-fno-stack-protector", "-I"])
+            .arg(sdk).args(["-c", source, "-o"]).arg(&out)
+            .status().expect("compile ELF constructor fixture");
+        assert!(status.success(), "compile {source} for {target}");
+        out
+    };
+    let main = compile("init_main.c", "init-main.o");
+    let start = compile("init_start.S", "init-start.o");
+    let dependency = compile("init_dep.c", "init-dep.o");
+    let soname = "libplan9-init-smoke.so.1";
+    let init_lib = sdk.with_file_name(soname);
+    let mut shared_linker = if arch == "sparc64" {
+        let mut command = std::process::Command::new("sparc64-linux-gnu-ld");
+        command.arg("-z").arg("separate-code");
+        command
+    } else {
+        let mut command = std::process::Command::new(linker);
+        command.args(["-flavor", "gnu", "-z", "separate-loadable-segments"]);
+        if arch == "powerpc" {
+            let script = "../../crates/libsys/shared-ppc32.ld";
+            println!("cargo:rerun-if-changed={script}");
+            command.args(["-T", script]);
+        }
+        command
+    };
+    let status = shared_linker
+        .args(["-shared", "--hash-style=sysv", "-z", "max-page-size=8192",
+            "-z", "common-page-size=8192", "-z", "text", "-z", "now", "-init",
+            "dependency_init", "-fini", "dependency_fini", "-soname", soname, "-o"])
+        .arg(&init_lib).arg(dependency)
+        .status().expect("link the constructor test dependency");
+    assert!(status.success(), "link the constructor test dependency for {target}");
+    let sdk_lib = sdk.join("libplan9sys.so");
+    for (interpreter, program) in [
+        ("/lib/ld-plan9-init.so.1", "plan9-init-main"),
+        ("/lib/ld-plan9.so.1", "plan9-init-legacy"),
+    ] {
+        link_pie(linker, arch, &main, "_start", interpreter, &[&start], &[&init_lib, &sdk_lib]);
+        std::fs::copy(main.with_extension("elf"), sdk.with_file_name(program))
+            .expect("install the ELF constructor fixture");
+    }
 }
 
 fn link_pie(
@@ -144,7 +202,8 @@ fn link_pie(
     main: &std::path::Path,
     entry: &str,
     interpreter: &str,
-    shared: Option<&std::path::Path>,
+    extra_objects: &[&std::path::Path],
+    shared: &[&std::path::Path],
 ) {
     use std::process::Command;
 
@@ -159,17 +218,20 @@ fn link_pie(
         if arch == "powerpc" {
             command.args(["-T", "interp-main-ppc32.ld"]);
             println!("cargo:rerun-if-changed=interp-main-ppc32.ld");
-        } else if arch == "mips64" && shared.is_some() {
+        } else if arch == "mips64" && !shared.is_empty() {
             let script = "dynamic-main-mips64el.ld";
             command.args(["-T", script]);
             println!("cargo:rerun-if-changed={script}");
         }
         command
     };
-    let hash_style = if shared.is_some() && arch != "mips64" {
+    let hash_style = if !shared.is_empty() && arch != "mips64" {
         // GNU ld can omit undefined symbols from its GNU hash chains.
         // Export an actual definition alongside the versioned imports.
         pie_linker.arg("--export-dynamic-symbol=dynamic_main");
+        if entry == "_start" {
+            pie_linker.arg("--export-dynamic-symbol=record_init");
+        }
         "--hash-style=gnu"
     } else {
         "--hash-style=sysv"
@@ -178,7 +240,7 @@ fn link_pie(
         .args(["-pie", "-e", entry, "-z", "max-page-size=8192", "-z", "common-page-size=8192",
             "-z", "now", hash_style, "--dynamic-linker", interpreter, "-o"])
         .arg(main.with_extension("elf"))
-        .arg(main).args(shared)
+        .arg(main).args(extra_objects).args(shared)
         .status().expect("link the C program with PT_INTERP");
     assert!(status.success(), "link {entry} with PT_INTERP for {arch}");
 }
