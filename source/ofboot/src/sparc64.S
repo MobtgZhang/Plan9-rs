@@ -17,11 +17,14 @@ _start:
 .type enter_sparc64_kernel,@function
 enter_sparc64_kernel:
     wrpr %g0, 0x14, %pstate
-    set 0x01000000, %o4
+    ! Align the ELF entry down to the base of its 4 MiB mapping.
+    set 0x003fffff, %o4
+    andn %o0, %o4, %o4
     mov 0x30, %o5
     stxa %o4, [%o5] 0x50
     stxa %o4, [%o5] 0x58
-    setx 0xe000000001000075, %g1, %g2
+    setx 0xe000000000000075, %g1, %g2
+    or %g2, %o4, %g2
     stxa %g2, [%g0] 0x54
     or %g2, 2, %g2
     stxa %g2, [%g0] 0x5c

@@ -36,6 +36,6 @@ SECTIONS {
         KEEP(*(.kernel_payload))
     } :kernel
     __image_phys_end = ALIGN(LOADADDR(.kernel_payload) + SIZEOF(.kernel_payload), 0x2000);
-    ASSERT(__image_phys_end <= 0x01000000, "SPARC loader overlaps the kernel destination")
+    ASSERT(__image_phys_end <= 0x02000000, "SPARC loader overlaps the kernel destination")
     /DISCARD/ : { *(.eh_frame .eh_frame_hdr .comment .note.*) }
 }

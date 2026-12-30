@@ -7,7 +7,8 @@ PHDRS {
 }
 
 SECTIONS {
-    . = 0x01000000;
+    /* Leave room for the OpenBIOS loader and the initrd it places after it. */
+    . = 0x02000000;
     _kernel_start = .;
     .text : {
         _text_start = .;
@@ -31,6 +32,7 @@ SECTIONS {
         _sparc_trap_top = .;
     } :data
     _kernel_end = ALIGN(8192);
-    ASSERT(_kernel_end <= 0x01400000, "kernel exceeds locked 4 MiB mapping")
+    ASSERT((_kernel_start & 0x003fffff) == 0, "kernel must start on a 4 MiB boundary")
+    ASSERT(_kernel_end - _kernel_start <= 4M, "kernel exceeds locked 4 MiB mapping")
     /DISCARD/ : { *(.eh_frame .eh_frame_hdr .comment .note.*) }
 }
