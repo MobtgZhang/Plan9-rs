@@ -64,6 +64,36 @@ fn check(condition: bool, message: &str) {
     }
 }
 
+fn check_random(ready: bool) -> ! {
+    let random = syscall::open(c"/dev/random".as_ptr().cast(), syscall::OREAD);
+    let urandom = syscall::open(c"/dev/urandom".as_ptr().cast(), syscall::OREAD);
+    check(random >= 0 && urandom >= 0, "open both random devices");
+
+    let mut first = [0; 32];
+    let mut second = [0; 32];
+    let result = syscall::read(random, first.as_mut_ptr(), first.len());
+    if ready {
+        check(result == first.len() as i64, "read from /dev/random");
+        check(syscall::read(urandom, second.as_mut_ptr(), second.len()) == second.len() as i64,
+            "read from /dev/urandom");
+        check(first != second && first != [0; 32] && second != [0; 32],
+            "return distinct samples from both devices");
+        let mut block = [0; 4096];
+        for _ in 0..257 {
+            check(syscall::read(urandom, block.as_mut_ptr(), block.len()) == block.len() as i64,
+                "read past the CSPRNG reseed interval");
+        }
+    } else {
+        check(result == IO_ERROR, "fail closed when /dev/random is unseeded");
+        check(syscall::read(urandom, second.as_mut_ptr(), second.len()) == IO_ERROR,
+            "fail closed when /dev/urandom is unseeded");
+    }
+    syscall::close(random);
+    syscall::close(urandom);
+    cmd::outln("random-smoke-ok");
+    syscall::exit(0)
+}
+
 fn check_passwords() -> ! {
     let user = b"glenda\0".as_ptr();
     let root = b"root\0".as_ptr();
@@ -1277,6 +1307,70 @@ fn check_exportfs() -> ! {
     }
     check_exportfs_create();
     cmd::outln("exportfs-flush-ok");
+    syscall::exit(0);
+}
+
+fn check_exportfs_pipe_io() -> ! {
+    syscall::alarm(15_000);
+    check(syscall::rfork(syscall::RFNAMEG) == 0, "create a private namespace for the exported pipe");
+    let directory = c"/tmp/exportfs-pipe";
+    let fd = syscall::create3(directory.as_ptr().cast(), syscall::OREAD, syscall::DMDIR | 0o700);
+    check(fd >= 0 && syscall::close(fd) == 0, "create the export mountpoint");
+    check(syscall::bind(c"#|".as_ptr().cast(), directory.as_ptr().cast(), 0) == 0, "bind a private pipe");
+    let other = syscall::open(c"/tmp/exportfs-pipe/data1".as_ptr().cast(), syscall::ORDWR);
+    check(other >= 0, "hold the other pipe endpoint open");
+
+    let (pid, client) = start_exportfs(directory);
+    export_request(client, 100, u16::MAX, b"\x00\x04\x00\x00\x06\x009P2000");
+    export_response(client, 101, u16::MAX, "negotiate the exported pipe session");
+    export_request(client, 104, 1, b"\x01\x00\x00\x00\xff\xff\xff\xff\x00\x00\x00\x00");
+    export_response(client, 105, 1, "attach to the exported pipe");
+    export_request(client, 110, 2, b"\x01\x00\x00\x00\x02\x00\x00\x00\x01\x00\x04\x00data");
+    export_response(client, 111, 2, "walk to the pipe endpoint");
+    export_request(client, 112, 3, b"\x02\x00\x00\x00\x02");
+    export_response(client, 113, 3, "open the exported pipe endpoint");
+
+    let read = b"\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00";
+    flush_export_request(client, 116, read);
+    check(syscall::write(other, b"r".as_ptr(), 1) == 1, "send a byte after flushing the empty read");
+    export_request(client, 116, 9, read);
+    let reply = export_response(client, 117, 9, "reuse the canceled read's fid and tag");
+    check(&reply[7..12] == b"\x01\x00\x00\x00r", "only the replacement read consumes the byte");
+
+    check(syscall::fwstat(other, &pipe_limit_record(0)) == 49, "make the pipe writer wait for its reader");
+    let mut write = *b"\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00w";
+    export_request(client, 118, 9, &write);
+    let mut record = [0; 128];
+    loop {
+        check(syscall::fstat(other, &mut record) >= 49, "observe outstanding pipe data");
+        if record[33..41] == 1u64.to_le_bytes() {
+            break;
+        }
+        syscall::sleep_ms(10);
+    }
+    export_request(client, 124, 10, &1u32.to_le_bytes());
+    export_response(client, 125, 10, "stat another fid while the pipe write waits");
+    export_request(client, 108, 11, &9u16.to_le_bytes());
+    export_response(client, 109, 11, "cancel a blocked pipe write");
+
+    let mut byte = 0;
+    check(syscall::read(other, &mut byte, 1) == 1 && byte == b'w', "drain the byte already committed by the write");
+    check(syscall::fwstat(other, &pipe_limit_record(1)) == 49, "allow a new pipe write to complete");
+    write[16] = b'x';
+    export_request(client, 118, 9, &write);
+    let reply = export_response(client, 119, 9, "reuse the canceled write's fid and tag");
+    check(reply[7..11] == 1u32.to_le_bytes(), "report exactly one byte written");
+    check(syscall::read(other, &mut byte, 1) == 1 && byte == b'x', "read the replacement write without duplication");
+
+    export_request(client, 120, 12, &2u32.to_le_bytes());
+    export_response(client, 121, 12, "clunk the pipe endpoint after cancellation");
+    check(syscall::read(other, &mut byte, 1) == 0, "clunk releases the last reference to the exported endpoint");
+    syscall::close(other);
+    syscall::close(client);
+    check(syscall::wait(pid as i32) == 0, "exportfs exits after both workers are canceled and reaped");
+    check(syscall::unmount(core::ptr::null(), directory.as_ptr().cast()) == 0, "unmount the private pipe");
+    check(syscall::remove(directory.as_ptr().cast()) == 0, "remove the export mountpoint");
+    cmd::outln("exportfs-pipe-io-ok");
     syscall::exit(0);
 }
 
@@ -4651,6 +4745,19 @@ fn check_smp(cpus: usize) -> ! {
 #[no_mangle]
 pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
     match cmd::arg(argc as usize, argv as *const *const u8, 1) {
+        Some("console-colors") => {
+            cmd::out(b"\x1b[0m\x1b[2J\x1b[H\x1b[31;46mMMMM\x1b[0;104m    \x1b[m");
+            cmd::out(b"\x1b[2;1H\x1b[48;5;27m    \x1b[m\x1b[3;1H\x1b[48;2;18;");
+            cmd::out(b"52;86m    \x1b[m\x1b[4;1H\x1b[38:2::17:34:51;7m    \x1b[0m");
+            cmd::out(b"\x1b[5;1H\x1b(0\x1b[38;2;118;185;92mlq\x1b[16bk\x1b(B\x1b[m");
+            cmd::out(b"\x1b[3;1H\x1b[6;1H");
+            syscall::exit(0);
+        }
+        Some("random") => match cmd::arg(argc as usize, argv as *const *const u8, 2) {
+            Some("ready") => check_random(true),
+            Some("unseeded") => check_random(false),
+            _ => syscall::exits("usage: procsmoke random ready|unseeded"),
+        },
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "powerpc64"))]
         Some("usb-keyboard") => {
             let path = cmd::arg(argc as usize, argv as *const *const u8, 2).expect("USB HID path");
@@ -4823,6 +4930,7 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
         Some("pipe-mount") => check_pipe_mount(),
         Some("pipe-mux-budget") => check_pipe_mux_budget(),
         Some("exportfs") => check_exportfs(),
+        Some("exportfs-pipe-io") => check_exportfs_pipe_io(),
         Some("exportfs-mount") => check_exportfs_mount(),
         Some("private-exportfs-mount") => check_private_exportfs_mount(),
         Some("ramfs-mount") => check_ramfs_mount(),

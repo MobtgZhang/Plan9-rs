@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Create Plan9-rs storage images or extract a completed panic core."""
+"""Create Plan9-rs storage images and inspect or extract panic dumps."""
 
 import argparse
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
@@ -115,6 +116,43 @@ def extract_dump(source, output):
             core.truncate(core.tell())
 
 
+def symbolize_backtrace(diagnostic, machine, kernel):
+    with kernel.open("rb") as image:
+        header = image.read(20)
+    if len(header) != 20 or header[:4] != b"\x7fELF" or header[5] not in (1, 2):
+        raise ValueError("invalid kernel ELF")
+    endian = "<" if header[5] == 1 else ">"
+    if struct.unpack_from(endian + "HH", header, 16) != (2, machine):
+        raise ValueError("kernel ELF does not match the dump machine")
+
+    frames = re.findall(rb"^  #\d+ 0x([0-9a-f]+)$", diagnostic, re.MULTILINE)
+    if not frames:
+        raise ValueError("panic note contains no backtrace frames")
+    # SPARC records the call PC. MIPS links past the delay slot. Other
+    # ports record the next instruction, so look up the preceding byte.
+    adjustment = {MACHINES["sparc64"]: 0, MACHINES["mips64el"]: 8}.get(machine, 1)
+    addresses = [hex(max(0, int(frame, 16) - adjustment)) for frame in frames]
+    resolver = os.environ.get("ADDR2LINE", "addr2line")
+    result = subprocess.run([resolver, "-a", "-f", "-C", "-p", "-i", "-e", kernel, *addresses],
+                            check=True, stdout=subprocess.PIPE, text=True, errors="replace")
+    locations = [line for line in result.stdout.splitlines() if line.startswith("0x")]
+    has_symbol = any(line.partition(": ")[2].split(" ", 1)[0] not in ("", "??") for line in locations)
+    if len(locations) != len(addresses) or not has_symbol:
+        raise ValueError("no backtrace symbols found in the supplied kernel ELF")
+    return result.stdout
+
+
+def diagnose_dump(source, kernel):
+    with source.open("rb") as disk:
+        machine, _, _, diagnostic = dump_info(disk)
+    if not diagnostic:
+        raise ValueError("panic note is missing")
+    symbols = symbolize_backtrace(diagnostic, machine, kernel) if kernel else None
+    print(diagnostic.decode("utf-8", errors="replace").rstrip())
+    if symbols:
+        print(symbols, end="")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="operation", required=True)
@@ -129,14 +167,19 @@ def main():
     extract = sub.add_parser("extract")
     extract.add_argument("image", type=Path)
     extract.add_argument("core", type=Path)
+    diagnose = sub.add_parser("diagnose", help="show the panic note and optionally resolve its backtrace")
+    diagnose.add_argument("image", type=Path)
+    diagnose.add_argument("--kernel", type=Path, help="kernel ELF with symbols from the captured boot")
     args = parser.parse_args()
     try:
         if args.operation == "create":
             create_image(args.image, args.kind, args.size_mib << 20)
         elif args.operation == "data":
             create_data_image(args.image, args.format, args.size_mib << 20)
-        else:
+        elif args.operation == "extract":
             extract_dump(args.image, args.core)
+        else:
+            diagnose_dump(args.image, args.kernel)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
 

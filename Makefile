@@ -119,7 +119,7 @@ ofboot-smoke: ofboot
 boot-smoke: ofboot-smoke
 run run-console run-serial: ofboot
 	$(validate-memory)
-	$(PPC32_QEMU) $(QEMU_STORAGE) -serial $(if $(filter run-serial,$@),file:"$(BUILD_DIR)/serial.log",stdio)
+	$(PPC32_QEMU) $(QEMU_STORAGE) $(QEMU_EXTRA_NETWORK) $(QEMU_ENTROPY) -serial $(if $(filter run-serial,$@),file:"$(BUILD_DIR)/serial.log",stdio)
 else
 ofboot-smoke: ofboot
 	$(run-of-smoke)
@@ -184,13 +184,16 @@ QEMU_MIPS_ACCEL ?= -accel tcg,thread=multi
 QEMU_MACHINE_mips64el = $(QEMU_MIPS_ACCEL) -M loongson3-virt -cpu Loongson-3A4000 -smp $(SMP) -device virtio-keyboard-pci
 QEMU_NIC_mips64el = virtio-net-pci,romfile=
 QEMU_NIC ?= $(or $(QEMU_NIC_$(BOOT_ARCH)),e1000)
+# Regular boots provide kernel entropy even on virtual CPUs without a hardware RNG.
+QEMU_RNG ?= $(if $(findstring virtio-rng,$(QEMU_EXTRA_NETWORK)),,-object rng-random,id=plan9rng,filename=/dev/urandom -device virtio-rng-pci,rng=plan9rng,disable-legacy=on)
+run run-console run-serial: QEMU_ENTROPY = $(QEMU_RNG)
 QEMU_BOOT = $(if $(filter mips64el,$(ARCH)),$(QEMU_MIPS_BOOT),-cdrom "$(ISO_FILE)")
 QEMU_MIPS_BOOT = -drive if=none,id=esp,format=raw,snapshot=on,file="$(BUILD_DIR)/esp.img" \
 	-device virtio-blk-pci,drive=esp,bootindex=0
 QEMU_SYSTEM = qemu-system-$(if $(filter x86-compat,$(BOOT_ARCH)),x86_64,$(if $(filter x86 x86-probe,$(BOOT_ARCH)),i386,$(BOOT_ARCH)))
 QEMU_CMD = $(QEMU_SYSTEM) $(QEMU_MACHINE_$(BOOT_ARCH)) -m $(MEM) $(UEFI_ARGS) $(QEMU_STORAGE) \
 	-netdev user,id=net0$(QEMU_NET_OPTIONS) -device $(QEMU_NIC),netdev=net0 $(QEMU_EXTRA_NETWORK) \
-	$(QEMU_BOOT) -monitor none
+	$(QEMU_ENTROPY) $(QEMU_BOOT) -monitor none
 
 define validate-memory
 	@case "$(MEM)" in ''|*[!0-9]*) echo "MEM must be an integer in MiB." >&2; exit 1;; esac; \
@@ -347,7 +350,13 @@ endif
 plumb-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" $(if $(RUST_PLUMBER),--rust-plumber "$(RUST_PLUMBER)",--plumber "$(PLAN9PORT)") "$(ARCH)" "$(BUILD_DIR)/plumb-serial.log" --
 plumb-smoke: QEMU_OUTPUT = -display none -serial stdio
 NET_SMOKE_FLAG = $(if $(filter 1,$(NET_RECOVERY)),--network-recovery,--network)
-ifneq ($(filter $(ARCH),sparc64 power64),)
+ifeq ($(ARCH),ppc32)
+PPC32_QEMU_NIC = -netdev user,id=net0 -device e1000,mac=52:54:00:12:34:56,netdev=net0
+net-smoke: ofboot
+	$(validate-memory)
+	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --open-firmware $(NET_SMOKE_FLAG) \
+		"$(ARCH)" "$(BUILD_DIR)/net-serial.log" -- $(PPC32_QEMU) -serial stdio $(PPC32_QEMU_NIC)
+else ifneq ($(filter $(ARCH),sparc64 power64),)
 net-smoke: OF_SMOKE_FLAGS = $(NET_SMOKE_FLAG)
 net-smoke: OF_SMOKE_LOG = net-serial.log
 aan-smoke: OF_SMOKE_FLAGS = $(AAN_SMOKE_FLAGS)
@@ -404,7 +413,14 @@ run-native-abi: QEMU_OUTPUT = -display none -serial stdio
 .PHONY: run-native-abi
 endif
 NATIVE_9P_SMOKE_FLAGS = --plan9port "$(PLAN9PORT)" $(if $(PLAN9_TICKET_PORT),--ticket-port "$(PLAN9_TICKET_PORT)") $(if $(PLAN9_TICKET_PROTOCOL),--ticket-protocol "$(PLAN9_TICKET_PROTOCOL)") $(if $(RUST_VENTI),--rust-venti "$(RUST_VENTI)") $(if $(RUST_FOSSIL),--rust-fossil "$(RUST_FOSSIL)") $(if $(RUST_FACTOTUM),--rust-factotum "$(RUST_FACTOTUM)") $(if $(RUST_FACTOTUM_SERVER),--rust-factotum-server "$(RUST_FACTOTUM_SERVER)")
-ifneq ($(filter $(ARCH),sparc64 power64),)
+NATIVE_9P_SMOKE_FLAGS += $(if $(filter 1,$(PLAN9_TICKET_ROLES)),--ticket-roles)
+ifeq ($(ARCH),ppc32)
+native-9p-smoke: ofboot
+	$(validate-memory)
+	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --open-firmware $(NATIVE_9P_SMOKE_FLAGS) \
+		"$(ARCH)" "$(BUILD_DIR)/native-9p-serial.log" -- $(PPC32_QEMU) -serial stdio $(PPC32_QEMU_NIC) \
+		-object rng-random,id=p9rng,filename=/dev/urandom -device virtio-rng-pci,rng=p9rng,disable-legacy=on
+else ifneq ($(filter $(ARCH),sparc64 power64),)
 native-9p-smoke: OF_SMOKE_FLAGS = $(NATIVE_9P_SMOKE_FLAGS)
 native-9p-smoke: OF_SMOKE_LOG = native-9p-serial.log
 native-9p-smoke: OF_SEED_sparc64 =
@@ -418,6 +434,7 @@ native-9p-smoke: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" $
 endif
 rc-diff: QEMU_RUNNER = python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --rc-reference "$(RC_REFERENCE)" "$(ARCH)" "$(BUILD_DIR)/rc-diff-serial.log" --
 ROOTDISK_SMOKE_FLAGS = --rootdisk $(if $(ROOTDISK_WORKLOAD_ROUNDS),--rootdisk-workload-rounds "$(ROOTDISK_WORKLOAD_ROUNDS)")
+ROOTDISK_SMOKE_FLAGS += $(if $(ROOTDISK_WORKLOAD_SECONDS),--rootdisk-workload-seconds "$(ROOTDISK_WORKLOAD_SECONDS)")
 ifeq ($(ARCH),ppc32)
 rootdisk-smoke: ofboot
 	$(validate-memory)
@@ -537,7 +554,8 @@ panic-smoke: build-tool
 	cd "$(BUILD_DIR)" && sha256sum kernel/plan9_kernel.elf plan9.iso > panic-images.sha256
 	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --panic "$(ARCH)" "$(BUILD_DIR)/halt-serial.log" -- $(QEMU_CMD) $(QEMU_OUTPUT)
 	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --panic --cpu-service "$(ARCH)" "$(BUILD_DIR)/reboot-serial.log" -- $(QEMU_CMD) $(QEMU_OUTPUT)
-	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --dump "$(ARCH)" "$(BUILD_DIR)/dump-serial.log" -- $(QEMU_CMD) $(QEMU_OUTPUT)
+	python3 "$(PROJECT_ROOT)/scripts/boot-smoke.py" --dump --dump-kernel "$(BUILD_DIR)/kernel/plan9_kernel.elf" \
+		"$(ARCH)" "$(BUILD_DIR)/dump-serial.log" -- $(QEMU_CMD) $(QEMU_OUTPUT)
 endif
 
 ifneq ($(ARCH),ppc32)

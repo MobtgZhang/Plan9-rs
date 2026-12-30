@@ -90,13 +90,85 @@ make ARCH=riscv64 run-serial  # Serial output in build/riscv64/serial.log
 make ARCH=mips64el run-console SMP=4
 ```
 
-The run targets rebuild and boot the selected image. At the `root@plan9:/usr/root>` prompt, run `help` to list the shell built-ins and available commands.
+The run targets rebuild and boot the selected image. The console opens native `rc` at `root@plan9:~$`. Run `help` or press Tab at an empty prompt to list commands visible on the current search path. A bare `cd` returns to the account's home directory. `ls` lists the current directory's entries without a `./` prefix.
 
 For `ARCH=x86`, install the loader target with `rustup target add i686-unknown-uefi --toolchain nightly`. Make uses `curl`, `bzip2`, and `sha256sum` to fetch and verify the pinned IA32 OVMF code and variables images distributed with QEMU. Use `UEFI_FW_x86` and `UEFI_VARS_x86` to point to a local split firmware pair. The older `UEFI_FW_i386` and `UEFI_VARS_i386` names also work. The native target runs on `qemu-system-i386 -cpu qemu32`, and `$cputype` is `386`. The `x86-compat` launcher uses `qemu-system-x86_64`, requires long mode, NX, RDTSCP and 1 GiB pages, and sets `$cputype` to `amd64`.
 
 On MIPS64EL, QEMU attaches the ESP as a VirtIO block device and loads `EFI/BOOT/BOOTMIPS.EFI` through the [Loongson community UEFI firmware](https://github.com/loongson-community/firmware-nonfree/tree/main/uefi/loongson3-virt). Make downloads the pinned `bios_loongson3.bin` and verifies its SHA-256 digest. Set `UEFI_FW_mips64el=/path/to/bios_loongson3.bin` to use an existing image. The launcher defaults to four CPUs and multi-threaded TCG. Set `SMP=1` for single-CPU debugging. Use the serial menu keys `1` for Terminal, `2` for verbose Terminal, or `3` for CPU server. Both serial input and the VirtIO keyboard work at the kernel shell.
 
 The MIPS64EL kernel uses four-level software page tables to fill the CPU's TLB. Multiple CPUs run user processes in parallel and share a ticket lock for kernel entry. The hardware configuration documented here is the QEMU `loongson3-virt` machine.
+
+### Shell startup
+
+Run `bash --login` for the Bash-compatible shell, or set an account's login shell with `usermod -s /bin/bash glenda`. Bash login reads `/etc/profile`, then the regular files in `/etc/profile.d` in filename order, followed by the first readable user file among `~/.bash_profile`, `~/.bash_login`, and `~/.profile`. Interactive Bash also reads `~/.bashrc`. These files can use assignments such as `export EDITOR=ed`, `export PATH=/bin:/rc/bin:$HOME/bin`, and `unset EDITOR`. Exports are visible through `/env` and inherited by child commands. The Bash command implements a compatibility subset of shell syntax.
+
+Interactive Bash recalls single-line commands with the Up and Down keys and saves them to `~/.bash_history` on exit. A new history file uses mode `0600`. Set `HISTFILE` in `~/.bashrc` to choose a different path. Unset it or set it to an empty string to disable the history file. `HISTSIZE` and `HISTFILESIZE` both default to 500 entries. This implementation caps history at 4096 entries and 96 KiB of command text. `HISTCONTROL` accepts colon-delimited `ignorespace`, `ignoredups`, `ignoreboth`, and `erasedups`. Use `history [n]` to list entries, `history -c` to clear the in-memory list, and `history -a`, `-r`, or `-w` to append session entries, read, or replace a history file. History survives a reboot when your home directory is on persistent storage.
+
+Startup scripts can use Bash-style `if ...; then ...; elif ...; else ...; fi` with simple `test` and `[ ... ]` expressions.
+
+Native `rc` reads `/rc/lib/login` and `$home/lib/profile` at login. It uses list-valued `$path` for command lookup. The OpenRC hostname service reads `/etc/conf.d/hostname` and supplies the system name through `#ec/sysname`.
+
+### OpenRC services and power
+
+PID 1 runs the `boot` and `default` runlevels before starting the console. The native service manager runs scripts in `/etc/init.d` using `rc`. Each receives `start` or `stop` as its first argument and the corresponding `/etc/conf.d/<name>` path as its second. A script can declare hard dependencies with `# need` and ordering constraints with `# after`. A hard dependency is started automatically. An ordering constraint applies when both services are being started. Runlevel entries under `/etc/runlevels/<level>` name scripts to start.
+
+```sh
+rc-status
+rc-update show
+rc-update add sshd default
+rc-service sshd start
+rc-service sshd status
+rc-service sshd restart
+rc-service sshd stop
+rc-update del sshd default
+```
+
+`shutdown -h now` and `poweroff` stop services in reverse start order, flush the active root disk, and request power-off. Use `reboot` or `shutdown -r now` to restart. The final power operation depends on the platform firmware. Service registration, configuration and generated SSH host keys survive reboot when stored on a persistent root disk. The native manager supports these OpenRC commands and uses Plan 9 service scripts. Alpine's shell-based service scripts require porting.
+
+### Trusted randomness
+
+`/dev/random` and `/dev/urandom` are read-only Plan 9 devices backed by the same kernel ChaCha20 CSPRNG. Once seeded, both stream random bytes without waiting for an entropy quota. If no trusted source has supplied a seed, reads fail with `i/o error`. SSH host-key generation, SSH connections and password setup require a seeded generator.
+
+```sh
+cat /dev/randomstat
+/bin/aux/procsmoke random ready
+```
+
+`/dev/randomstat` reports `ready` or `unseeded` and the sources that have supplied a seed. The UEFI boot log names `EFI RNG` or `TPM2` when either is used. Supported sources are:
+
+- UEFI `EFI_RNG_PROTOCOL`, with TPM 2.0 `GetRandom` over UEFI TCG2 as a fallback. On a physical system using this fallback, enable the discrete TPM or firmware TPM in setup and boot in UEFI mode. The firmware must expose TCG2 to the loader.
+- CPU instructions on x86 (`RDSEED` or `RDRAND`) and AArch64 (`RNDRRS` or `RNDR`), when advertised by the CPU. The kernel attempts to refresh its seed from CPU or platform instructions after each MiB of output. POWER64 `pseries` can also provide `H_RANDOM`.
+- A trusted Open Firmware `/chosen/rng-seed` or a modern PCI VirtIO RNG. `make run`, `make run-console` and `make run-serial` attach a host-backed VirtIO RNG by default on the QEMU launchers. Pass `QEMU_RNG=` to disable it for testing.
+
+Firmware and VirtIO seed collection happens during boot. For an unseeded machine, check the CPU features and firmware setup, then reboot with a supported source. Timing, device identifiers and fixed boot seeds do not qualify as trusted entropy.
+
+### SSH
+
+Run `ipconfig dhcp` in the guest if its interface needs an address. When you connect to a new server from the local console, SSH displays its SHA256 host-key fingerprint before authentication. Compare it with the fingerprint obtained from the server administrator over a trusted channel, then enter `yes` or the full fingerprint. SSH saves the verified key to `~/.ssh/known_hosts` and continues with authentication. Changed and revoked host keys are rejected. For planned server key rotation, verify the replacement with the administrator before updating the entry.
+
+Connect with `ssh user@host`, or run one command with `ssh ssh://user@host:2222 'uname -a'`. The client reads `~/.ssh/config` and `/etc/ssh/ssh_config`, in that order, with command-line options taking precedence. `-F` selects an alternate config file. Supported directives include `Host`, `HostName`, `User`, `Port`, `IdentityFile`, `UserKnownHostsFile`, `BatchMode`, `PasswordAuthentication`, `PubkeyAuthentication` and `StrictHostKeyChecking`. The default `StrictHostKeyChecking ask` prompts only on the local console outside batch mode. Set `StrictHostKeyChecking yes` to require a preinstalled key. To provision a verified key, add `host ssh-ed25519 <key>` to the trust file, using `[host]:port` for a non-default port. The client also reads existing OpenSSH hashed hostnames.
+
+The client tries an unencrypted Ed25519 OpenSSH identity from `~/.ssh/id_ed25519` or the path given by `-i`. If key authentication cannot complete and the server accepts SSH password authentication, the client can prompt on the local console with echo disabled. Use `-o 'BatchMode=yes'` for unattended connections. Redirected input is reserved for the remote command.
+
+Run `sshd -K` in the guest to create or display its public host key, add that key to the client's trusted host list, and start the service with `rc-service sshd start`. `/etc/ssh/sshd_config` accepts a single `ListenAddress`, `Port`, `HostKey`, `PasswordAuthentication`, `PubkeyAuthentication` and `PermitRootLogin no`. A configured `HostKey` points to an unencrypted Ed25519 OpenSSH private key. For the default public-key authentication, install the client's public key in `/etc/ssh/authorized_keys/glenda`. To also accept passwords, run `passwd glenda`, set `PasswordAuthentication yes` in `/etc/ssh/sshd_config`, and run `rc-service sshd restart`. Inbound login uses the authenticated non-root account's home directory and shell.
+
+For local QEMU testing, add a loopback port forward.
+
+```bash
+make ARCH=x86_64 run-console \
+    QEMU_NET_OPTIONS=,hostfwd=tcp:127.0.0.1:2222-:22
+ssh -p 2222 glenda@127.0.0.1
+```
+
+SSH supports interactive shell sessions, remote commands, stdin, stderr and exit status. The client uses the Plan 9 console dimensions and defaults to `TERM=xterm-256color` on the framebuffer console. Set `TERM` in the local shell to select a terminfo entry explicitly. On a serial-only system with no `TERM` set, the client uses `vt100` and an 80-by-24 grid.
+
+The framebuffer console renders ANSI 16-color, indexed 256-color and 24-bit RGB text and backgrounds. It supports cursor visibility, alternate-screen restore, scroll regions, DEC line drawing and application cursor keys for full-screen programs such as those using curses. Applications that check `COLORTERM` before emitting RGB can set `COLORTERM=truecolor` in the remote shell.
+
+Incoming interactive sessions use pipes and offer limited terminal control. The image ships `scp`, `sftp`, `ssh-keygen`, `ssh-copy-id`, `ssh-agent` and `ssh-add` under `/usr/bin`, and `sshd` under `/usr/sbin`. The server provides an SFTP v3 subsystem at `/usr/libexec/sftp-server`.
+
+The native client and server use Sunset over Plan 9's `/net`. The Cargo dependency is pinned to `bf8dd1f0691a7ad489532121f7dec6150a1313ef` under the 0BSD license. [Sunset source](https://github.com/mkj/sunset/tree/bf8dd1f0691a7ad489532121f7dec6150a1313ef) · [License](https://github.com/mkj/sunset/blob/bf8dd1f0691a7ad489532121f7dec6150a1313ef/LICENSE)
+
+The client adapts the destination parsing and connection options from the `openssh-rust/openssh` 0.11.6 session builder under MIT or Apache-2.0. The native transport uses Sunset. The upstream Tokio client API and ControlMaster socket are outside the current port. [Source and licenses](source/crates/cmd/src/bin/ssh/openssh/SOURCE.md)
 
 ### IA32 boot probe and Open Firmware tests
 
@@ -135,11 +207,12 @@ make ARCH=sparc64 memory-matrix
 
 The SPARC64 8 GiB test builds a pinned OpenBIOS image with a larger memory-management arena. Building it requires `curl`, `patch`, `gcc-sparc64-linux-gnu`, `fcode-utils` and `xsltproc` on Debian or Ubuntu. The image is cached at `build/firmware/openbios-sparc64.elf`. Use `OF_BIOS_sparc64=/path/to/openbios-sparc64.elf` to select an existing image. [Firmware build script](scripts/build-sparc64-firmware.sh)
 
-`FRAME_PRESSURE=1 memory-smoke` runs on the seven 64-bit ports and the IA32-to-AMD64 compatibility entry at 512 MiB, and on PPC32 at 256 MiB. It fills the page-frame pool through an anonymous segment and checks `fork` and `exec` failure at exhaustion. A 9P test peer also tries to fault in its attach buffer and reports the resulting allocation failure. The test checks that the failed attach preserves the local mountpoint and releases its transport. It then returns 4 MiB of frames to exercise a successful `exportfs` attach, read and unmount. A second run checks that process exit restores the same allocation capacity. The smoke test writes a separate pressure serial log.
+`FRAME_PRESSURE=1 memory-smoke` runs on the seven 64-bit ports, native IA32 and the IA32-to-AMD64 compatibility entry at 512 MiB, and on PPC32 at 256 MiB. It fills the page-frame pool through an anonymous segment and checks `fork` and `exec` failure at exhaustion. A 9P test peer also tries to fault in its attach buffer and reports the resulting allocation failure. The test checks that the failed attach preserves the local mountpoint and releases its transport. It then returns 4 MiB of frames to exercise a successful `exportfs` attach, read and unmount. A second run checks that process exit restores the same allocation capacity. The smoke test writes a separate pressure serial log.
 
 ```bash
 make ARCH=x86_64 MEM=512 FRAME_PRESSURE=1 memory-smoke
 make ARCH=aarch64 MEM=512 FRAME_PRESSURE=1 memory-smoke
+make ARCH=x86 MEM=512 FRAME_PRESSURE=1 memory-smoke
 make ARCH=ppc32 MEM=256 FRAME_PRESSURE=1 memory-smoke
 ```
 
@@ -213,7 +286,7 @@ unmount /tmp/fat
 
 The FAT32 driver supports byte-offset writes, grow and truncate, directory creation and deletion, same-directory rename via `wstat`, and case-insensitive lookup by long name or 8.3 alias. `mv old-path new-path` can move files and directories between directories on the same writable volume. It keeps open handles valid and requires the destination name to be free. A directory cannot be moved inside itself. Each successful mutation flushes the volume. A writable attachment reserves the unit against raw writes for the current boot. After a write error or interrupted commit, stop the guest and check the volume on the host with `fsck.fat` before mounting it writable again.
 
-Existing 8.3 names use OEM code page 437 by default. UID 0 can choose `cp437`, `cp850`, `cp852`, or `cp866` on the first access to a FAT32 disk, for example `bind -c '#fsd0,rw,cp850' /tmp/fat`. Later attachments inherit the disk’s code page for that boot and reject a conflicting explicit choice. The driver preserves the on-disk short-name case flags. New names with non-ASCII characters use UTF-16 long-name entries and an ASCII 8.3 alias.
+Existing 8.3 names use OEM code page 437 by default. On the first access to a FAT32 disk, UID 0 can select CP437, CP720, CP737, CP775, CP850, CP852, CP855, CP857, CP858, CP860–CP866, CP869, CP874, CP932, CP936, CP949, or CP950. For example, `bind -c '#fsd0,rw,cp932' /tmp/fat` uses the Shift_JIS mapping. The double-byte options use the encoding_rs Shift_JIS, GBK, EUC-KR and Big5 mappings. Later attachments inherit the disk’s code page for that boot and reject a conflicting explicit choice. The driver preserves the on-disk short-name case flags. New names with non-ASCII characters use UTF-16 long-name entries and an ASCII 8.3 alias.
 
 FAT32 stores the read-only attribute. Plan9-rs projects entries as UID/GID 0 with mode `0755` or `0555`. `chmod 555` sets the attribute and `chmod 755` clears it. Compatible guest executables can run from the volume. Add `,noexec` to either view to disable execution through that attachment, for example `bind '#fsd0,noexec' /tmp/fat`. The driver stages up to 2 MiB of sectors per mutation, including allocation metadata and zero-filled gaps. Use successive writes for larger files.
 
@@ -296,7 +369,7 @@ Noninteractive `rc` executes complete commands as it reads them, preserving mult
 
 Run `make ARCH=<arch> c-sdk` to build `plan9_sys.h`, `libplan9sys.a` and the versioned ELF `libplan9sys.so.1` under `build/<arch>/c-sdk/`. The `libplan9sys.so` symlink supports link-time lookup with `-lplan9sys`. The library exports the `PLAN9_SYS_1` symbols for process IDs and basic file I/O. It uses the Plan9-rs system calls and returns negative error codes.
 
-Compile C for the chosen port's ELF calling convention. Link `libplan9sys.a` for a static freestanding executable, or link a PIE against `libplan9sys.so` with `--dynamic-linker /lib/ld-plan9.so.1 --hash-style=sysv -z now`. Keep the entry point freestanding and use the target's linker flags from the fixture build. Boot images install the shared library as `/lib/libplan9sys.so.1`. `make ARCH=<arch> mount-smoke` runs the static C probe, a PIE with a user-space test interpreter, and a C PIE that calls the installed shared library. Set `PLAN9_CLANG` to select Clang. The SPARC64 PIE fixtures also require GNU `sparc64-linux-gnu-ld`.
+Compile C for the chosen port's ELF calling convention. Link `libplan9sys.a` for a static freestanding executable, or link a PIE against `libplan9sys.so` with `--dynamic-linker /lib/ld-plan9.so.1 --hash-style=gnu -z now`. Use `--hash-style=sysv` on MIPS64EL. Keep the entry point freestanding and use the target's linker flags from the fixture build. Boot images install the shared library as `/lib/libplan9sys.so.1`. `make ARCH=<arch> mount-smoke` runs the static C probe, a PIE with a user-space test interpreter, and a C PIE that calls the installed shared library. Set `PLAN9_CLANG` to select Clang. The SPARC64 PIE fixtures also require GNU `sparc64-linux-gnu-ld`.
 
 Each QEMU CI job packages the tested SDK as `plan9-c-sdk-<arch>.tar.gz`, including the shared-library symlink. The probes and their build script give external programs a starting point for the target calling conventions. [Static C example](source/tests/elf-abi/c_probe.c) · [C PIE with a user-space interpreter](source/tests/elf-abi/interp_main.c) · [Shared-library C PIE](source/tests/elf-abi/dynamic_main.c) · [Target and linker flags](source/tests/elf-abi/build.rs)
 
@@ -306,7 +379,7 @@ All ports use the shared Plan9-rs syscall table and the target's ELF word size a
 
 For a program with `PT_INTERP`, use a NUL-terminated absolute interpreter path in the guest namespace. Both images need execute permission. Link a PIE from virtual address zero and keep its program header table in a file-backed load segment. The kernel places the PIE at the port's `USER_BASE`. The interpreter window starts 256 MiB above that base on the other eight ports. On PPC32, executable mappings for the main image fit in `0x40000000..0x48000000`, and the interpreter uses `0x48000000..0x50000000`. Non-executable mappings start at `0x50000000` for the main image and `0x58000000` for the interpreter, below the user stack. An `ET_DYN` interpreter receives the start of its executable window as its load bias. An `ET_EXEC` interpreter uses fixed addresses. The native-width initial stack supplies `argc`, `argv`, `envp`, `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ`, `AT_BASE`, and `AT_ENTRY`. Execution begins at the interpreter's entry point. [Address windows](source/crates/kernel/src/userelf.rs) · [Execution and stack setup](source/crates/kernel/src/syscall.rs)
 
-The reserved `PT_INTERP` value `/lib/ld-plan9.so.1` selects the kernel's eager linker. It resolves `DT_NEEDED` under `/lib` in the caller's namespace, checks each library's `DT_SONAME`, and resolves versioned ELF symbols before entering the main program. It accepts up to four shared objects of at most 8 MiB each, subject to the per-process segment limit. The SDK ABI uses SysV symbol hashes and a port-specific set of data, relative, and GOT relocations. Lazy binding, `dlopen`, TLS, library constructors, IFUNC, GNU-hash-only images, and full RELRO are outside this ABI subset. For other interpreter paths the user-space interpreter supplies relocation and dependency semantics. [ELF linker](source/crates/elf-abi/src/dynamic.rs) · [Native Plan 9 executables](#native-plan-9-executables)
+The reserved `PT_INTERP` value `/lib/ld-plan9.so.1` selects the kernel's eager linker. It resolves `DT_NEEDED` under `/lib` in the caller's namespace, checks each library's `DT_SONAME`, and resolves versioned ELF symbols before entering the main program. It accepts up to four shared objects of at most 8 MiB each, subject to the per-process segment limit. The linker accepts SysV and GNU symbol hash tables and applies a port-specific set of data, relative, and GOT relocations. It enforces `PT_GNU_RELRO` on complete pages when it publishes the relocated image. Lazy binding, `dlopen`, TLS, library constructors and IFUNC remain outside this ABI subset. For other interpreter paths the user-space interpreter supplies relocation and dependency semantics. [ELF linker](source/crates/elf-abi/src/dynamic.rs) · [Native Plan 9 executables](#native-plan-9-executables)
 
 ### 9P compatibility
 
@@ -354,7 +427,9 @@ Put the authsrv key file in a separate server-owned `0700` directory, and give t
 - To require 9P authentication for writes, run `target/debug/rust-fossil IMAGE serve-write-auth 127.0.0.1:5640 FACTOTUM_SOCKET WRITER`. Point `FACTOTUM_SOCKET` at a private `rust-factotum --server` endpoint configured with an authsrv and a server key. The listener is loopback-only. It grants owner access to the one authenticated `WRITER` identity and binds each authentication fid to its connection and attach name. A native 9front client with the writer's factotum key can attach with `mount -ck 'user=WRITER' CONNECTION /n/fossil`, where `CONNECTION` is a bidirectional file descriptor such as a connection posted under `/srv`. The authenticated listener provides the same image transactions as the local service. Use `--fossil-write target/debug/rust-fossil target/debug/rust-factotum` with `native-password-smoke.py` to exercise the endpoint.
 - For multiple authenticated users, run `target/debug/rust-fossil IMAGE serve-write-auth 127.0.0.1:5640 FACTOTUM_SOCKET --users FILE`. Use the Fossil users format `id:name:leader:member1,member2`, with one row per user or group. The service loads the file at startup. Use existing on-disk IDs when granting access to an existing image. For example, `adm:alice:alice:bob` maps the formatter's `adm` to the login `alice` and puts `bob` in its group. Add a row such as `bob:bob::` for `bob`. A `write` entry restricts mutations to its members. A `noworld` entry restricts its members' use of other permission bits except for directory traversal. Files created through 9P inherit their parent's group and record the authenticated file owner and last modifier. To provision a group-writable directory on a freshly formatted image, attach as the mapped `adm` user, create the directory, then run `chmod 775` on it. The directory's group governs who can create and remove entries there.
 - Set `PLAN9_TICKET_PORT` to exercise an independent ticket server. Use `authsrv server 127.0.0.1:PORT KEYFILE` with a private key file containing a p9sk1 key for each of `root` and `fossilhost`. `authsrv key` derives each key from a password read on standard input. On a disposable Bell Labs Plan 9 VM, the equivalent setup uses `auth/keyfs -p`, `auth/changeuser -p` and `aux/listen1 -t tcp!*!567 /bin/auth/authsrv -d` with a loopback-only port forward. Provide the two distinct test passwords through `PLAN9_TEST_CLIENT_PASSWORD` and `PLAN9_TEST_SERVER_PASSWORD`. The test first requires the offline mount to fail, then verifies that the independent server returns tickets for the expected identities and reads back a file through the authenticated mount.
-- `make ARCH=<arch> panic-smoke` checks trap diagnostics, backtraces, halt, CPU-server reboot, the physical-memory ELF and dump preservation on all nine ports. PPC32 uses the VIA PMU for reboot and writes a big-endian ELF32 core to Mac I/O ATA. The test directory retains the matching kernel ELF and `panic-images.sha256`. `boot-smoke` induces a real user-mode page fault and checks the retained process, note, register state and `ctl kill` cleanup.
+- Add `PLAN9_TICKET_ROLES=1` to `make ARCH=<arch> PLAN9PORT=/path/to/plan9port PLAN9_TICKET_PORT=<port> native-9p-smoke` to check three guest identities against plan9port Fossil with permissions enforced. Add `glenda` and `backup` to the private authsrv key file and provide their disposable passwords through `PLAN9_TEST_GLENDA_PASSWORD` and `PLAN9_TEST_BACKUP_PASSWORD`. Glenda can read the public fixture and cannot read the private or group fixtures, write to the public fixture, or create files. Backup can read and update the group fixture. Each identity mounts its own factotum in a separate guest namespace.
+- To run the same role test against Rust Fossil, build `authsrv` and `rust-factotum` with `cargo build --locked -p plan9-userspace --bin authsrv --bin rust-factotum` and build `rust-fossil` as above. Append each account's `authsrv key dp9ik` output as the third field of its private key-file row. Add `PLAN9_TICKET_PROTOCOL=dp9ik RUST_FOSSIL=target/debug/rust-fossil RUST_FACTOTUM=target/debug/rust-factotum RUST_FACTOTUM_SERVER=target/debug/rust-factotum` to the role test. The harness stops the Rust Fossil server and reads the group update directly from the image. The role tests require guest networking.
+- `make ARCH=<arch> panic-smoke` checks trap diagnostics, halt, CPU-server reboot, physical-memory ELF dumps, dump preservation and backtrace symbolization on all ten QEMU boot entries. Use `ADDR2LINE=sparc64-linux-gnu-addr2line` for SPARC64 if the host tool does not support its kernel ELF. PPC32 uses the VIA PMU for reboot and writes a big-endian ELF32 core to Mac I/O ATA. The test directory retains the matching kernel ELF and `panic-images.sha256`. `boot-smoke` induces a real user-mode page fault and checks the retained process, note, register state and `ctl kill` cleanup.
 - `make ARCH=<arch> init-recovery-smoke` terminates PID 1 twice and checks retired handles, login handoff, and environment isolation. It also restarts PID 1 under real page-frame exhaustion at 512 MiB, or 256 MiB on PPC32, and checks RAMFS dependency recovery.
 - Run `cargo test --locked -p plan9-security` (also with `--features std`) for the independent library and documentation tests. The randomized 2048-bit safe-prime test is opt-in: `cargo test --release --locked -p plan9-security generates_2048_bit_safe_prime -- --ignored`. RSA private exponentiation uses fixed-width Montgomery arithmetic, randomized blinding and public-result verification; use `decrypt_fixed_width` and `sign_fixed_width`, not the legacy length-dependent encodings. These are raw primitives without OAEP/PSS. Named-curve ECDSA and ECDH use RustCrypto for P-256, P-384, P-521 and secp256k1. Legacy arbitrary-precision point arithmetic and key-generation/import paths are not covered by a constant-time guarantee. A separate side-channel audit is still required before production use.
 - `snap -o /tmp/crash.snap <pid>` captures a `Broken` or debugger-stopped process. The Plan 9 container holds status, segments, registers, the executable and readable process memory. Keep the target stopped until capture completes. Named output requires a new path and uses mode `0600`. Omit `-o` to write to stdout. The `/proc` register layouts are architecture-specific. `kregs` exposes diagnostic PC and SP.
@@ -394,6 +469,14 @@ For PPC32, attach the images as Mac I/O ATA disks with `make ARCH=ppc32 run-cons
 The root runs in RAM. To make its current contents durable, write `rootsync` to the root disk's `/dev/sd/sdN/ctl` as root. Success means the device has confirmed persistence of both the payload and its checkpoint header. Boot selects the newest valid generation and can fall back to the previous checkpoint. When no checkpoint can be recovered, the system loads the boot archive. In that case `rootsync` can initialize a single marked disk whose slot headers and first payload blocks are all zero. Multiple marked disks, damaged checkpoints without a valid fallback, or unreadable slot headers can disable `rootsync` to preserve the disks for recovery. `make ARCH=<arch> rootdisk-smoke` checks checkpoint persistence after forced QEMU termination, corrupt-checkpoint fallback and ambiguous-disk rejection. It exercises 512-byte and 4 KiB NVMe devices and the 512-byte Sabre and Mac I/O ATA backends. `make ARCH=x86_64 ahci-smoke` exercises three temporary SATA disks on two virtual AHCI controllers, checking independently persisted writes, non-aligned byte access, and partition boundaries. These tests use disposable QEMU disk images.
 
 The kernel arms a blank dump disk at boot when capacity suffices. A kernel panic saves firmware-described RAM as physical-address ELF load segments before halt or reboot. A `Plan9rs` ELF note records the panic diagnostic and backtrace. Use `python3 scripts/disk_image.py extract dump.img panic.core` on the host after stopping QEMU. A completed dump is preserved across reboots. Use a fresh dump image for the next capture. The core includes guest memory contents and should be handled as sensitive data.
+
+To read the panic note and resolve its backtrace, keep the exact kernel ELF from the captured boot and run:
+
+```sh
+python3 scripts/disk_image.py diagnose dump.img --kernel build/x86_64/kernel/plan9_kernel.elf
+```
+
+The tool uses GNU `addr2line`. Set `ADDR2LINE` to a cross-toolchain executable if needed. Omit `--kernel` to display the original note alone. For a `panic-smoke` image, the matching kernel and image hashes are in that test's build directory.
 
 ### Plumber
 
@@ -436,6 +519,8 @@ Run `make ARCH=<arch> net-smoke QEMU_NIC=e1000e` for the 82574L or use `QEMU_NIC
 `net-smoke` prints p50, p95 and p99 ICMP round-trip times from 100 probes to the QEMU user-network gateway. It also reports throughput for a 2 MiB TCP transfer from the host to `netcat | wc -c` in the guest and checks the received byte count.
 
 Run `make ARCH=<arch> NET_RECOVERY=1 net-smoke` to exercise QEMU link loss and recovery during a slow TCP transfer. The test also cancels an independent UDP wait with a Note and verifies that socket capacity is reclaimed.
+
+On PPC32, `make ARCH=ppc32 MEM=256 net-smoke` uses an E1000 on the UniNorth root PCI bus of QEMU `mac99`. OpenBIOS hands the PCI register range and memory window to the kernel. The same setup supports `NET_RECOVERY=1` and `native-9p-smoke`. Network hardware on the Mac mini G4 A1103 remains unverified.
 
 Packet filters, RUDP and GRE currently support IPv4. IPv6 uses automatic Neighbor Discovery. Physical NICs, additional `ipifc` media, IKE, additional ESP transforms and the full Plan 9 NDB/DNS service suite are outside the tested implementation.
 

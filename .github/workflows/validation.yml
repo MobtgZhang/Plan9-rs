@@ -81,12 +81,22 @@ jobs:
           PLAN9_CHECKS: ${{ matrix.checks }}
         run: |
           for check in $PLAN9_CHECKS; do
+            set --
             case "$check:$PLAN9_ARCH" in
               kernel-test:x86) memory=256 ;;
               init-recovery-smoke:x86) memory=128 ;;
+              filesystem-smoke:mips64el|panic-smoke:mips64el)
+                memory=512
+                # Four CPUs are exercised in the dedicated SMP step.
+                set -- SMP=1 "QEMU_MIPS_ACCEL=-accel tcg,thread=single"
+                ;;
+              panic-smoke:sparc64)
+                memory=512
+                set -- ADDR2LINE=sparc64-linux-gnu-addr2line
+                ;;
               *) memory=512 ;;
             esac
-            make ARCH="$PLAN9_ARCH" MEM="$memory" "$check"
+            make ARCH="$PLAN9_ARCH" MEM="$memory" "$@" "$check"
             if [ "$check" = ofboot-smoke ]; then
               cp "build/$PLAN9_ARCH/ofboot-serial.log" "build/$PLAN9_ARCH/ofboot-baseline.log"
             fi
@@ -107,7 +117,6 @@ jobs:
           grep -F "$PLAN9_ARCH requires at least 512 MiB of RAM." "build/$PLAN9_ARCH/memory-511.log"
           make -o "$image" ARCH="$PLAN9_ARCH" memory-matrix
       - name: Check fork, exec, 9P and exit under frame pressure
-        if: matrix.arch != 'x86'
         env:
           PLAN9_ARCH: ${{ matrix.arch }}
         run: |
@@ -116,7 +125,7 @@ jobs:
             *) image=iso ;;
           esac
           make -o "$image" ARCH="$PLAN9_ARCH" MEM=512 FRAME_PRESSURE=1 memory-smoke
-      - name: Check AMD64 memory through IA32 UEFI
+      - name: Check AMD64 through IA32 UEFI
         if: matrix.arch == 'x86_64'
         run: |
           mkdir -p build/x86-compat
@@ -129,7 +138,9 @@ jobs:
           make -o iso ARCH=x86-compat MEM=512 FRAME_PRESSURE=1 memory-smoke
           make -o iso ARCH=x86-compat MEM=512 init-recovery-smoke
           make -o iso ARCH=x86-compat MEM=512 mount-smoke
+          make -o iso ARCH=x86-compat MEM=512 filesystem-smoke
           make ARCH=x86-compat MEM=512 kernel-test
+          make ARCH=x86-compat MEM=512 panic-smoke
       - name: Package the C system SDK
         env:
           PLAN9_ARCH: ${{ matrix.arch }}
@@ -196,6 +207,9 @@ jobs:
             build/${{ matrix.arch }}/panic-smoke/kernel/plan9_kernel.elf
             build/x86-compat/*.log
             build/x86-compat/kernel-test/serial.log
+            build/x86-compat/panic-smoke/*.log
+            build/x86-compat/panic-smoke/panic-images.sha256
+            build/x86-compat/panic-smoke/kernel/plan9_kernel.elf
 
   ppc32:
     name: QEMU PPC32 Mac mini G4
@@ -237,6 +251,10 @@ jobs:
         run: make -o ofboot ARCH=ppc32 MEM=512 rootdisk-smoke
       - name: Check whole-volume filesystem images on Mac I/O ATA
         run: make -o ofboot ARCH=ppc32 MEM=512 filesystem-smoke
+      - name: Test PPC32 Ethernet and link recovery
+        run: |
+          make -o ofboot ARCH=ppc32 MEM=512 net-smoke
+          make -o ofboot ARCH=ppc32 MEM=512 NET_RECOVERY=1 net-smoke
       - name: Check panic, halt, PMU restart, and dump preservation
         run: make ARCH=ppc32 MEM=512 panic-smoke
       - name: Package the PPC32 C system SDK
