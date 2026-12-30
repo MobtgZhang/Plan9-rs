@@ -216,7 +216,32 @@ make ARCH=x86 MEM=512 FRAME_PRESSURE=1 memory-smoke
 make ARCH=ppc32 MEM=256 FRAME_PRESSURE=1 memory-smoke
 ```
 
-`/dev/smpstat` reports `ready_dispatches`, cumulative `ready_wait_ms` and `ready_max_wait_ms` since boot. The wait runs from a user process becoming runnable until the kernel dispatches it, including waits for EDF eligibility. Measurements use the port's millisecond clock. AMD64, AArch64 and MIPS64EL also report kernel-lock contention and can run `make ARCH=<arch> MEM=512 SMP=4 STRESS_SECONDS=60 smp-stress`.
+`/dev/smpstat` reports `ready_dispatches`, cumulative `ready_wait_ms` and `ready_max_wait_ms` since boot. The wait runs from a user process becoming runnable until the kernel dispatches it, including waits for EDF eligibility. Measurements use the port's millisecond clock. Native IA32, AMD64, AArch64, MIPS64EL, RISC-V64, LoongArch64 and POWER64 also report kernel-lock contention and can run `make ARCH=<arch> MEM=512 SMP=4 STRESS_SECONDS=60 smp-stress`.
+
+RISC-V64 and LoongArch64 support up to 16 CPUs on QEMU `virt`. RISC-V64 starts secondary harts through OpenSBI HSM. LoongArch64 starts them through the EDK2 mailbox and IPI handoff. POWER64 starts secondary CPUs through RTAS on QEMU `pseries`. The stress target checks CPU affinity, remote process control, shared-page invalidation and threads on every secondary CPU. `/dev/smpstat` reports the CPU serving the read, the online CPU count and the port's TLB invalidation statistics. Set `SMP` to select the CPU count on SMP-capable launch targets.
+
+PPC32 starts secondary e500 cores through the Freescale ePAPR spin table. Use `make ARCH=ppc32 MEM=256 SMP=4 smp-stress` on QEMU `ppce500` and `make ARCH=ppc32 MEM=256 SMP=4 booke-swap-smoke` for paging. `mac99` runs on one CPU.
+
+SPARC64 `sun4u` runs on one CPU. The T1 port starts additional sun4v CPUs through OpenBoot. The smoke check needs a sun4v simulator with multi-CPU `niagara` support, its matching firmware directory and the `sparc64-linux-gnu` binutils.
+
+```bash
+make ARCH=sparc64 SMP=4 t1-smoke T1_SIMULATOR=/path/to/qemu-system-sparc64 T1_FIRMWARE=/path/to/hwconf
+```
+
+### Virtual memory and paging disks
+
+Ordinary `fork` shares resident private pages and copies them on the first write. It still allocates page tables and mapping metadata. SPARC64 copies register-window stack pages at fork and keeps them resident. ELF `brk(0)` returns the current break. Growing the break makes zero-filled anonymous pages available on demand. Shrinking it unmaps discarded whole pages and releases their frames or swap slots.
+
+ELF `segattach` accepts `fd = -1` for anonymous segments. A readable descriptor for a regular file on the RAM root or local disk filesystem maps the file from offset zero. Data and BSS attachments are private and read as zero beyond EOF. Shared attachments share cached pages across aliases. A read-write descriptor enables shared writes on the RAM root and writable FAT32. Writeback covers bytes within the existing file length. Use `segflush` to write pending shared changes explicitly. On the RAM root and FAT32, existing mappings keep a file alive after unlink, including pages that have yet to fault in.
+
+Create a dedicated paging disk and attach it before boot. The kernel reserves the whole disk using its `PLAN9SWAP1` header. The scheduler checks for low free-frame counts at safe points, and the fault handler can reclaim a page and retry a failed allocation. Paging disk I/O is synchronous. The following commands attach a paging disk on AMD64.
+
+```bash
+python3 scripts/disk_image.py create swap swap.img 512
+make ARCH=x86_64 run-console SMP=4 QEMU_STORAGE='-drive if=none,id=swap,file=swap.img,format=raw -device nvme,drive=swap,serial=plan9-swap'
+```
+
+`make ARCH=<arch> swap-smoke` provisions a disposable paging disk and exercises eviction, page-in, slot reuse, COW, ELF heap resizing, file mappings and threads. Use `MEM=256` for the PPC32 Mac mini G4 test.
 
 ### Login environment
 
@@ -286,7 +311,7 @@ unmount /tmp/fat
 
 The FAT32 driver supports byte-offset writes, grow and truncate, directory creation and deletion, same-directory rename via `wstat`, and case-insensitive lookup by long name or 8.3 alias. `mv old-path new-path` can move files and directories between directories on the same writable volume. It keeps open handles valid and requires the destination name to be free. A directory cannot be moved inside itself. Each successful mutation flushes the volume. A writable attachment reserves the unit against raw writes for the current boot. After a write error or interrupted commit, stop the guest and check the volume on the host with `fsck.fat` before mounting it writable again.
 
-Existing 8.3 names use OEM code page 437 by default. On the first access to a FAT32 disk, UID 0 can select CP437, CP720, CP737, CP775, CP850, CP852, CP855, CP857, CP858, CP860–CP866, CP869, CP874, CP932, CP936, CP949, or CP950. For example, `bind -c '#fsd0,rw,cp932' /tmp/fat` uses the Shift_JIS mapping. The double-byte options use the encoding_rs Shift_JIS, GBK, EUC-KR and Big5 mappings. Later attachments inherit the disk’s code page for that boot and reject a conflicting explicit choice. The driver preserves the on-disk short-name case flags. New names with non-ASCII characters use UTF-16 long-name entries and an ASCII 8.3 alias.
+Existing 8.3 names use OEM code page 437 by default. On the first access to a FAT32 disk, UID 0 can select CP437, CP720, CP737, CP771, CP774, CP775, CP850, CP852, CP855–CP858, CP860–CP866, CP868, CP869, CP874, CP932, CP936, CP949, CP950, CP1125, or CP1133. For example, `bind -c '#fsd0,rw,cp932' /tmp/fat` uses the Shift_JIS mapping. The double-byte options use the encoding_rs Shift_JIS, GBK, EUC-KR and Big5 mappings. Later attachments inherit the disk’s code page for that boot and reject a conflicting explicit choice. The driver preserves the on-disk short-name case flags. New names with non-ASCII characters use UTF-16 long-name entries and an ASCII 8.3 alias.
 
 FAT32 stores the read-only attribute. Plan9-rs projects entries as UID/GID 0 with mode `0755` or `0555`. `chmod 555` sets the attribute and `chmod 755` clears it. Compatible guest executables can run from the volume. Add `,noexec` to either view to disable execution through that attachment, for example `bind '#fsd0,noexec' /tmp/fat`. The driver stages up to 2 MiB of sectors per mutation, including allocation metadata and zero-filled gaps. Use successive writes for larger files.
 
@@ -315,7 +340,7 @@ The serial log is written to `build/<arch>/smoke-serial.log`. The four framebuff
 
 `boot-smoke` and the SPARC64 and POWER64 `ofboot-smoke` runs exercise ELF threads, CPU affinity, debugger stop during a blocking syscall, retired `/proc` descriptors, Note groups, Channel/ALT, rendezvous, and semaphores. A child uses `rfork(RFNAMEG)` to isolate its namespace, mounts user-space `exportfs` over a pipe, binds it at a second path, and checks file creation, read/write, isolation from the parent, and teardown. [Validation matrix](reports/problems-v2.md#八架构验证)
 
-ELF threads share the process's page-table root, start on separate caller-provided stacks, and publish one consumable exit status to `threadwait`. The `/proc` `private` control applies to every member and is inherited by new threads. While a peer shares the address space, `exec`, segment mutation, and changes of credentials return `Ebusy`, and `/proc/<pid>/mem` rejects debugger writes. `rfork(RFMEM)` creates a distinct process with its own page-table root and stack and shares the designated data and segments.
+ELF threads share the process's page-table root, start on separate caller-provided stacks, and publish one consumable exit status to `threadwait`. The `/proc` `private` control applies to every member and is inherited by new threads. ELF segment changes apply to the whole address space. Detaching, freeing or shrinking a live thread stack returns `Ebusy`. While a peer shares the address space, `exec` and changes of credentials return `Ebusy`, and `/proc/<pid>/mem` rejects debugger writes. `rfork(RFMEM)` creates a distinct process with its own page-table root and stack and shares the designated data and segments.
 
 `boot-smoke` also exercises `rc` expansion, functions, here-documents, redirection, pipeline scope, exit strings and executable `#!` scripts. Its process checks cover `/proc/<pid>/ctl` debugger stops, reads of the executable image, writes to stopped processes' private text, floating-point register inheritance and isolation, `hang`, `NSAVE` and `NRSTR`, `alarm`, and note-group delivery after the group leader exits. It checks shared exit records, orphan and `RFNOWAIT` cleanup, descriptor groups, and `ORCLOSE` cleanup of `/srv`. The single-CPU EDF tests cover admission, budget exhaustion, release, deadline ordering, `extra` and `deadlinenotes` at 10 ms resolution.
 
@@ -575,7 +600,7 @@ RISC-V64 also loads the 9legacy `jc`/`jl` `Y_MAGIC` format. It uses `x8` for the
 
 LoongArch64 remains ELF-only. No native LoongArch64 ABI has been identified in the reference trees. The UEFI boot tests cover rendezvous groups, semaphore wakeups, segment attachment, fork, `RFMEM` and close-on-exec. The LoongArch64 test also checks non-executable segment faults on QEMU 11 or newer. Older QEMU releases can loop while delivering the page-not-executable exception.
 
-AMD64, AArch64 and MIPS64EL schedule user processes on secondary CPUs and invalidate changed user mappings on other CPUs before reusing frames. AArch64 supports up to eight virtual CPUs on QEMU `virt` with GICv2. The sustained SMP test checks CPU affinity, per-CPU user execution and TLB invalidation. On AArch64 it also stops, resumes and kills a CPU-bound process from another CPU. The AMD64 native ABI test covers a native child running on another CPU. Set `SMP=1` for a single-CPU run.
+Native IA32, AMD64, AArch64, MIPS64EL, RISC-V64, LoongArch64, POWER64, Freescale PPC32 and SPARC64 sun4v schedule user processes on secondary CPUs and invalidate changed user mappings on other CPUs before reusing frames. AArch64 supports up to eight virtual CPUs on QEMU `virt` with GICv2. PPC32 on `mac99` and SPARC64 on `sun4u` run ELF threads on a single CPU.
 
 The AMD64 native fixture also checks descriptor exhaustion, including local and 9P opens, atomic pipe allocation and cleanup of a failed remove-on-close create. Native `wstat` and `fwstat` reject malformed stat records before resolving the path or descriptor. Native `remove`, `wstat` and `fwstat` protect mount points from deletion and renaming while allowing those operations on ordinary children of mounted directories.
 
