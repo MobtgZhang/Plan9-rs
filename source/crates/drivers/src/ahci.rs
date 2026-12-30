@@ -5,6 +5,7 @@
 
 #![allow(dead_code)]
 
+use alloc::boxed::Box;
 use core::sync::atomic::{fence, AtomicBool, Ordering};
 
 use crate::storage::{SdError, SdResult};
@@ -986,8 +987,8 @@ pub struct AhciController {
     num_ports: u8,
     /// Number of command slots
     num_cmd_slots: u8,
-    /// Ports array
-    ports: [Option<AhciPort>; 32],
+    /// Allocate storage only for detected ports. Each port carries an IDENTIFY buffer.
+    ports: [Option<Box<AhciPort>>; 32],
     /// Version
     version: u32,
     /// Is initialized
@@ -1066,7 +1067,7 @@ impl AhciController {
     }
 
     pub fn take_port(&mut self, index: usize) -> Option<AhciPort> {
-        self.ports.get_mut(index).and_then(Option::take)
+        self.ports.get_mut(index).and_then(Option::take).map(|port| *port)
     }
 
     fn bios_handoff(&mut self) -> SdResult<()> {
@@ -1142,7 +1143,7 @@ impl AhciController {
                 
                 if dev_type != DeviceType::None {
                     port.dev_type = dev_type;
-                    self.ports[i] = Some(port);
+                    self.ports[i] = Some(Box::new(port));
                 }
             }
         }
@@ -1150,12 +1151,12 @@ impl AhciController {
     
     /// Get port by index
     pub fn get_port(&self, index: usize) -> Option<&AhciPort> {
-        self.ports.get(index).and_then(|p| p.as_ref())
+        self.ports.get(index).and_then(Option::as_deref)
     }
     
     /// Get mutable port by index
     pub fn get_port_mut(&mut self, index: usize) -> Option<&mut AhciPort> {
-        self.ports.get_mut(index).and_then(|p| p.as_mut())
+        self.ports.get_mut(index).and_then(Option::as_deref_mut)
     }
     
     /// Get number of ports
