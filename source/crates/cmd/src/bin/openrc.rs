@@ -13,6 +13,7 @@ const SCRIPTS: &str = "/etc/init.d";
 const LOCK: &[u8] = b"/srv/openrc.lock\0";
 const BOOT: &[u8] = b"/srv/openrc.boot\0";
 const ORCLOSE: u32 = 0x40;
+const TEMPORARY_FAILURE: i32 = 75;
 const HEAP_SIZE: usize = 256 * 1024;
 
 #[global_allocator]
@@ -36,6 +37,7 @@ pub extern "C" fn cmd_main(argc: u64, argv: u64) -> ! {
 
 fn run(args: &[&str]) -> Result<()> {
     let name = args.first().and_then(|path| path.rsplit('/').next()).unwrap_or("openrc");
+    let options = args.get(1..).unwrap_or_default();
     if name == "rc-status" {
         if args.len() != 1 {
             return Err("usage: rc-status".into());
@@ -49,11 +51,26 @@ fn run(args: &[&str]) -> Result<()> {
     if syscall::getuid() != 0 {
         return Err("root privileges required".into());
     }
-    let lock = syscall::create3(LOCK.as_ptr(), syscall::OWRITE | syscall::OEXCL | syscall::OCEXEC | ORCLOSE, 0o600);
-    if lock < 0 {
-        return Err("another service operation is in progress".into());
-    }
-    let result = prepare_state().and_then(|()| dispatch(name, &args[1..]));
+    let monitor = name == "openrc" && options == ["monitor"];
+    let mut retries = if monitor { 0 } else { 100 };
+    let lock = loop {
+        let fd = syscall::create3(LOCK.as_ptr(), syscall::OWRITE | syscall::OEXCL | syscall::OCEXEC | ORCLOSE, 0o600);
+        match fd {
+            0.. => break fd,
+            syscall::EEXIST if retries > 0 => {
+                retries -= 1;
+                syscall::sleep_ms(50);
+            }
+            syscall::EEXIST | syscall::ENOMEM | syscall::EAGAIN => {
+                if !monitor {
+                    syscall::write_all(2, b"openrc: service lock temporarily unavailable\n");
+                }
+                syscall::exit(TEMPORARY_FAILURE);
+            }
+            _ => return Err("cannot acquire the service lock".into()),
+        }
+    };
+    let result = prepare_state().and_then(|()| dispatch(name, options));
     syscall::close(lock);
     result
 }
@@ -62,13 +79,17 @@ fn dispatch(name: &str, args: &[&str]) -> Result<()> {
     match (name, args) {
         ("openrc", ["boot"]) => start_runlevel("boot"),
         ("openrc", [] | ["default"]) => start_runlevel("default"),
+        ("openrc", ["monitor"]) => monitor(),
         ("openrc", ["shutdown"]) => stop_all(),
         ("rc-service", [service, action @ ("start" | "stop" | "restart" | "status")]) if valid_name(service) => {
             let running = running()?;
             match *action {
                 "status" => {
-                    load(service)?;
+                    let script = load(service)?;
                     if !running.contains_key(*service) { return Err(format!("{service} is stopped")); }
+                    if script.check_status {
+                        run_script(service, "status")?;
+                    }
                     cmd::outln(&format!("{service} is started"));
                     Ok(())
                 }
@@ -112,7 +133,7 @@ fn dispatch(name: &str, args: &[&str]) -> Result<()> {
         ("rc-service", _) => Err("usage: rc-service service start|stop|restart|status".into()),
         ("rc-update", _) => Err("usage: rc-update show | rc-update add|del service [boot|default]".into()),
         ("shutdown", _) => Err("usage: shutdown [-r|-h|-p] now".into()),
-        ("openrc", _) => Err("usage: openrc [boot|default|shutdown]".into()),
+        ("openrc", _) => Err("usage: openrc [boot|default|monitor|shutdown]".into()),
         _ => Err(format!("usage: {name}")),
     }
 }
@@ -217,12 +238,17 @@ fn update(action: &str, name: &str, level: &str) -> Result<()> {
 struct Service {
     need: BTreeSet<String>,
     after: BTreeSet<String>,
+    check_status: bool,
 }
 
 fn load(name: &str) -> Result<Service> {
     let script = read(&format!("{SCRIPTS}/{name}"), 24 * 1024)?;
     let mut dependencies = Service::default();
     for line in script.lines() {
+        if line == "# check status" {
+            dependencies.check_status = true;
+            continue;
+        }
         let (names, set) = if let Some(names) = line.strip_prefix("# need ") {
             (names, &mut dependencies.need)
         } else if let Some(names) = line.strip_prefix("# after ") {
@@ -255,14 +281,45 @@ fn start_runlevel(level: &str) -> Result<()> {
     start(&names.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
+fn monitor() -> Result<()> {
+    let running = running()?;
+    let mut failure = None;
+    for name in running.keys() {
+        let result = load(name).and_then(|service| {
+            if service.check_status {
+                start(&[name])?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            failure = Some(error);
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
 fn start(names: &[&str]) -> Result<()> {
     let mut running = running()?;
+    let mut stale = BTreeMap::new();
     let mut graph = BTreeMap::new();
+    let mut visited = BTreeSet::new();
     let mut pending: Vec<_> = names.iter().map(|name| String::from(*name)).collect();
     while let Some(name) = pending.pop() {
-        if !running.contains_key(&name) && !graph.contains_key(&name) {
-            let service = load(&name)?;
-            pending.extend(service.need.iter().cloned());
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        let service = load(&name)?;
+        pending.extend(service.need.iter().cloned());
+        if service.check_status && running.contains_key(&name) {
+            match run_script_status(&name, "status")? {
+                0 => {}
+                3 => {
+                    stale.insert(name.clone(), running.remove(&name).unwrap());
+                }
+                status => return Err(format!("{name} status exited with status {status}")),
+            }
+        }
+        if !running.contains_key(&name) {
             graph.insert(name, service);
         }
     }
@@ -279,13 +336,20 @@ fn start(names: &[&str]) -> Result<()> {
         order.push(name);
     }
     let mut failure = None;
-    let mut serial = running.values().copied().max().unwrap_or(0);
+    let mut serial = running.values().chain(stale.values()).copied().max().unwrap_or(0);
     for name in order {
         let result = load(&name).and_then(|service| {
             if let Some(dep) = service.need.iter().find(|dep| !running.contains_key(*dep)) {
                 return Err(format!("{name}: required service {dep} failed"));
             }
             run_script(&name, "start")?;
+            // Keep the prior marker across a failed restart so the next
+            // monitor pass can retry. A successful restart retains its
+            // position in the shutdown order.
+            if let Some(order) = stale.remove(&name) {
+                running.insert(name, order);
+                return Ok(());
+            }
             serial += 1;
             if let Err(error) = create(&format!("{STATE}/{name}"), format!("{serial}").as_bytes()) {
                 let _ = run_script(&name, "stop");
@@ -329,6 +393,13 @@ fn stop_all() -> Result<()> {
 }
 
 fn run_script(name: &str, action: &str) -> Result<()> {
+    match run_script_status(name, action)? {
+        0 => Ok(()),
+        status => Err(format!("{name} {action} exited with status {status}")),
+    }
+}
+
+fn run_script_status(name: &str, action: &str) -> Result<i64> {
     let script = syscall::make_cstr(&format!("{SCRIPTS}/{name}"));
     let action_c = syscall::make_cstr(action);
     let rc = c"/rc/bin/rc".as_ptr().cast();
@@ -344,8 +415,7 @@ fn run_script(name: &str, action: &str) -> Result<()> {
     loop {
         match syscall::wait(pid as i32) {
             syscall::EINTR => continue,
-            0 => return Ok(()),
-            status => return Err(format!("{name} {action} exited with status {status}")),
+            status => return Ok(status),
         }
     }
 }

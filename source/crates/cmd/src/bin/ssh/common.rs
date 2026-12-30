@@ -222,9 +222,13 @@ pub fn write_all(fd: i64, mut data: &[u8]) -> Result<()> {
 }
 
 pub fn timed_read(fd: i64, data: &mut [u8], ms: u64) -> Result<Option<usize>> {
-    syscall::alarm(ms);
-    let count = syscall::read(fd, data.as_mut_ptr(), data.len());
-    syscall::alarm(0);
+    let mut count = syscall::read_timeout(fd, data, ms);
+    if count == syscall::ENOTSUP {
+        // Console and regular files still use the traditional alarm path.
+        syscall::alarm(ms);
+        count = syscall::read(fd, data.as_mut_ptr(), data.len());
+        syscall::alarm(0);
+    }
     match count {
         syscall::EINTR | syscall::EAGAIN => Ok(None),
         count if count >= 0 => Ok(Some(count as usize)),
@@ -233,9 +237,12 @@ pub fn timed_read(fd: i64, data: &mut [u8], ms: u64) -> Result<Option<usize>> {
 }
 
 pub fn timed_write(fd: i64, data: &[u8], ms: u64) -> Result<usize> {
-    syscall::alarm(ms);
-    let count = syscall::write(fd, data.as_ptr(), data.len());
-    syscall::alarm(0);
+    let mut count = syscall::write_timeout(fd, data, ms);
+    if count == syscall::ENOTSUP {
+        syscall::alarm(ms);
+        count = syscall::write(fd, data.as_ptr(), data.len());
+        syscall::alarm(0);
+    }
     match count {
         syscall::EINTR | syscall::EAGAIN => Ok(0),
         count if count > 0 => Ok(count as usize),

@@ -5,7 +5,13 @@
 #![no_std]
 #![no_main]
 
-use plan9_init::syscall::{exec, exit, fork, getpid, puts, sleep_ms, time, wait, write, EINTR};
+use plan9_init::syscall::{
+    close, dup2, exec, exit, fork, getpid, open, puts, sleep_ms, time, wait, wait_nonblock,
+    write, EAGAIN, EINTR, ENOMEM, OREAD,
+};
+
+const TEMPORARY_FAILURE: i32 = 75;
+const SERVICE_CHECK_MS: i64 = 10_000;
 
 fn print(s: &str) {
     let (_, buf) = cstr(s);
@@ -38,17 +44,19 @@ fn main() -> ! {
     print(p);
     print("\n");
 
+    // Service scripts run with their own console input. Reconcile the
+    // runlevels while an inherited login can still be active.
+    run_openrc("boot");
+    run_openrc("default");
+    let mut monitor = ServiceMonitor { pid: None, deadline: time(1).saturating_add(SERVICE_CHECK_MS) };
+
     // A replacement init inherits the still-running login shell. Let it
     // finish before forking another process that reads from the console.
     loop {
-        let status = wait(0);
-        if status < 0 && status != EINTR {
+        if wait_for_login(0, &mut monitor) < 0 {
             break;
         }
     }
-
-    run_openrc("boot");
-    run_openrc("default");
 
     const FIRST_RETRY_MS: u64 = 250;
     const MAX_RETRY_MS: u64 = 8_000;
@@ -71,10 +79,7 @@ fn main() -> ! {
             exit(127);
         }
         if pid > 0 {
-            let mut status = wait(pid as i32);
-            while status == EINTR {
-                status = wait(pid as i32);
-            }
+            let status = wait_for_login(pid as i32, &mut monitor);
             if status >= 0 {
                 print("[init] rc exited with status ");
                 let mut b = [0u8; 20];
@@ -86,6 +91,7 @@ fn main() -> ! {
         } else {
             print("[init] fork failed\n");
         }
+        monitor.check();
         if started >= 0 && time(1).saturating_sub(started) >= HEALTHY_RUN_MS {
             retry_ms = FIRST_RETRY_MS;
         } else {
@@ -95,28 +101,89 @@ fn main() -> ! {
     }
 }
 
+fn wait_for_login(pid: i32, monitor: &mut ServiceMonitor) -> i64 {
+    loop {
+        let status = wait_nonblock(pid);
+        if !matches!(status, EAGAIN | EINTR) {
+            return status;
+        }
+        monitor.check();
+        sleep_ms(250);
+    }
+}
+
+struct ServiceMonitor {
+    pid: Option<i32>,
+    deadline: i64,
+}
+
+impl ServiceMonitor {
+    fn check(&mut self) {
+        if let Some(pid) = self.pid {
+            if matches!(wait_nonblock(pid), EAGAIN | EINTR) {
+                return;
+            }
+            self.pid = None;
+        }
+        let now = time(1);
+        if now >= self.deadline {
+            let pid = spawn_openrc("monitor");
+            self.pid = (pid > 0).then_some(pid as i32);
+            self.deadline = now.saturating_add(SERVICE_CHECK_MS);
+        }
+    }
+}
+
 fn run_openrc(level: &str) {
+    // The previous init may have left an OpenRC child holding the service
+    // lock, and recovery may start just as memory pressure subsides.
+    for delay in [250, 500, 1000, 2000, 4000, 0] {
+        let status = run_openrc_once(level);
+        if status == 0 {
+            return;
+        }
+        if (status != i64::from(TEMPORARY_FAILURE) && !matches!(status, ENOMEM | EAGAIN)) || delay == 0 {
+            break;
+        }
+        sleep_ms(delay);
+    }
+    print("[init] openrc ");
+    print(level);
+    print(" failed\n");
+}
+
+fn run_openrc_once(level: &str) -> i64 {
+    let pid = spawn_openrc(level);
+    if pid < 0 {
+        return pid;
+    }
+    loop {
+        let status = wait(pid as i32);
+        if status != EINTR {
+            return status;
+        }
+    }
+}
+
+fn spawn_openrc(level: &str) -> i64 {
     let pid = fork();
     if pid == 0 {
+        let (_, null) = cstr("/dev/null");
+        let fd = open(null.as_ptr(), OREAD);
+        let input = if fd > 0 { dup2(fd, 0) } else { fd };
+        if fd > 0 {
+            close(fd);
+        }
+        if input < 0 {
+            exit(if matches!(input, ENOMEM | EAGAIN) { TEMPORARY_FAILURE } else { 127 });
+        }
         let (_, path) = cstr("/bin/openrc");
         let (_, level) = cstr(level);
         let argv = [path.as_ptr(), level.as_ptr(), core::ptr::null()];
-        exec(path.as_ptr(), argv.as_ptr(), 2);
-        exit(127);
+        let result = exec(path.as_ptr(), argv.as_ptr(), 2);
+        exit(if matches!(result, ENOMEM | EAGAIN) { TEMPORARY_FAILURE } else { 127 });
     }
-    let status = if pid > 0 {
-        loop {
-            let status = wait(pid as i32);
-            if status != EINTR { break status; }
-        }
-    } else {
-        pid
-    };
-    if status != 0 {
-        print("[init] openrc ");
-        print(level);
-        print(" failed\n");
-    }
+    pid
 }
 
 fn format_u64(mut v: u64, buf: &mut [u8]) -> &str {

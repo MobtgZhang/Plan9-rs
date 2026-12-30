@@ -200,10 +200,7 @@ fn supervise(
             }
             if ready && !dependencies.is_empty() {
                 loop {
-                    syscall::alarm(DEPENDENCY_POLL_MS);
-                    let status = syscall::wait(pid as i32);
-                    syscall::alarm(0);
-                    if status != syscall::EINTR {
+                    if syscall::wait_nonblock(pid as i32) != syscall::EAGAIN {
                         break;
                     }
                     if STOP.load(Ordering::Relaxed) || !same_dependencies() {
@@ -214,6 +211,7 @@ fn supervise(
                         while syscall::wait(pid as i32) == syscall::EINTR {}
                         break;
                     }
+                    syscall::sleep_ms(DEPENDENCY_POLL_MS);
                 }
             } else {
                 while syscall::wait(pid as i32) == syscall::EINTR {}

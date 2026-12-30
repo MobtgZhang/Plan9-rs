@@ -18,7 +18,8 @@ mod keys;
 use alloc::{format, string::String, vec::Vec};
 use cmd::{arg, env, network::TcpListener, passwd, syscall};
 use common::{
-    c_string, create, main, pipe, protocol, random, read_contents, read_file, secure, timed_read, timed_write, write_all, Buffer, File,
+    c_string, create, main, pipe, protocol, random, read_contents, read_optional_file,
+    secure, timed_read, timed_write, write_all, Buffer, File,
     Result, Transport,
 };
 use sunset::{
@@ -47,6 +48,9 @@ fn run(mut args: &[&str]) -> Result<i32> {
     if args == ["--stop"] {
         return stop_daemon();
     }
+    if args == ["--status"] {
+        return Ok(if daemon_running()?.is_some() { 0 } else { 3 });
+    }
     let mut listen = None;
     let mut key_path = None;
     let mut config_path = None;
@@ -73,7 +77,7 @@ fn run(mut args: &[&str]) -> Result<i32> {
             }
             _ => {
                 return Err(
-                    "usage: sshd [-b|-D|-K|-t] [-P] [-l host!port] [-k host_key] [-f config] | sshd --stop"
+                    "usage: sshd [-b|-D|-K|-t] [-P] [-l host!port] [-k host_key] [-f config] | sshd --stop | sshd --status"
                         .into(),
                 )
             }
@@ -202,20 +206,23 @@ impl ServerConfig {
 }
 
 fn daemon_running() -> Result<Option<i32>> {
-    if File::open(PID_FILE, syscall::OREAD).is_err() {
+    let Some(data) = read_optional_file(PID_FILE, 32)? else {
         return Ok(None);
-    }
-    let data = read_file(PID_FILE, 32)?;
+    };
     let pid = core::str::from_utf8(&data)
         .ok()
         .and_then(|s| s.parse::<i32>().ok())
         .filter(|pid| *pid > 1)
         .ok_or("invalid sshd PID file")?;
-    let status = read_file(&format!("/proc/{pid}/status"), 512).unwrap_or_default();
+    let Some(status) = read_optional_file(&format!("/proc/{pid}/status"), 512)? else {
+        return Ok(None);
+    };
     let mut fields = status
         .split(|b| b.is_ascii_whitespace())
         .filter(|field| !field.is_empty());
-    Ok((fields.next() == Some(b"sshd") && fields.next() == Some(b"root")).then_some(pid))
+    Ok((fields.next() == Some(b"sshd")
+        && fields.next() == Some(b"root")
+        && !matches!(fields.next(), Some(b"Broken" | b"Dead" | b"Moribund"))).then_some(pid))
 }
 
 fn record_daemon() -> Result<()> {

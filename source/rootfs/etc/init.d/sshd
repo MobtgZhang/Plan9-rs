@@ -1,4 +1,11 @@
 # need hostname
+# check status
+if(~ $1 status) {
+    /usr/sbin/sshd --status
+    result=$status
+    if(~ $result 'exit 3') exit 3
+    exit $result
+}
 if(~ $1 start) {
     if(test -f $2) . $2
     if(! ~ $#ssh_listen 0) /usr/sbin/sshd -b -l $ssh_listen $ssh_options
