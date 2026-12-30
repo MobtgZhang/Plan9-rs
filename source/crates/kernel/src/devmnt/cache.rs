@@ -44,8 +44,11 @@ impl ReadCache {
     pub(super) fn read(&mut self, key: CacheKey, offset: u64, count: usize) -> Option<Vec<u8>> {
         self.generation()?;
         let index = self.ranges.iter().rposition(|range| range.slice(key, offset, count).is_some())?;
+        let source = self.ranges[index].slice(key, offset, count)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(source.len()).ok()?;
+        bytes.extend_from_slice(source);
         let range = self.ranges.remove(index)?;
-        let bytes = range.slice(key, offset, count)?.to_vec();
         self.ranges.push_back(range);
         Some(bytes)
     }
@@ -56,13 +59,41 @@ impl ReadCache {
         {
             return;
         }
+        let mut copy = Vec::new();
+        if copy.try_reserve_exact(bytes.len()).is_err() {
+            return;
+        }
+        copy.extend_from_slice(bytes);
+        if self.ranges.len() < MAX_RANGES && self.size + copy.len() <= MAX_BYTES
+            && self.ranges.try_reserve(1).is_err()
+        {
+            return;
+        }
         while self.ranges.len() >= MAX_RANGES || self.size + bytes.len() > MAX_BYTES {
             let expired = self.ranges.pop_front().expect("cache size matches stored ranges");
             self.size -= expired.bytes.len();
         }
-        self.ranges.push_back(Range { key, offset, bytes: bytes.to_vec() });
+        self.ranges.push_back(Range { key, offset, bytes: copy });
         self.size += bytes.len();
     }
+}
+
+#[cfg(test)]
+#[test_case]
+fn mount_cache_heap_failure_preserves_existing_ranges() {
+    let key = CacheKey { scope: 1, qid: Qid { type_: 0, vers: 0, path: 1 } };
+    let mut cache = ReadCache::default();
+    let generation = cache.generation();
+    for allocation in 1..=2 {
+        crate::heap::fail_allocation_on(allocation, || cache.remember(generation, key, 0, b"data"));
+        assert!(cache.ranges.is_empty());
+        assert_eq!(cache.size, 0);
+    }
+    cache.remember(generation, key, 0, b"data");
+    let result = crate::heap::fail_allocation_on(1, || cache.read(key, 0, 4));
+    assert!(result.is_none());
+    assert_eq!(cache.size, 4);
+    assert_eq!(cache.read(key, 0, 4).as_deref(), Some(b"data".as_slice()));
 }
 
 pub(super) struct CacheMutation(Option<Arc<MountState>>);

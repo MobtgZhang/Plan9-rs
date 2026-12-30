@@ -325,9 +325,11 @@ fn reply_result(kind: u8, reply_type: u8, mut reply: Vec<u8>) -> Result<Vec<u8>,
         return Err(Error::Eio);
     }
     let kind = match message {
-        b"file does not exist" | b"does not exist" | b"not found" | b"No such file or directory" => RemoteErrorKind::NotFound,
+        b"file does not exist" | b"file not found" | b"does not exist" | b"not found" | b"No such file or directory" => {
+            RemoteErrorKind::NotFound
+        }
         b"permission denied" | b"Permission denied" => RemoteErrorKind::Permission,
-        b"file already exists" | b"File exists" => RemoteErrorKind::Exists,
+        b"file already exists" | b"file exists" | b"File exists" => RemoteErrorKind::Exists,
         b"not a directory" | b"Not a directory" => RemoteErrorKind::NotDirectory,
         b"is a directory" | b"file is a directory" | b"Is a directory" => RemoteErrorKind::IsDirectory,
         _ => RemoteErrorKind::Io,
@@ -464,6 +466,8 @@ impl Directory {
     fn accept(&mut self, bytes: &[u8], device: usize, names: bool) -> Result<(), Error> {
         let mut records = Decoder::new(bytes);
         let mut pending = Vec::new();
+        // Each output record uses at most as many bytes as the wire record.
+        pending.try_reserve_exact(bytes.len()).map_err(|_| Error::Enomem)?;
         while !records.done() {
             let length = records.u16()?;
             let body = records.take(length as usize)?;
@@ -485,6 +489,23 @@ impl Directory {
         self.eof = bytes.is_empty();
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test_case]
+fn mount_directory_heap_failure_preserves_wire_offset() {
+    let mut record = [0; 50];
+    record[..2].copy_from_slice(&48u16.to_le_bytes());
+    record[41..43].copy_from_slice(&1u16.to_le_bytes());
+    record[43] = b'x';
+    let mut directory = Directory::default();
+    let result = crate::heap::fail_allocation_on(1, || directory.accept(&record, 0, true));
+    assert!(matches!(result, Err(Error::Enomem)));
+    assert_eq!(directory.wire_offset, 0);
+    assert!(directory.pending.is_empty() && !directory.eof);
+    directory.accept(&record, 0, true).unwrap();
+    assert_eq!(directory.pending, b"x\n");
+    assert_eq!(directory.wire_offset, record.len() as u64);
 }
 
 impl Fid {
@@ -538,10 +559,11 @@ impl Fid {
 
     fn read_at(&self, offset: u64, count: usize) -> Result<Vec<u8>, Error> {
         let count = count.min(self.max_io()) as u32;
-        let mut args = offset.to_le_bytes().to_vec();
-        args.extend_from_slice(&count.to_le_bytes());
-        let reply = self.call(TREAD, &args)?;
-        Ok(read_payload(&reply, count as usize)?.to_vec())
+        let body = io_request(self.number, offset, count);
+        let mut reply = self.call(TREAD, &body[4..])?;
+        read_payload(&reply, count as usize)?;
+        reply.drain(..4);
+        Ok(reply)
     }
 
     fn cache_key(&self, chan: &Chan) -> Option<CacheKey> {
@@ -566,8 +588,10 @@ impl Fid {
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, Error> {
-        let mut args = offset.to_le_bytes().to_vec();
-        args.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        let body = io_request(self.number, offset, data.len() as u32);
+        let mut args = Vec::new();
+        args.try_reserve_exact(12 + data.len()).map_err(|_| Error::Enomem)?;
+        args.extend_from_slice(&body[4..]);
         args.extend_from_slice(data);
         write_count(&self.call(TWRITE, &args)?, data.len())
     }
@@ -708,13 +732,16 @@ fn decode_stat(input: &mut Decoder<'_>, dev: usize) -> Result<DirEntry, Error> {
     let atime = input.u32()?;
     let mtime = input.u32()?;
     let length = input.u64()?;
-    let name = input.string()?.to_vec();
+    let wire_name = input.string()?;
     let uid = core::str::from_utf8(input.string()?).map_err(|_| Error::Eio)?;
     let gid = core::str::from_utf8(input.string()?).map_err(|_| Error::Eio)?;
     input.string()?;
-    if !input.done() || name.contains(&0) || name.contains(&b'\n') {
+    if !input.done() || wire_name.contains(&0) || wire_name.contains(&b'\n') {
         return Err(Error::Eio);
     }
+    let mut name = Vec::new();
+    name.try_reserve_exact(wire_name.len()).map_err(|_| Error::Enomem)?;
+    name.extend_from_slice(wire_name);
     Ok(DirEntry { dev, qid, mode, atime, mtime, length, name,
         uid: uid.parse().unwrap_or(u32::MAX), gid: gid.parse().unwrap_or(u32::MAX) })
 }
@@ -735,6 +762,14 @@ fn read_payload(reply: &[u8], requested: usize) -> Result<&[u8], Error> {
         return Err(Error::Eio);
     }
     Ok(data)
+}
+
+fn io_request(fid: u32, offset: u64, count: u32) -> [u8; 16] {
+    let mut body = [0; 16];
+    body[..4].copy_from_slice(&fid.to_le_bytes());
+    body[4..12].copy_from_slice(&offset.to_le_bytes());
+    body[12..].copy_from_slice(&count.to_le_bytes());
+    body
 }
 
 fn write_count(reply: &[u8], requested: usize) -> Result<usize, Error> {
@@ -926,10 +961,7 @@ impl PendingKernelRead {
                 }
                 self.cache_generation = cache.generation();
             }
-            let mut body = [0; 16];
-            body[..4].copy_from_slice(&self.fid.number.to_le_bytes());
-            body[4..12].copy_from_slice(&(output.len() as u64).to_le_bytes());
-            body[12..].copy_from_slice(&(self.count as u32).to_le_bytes());
+            let body = io_request(self.fid.number, offset, self.count as u32);
             self.rpc.submit(&self.fid.session, TREAD, &body)?;
         }
         let Some(reply) = self.rpc.poll(&self.fid.session, interrupted) else { return Ok(None) };
@@ -1191,20 +1223,27 @@ impl PendingMetadata {
                     Metadata::Stat { .. } | Metadata::SeekEnd { .. } | Metadata::PermissionStat { .. } => TSTAT,
                     Metadata::Wstat { .. } => TWSTAT,
                 };
-                let mut body = self.fid.number.to_le_bytes().to_vec();
-                body.extend_from_slice(&args);
-                self.rpc.submit(&self.fid.session, kind, &body)?;
+                let number = self.fid.number.to_le_bytes();
+                if args.is_empty() {
+                    self.rpc.submit(&self.fid.session, kind, &number)?;
+                } else {
+                    let mut body = Vec::new();
+                    body.try_reserve_exact(number.len() + args.len()).map_err(|_| Error::Enomem)?;
+                    body.extend_from_slice(&number);
+                    body.extend_from_slice(&args);
+                    self.rpc.submit(&self.fid.session, kind, &body)?;
+                }
             }
             let Some(reply) = self.rpc.poll(&self.fid.session, interrupted) else { return Ok(None) };
             let reply = reply?;
             match &mut self.operation {
                 Metadata::Stat { device, output, name } => {
-                    let record = mount_stat_record(parse_remote_stat(&reply)?, *device)?;
+                    let record = mount_stat_record(take_remote_stat(reply)?, *device)?;
                     let record = rename_stat(record, name.as_deref())?;
                     return output.write(proc, &record).map(Some);
                 }
                 Metadata::SeekEnd { channel, offset, result_address } => {
-                    let stat = decode_wstat(&parse_remote_stat(&reply)?, channel.dev())?;
+                    let stat = decode_wstat(parse_remote_stat(&reply)?, channel.dev())?;
                     let position = stat.length.checked_add_signed(*offset)
                         .and_then(|position| i64::try_from(position).ok())
                         .ok_or(if proc.native_plan9 { crate::syscall::Error::Enegoff }
@@ -1215,7 +1254,7 @@ impl PendingMetadata {
                 }
                 Metadata::PermissionStat { device, change } => {
                     let record = parse_remote_stat(&reply)?;
-                    let original = permission_stat(&record, *device)?;
+                    let original = permission_stat(record, *device)?;
                     let entry = change.apply(proc, original.clone())?;
                     let mut request = Vec::new();
                     counted_bytes(&mut request, &stat_changes(&original, &entry)?)?;
@@ -1326,17 +1365,17 @@ impl PendingData {
                 break (position, count);
             }
         };
-        let mut body = self.fid.number.to_le_bytes().to_vec();
-        body.extend_from_slice(&offset.to_le_bytes());
-        body.extend_from_slice(&(count as u32).to_le_bytes());
-        let kind = if self.write {
-            body.resize(16 + count, 0);
-            crate::syscall::get_user_bytes(proc, self.address + self.done as u64, &mut body[16..])?;
-            TWRITE
+        let header = io_request(self.fid.number, offset, count as u32);
+        if self.write {
+            let mut body = Vec::new();
+            body.try_reserve_exact(header.len() + count).map_err(|_| Error::Enomem)?;
+            body.extend_from_slice(&header);
+            body.resize(header.len() + count, 0);
+            crate::syscall::get_user_bytes(proc, self.address + self.done as u64, &mut body[header.len()..])?;
+            self.submit(TWRITE, &body, count)?;
         } else {
-            TREAD
-        };
-        self.submit(kind, &body, count)?;
+            self.submit(TREAD, &header, count)?;
+        }
         Ok(false)
     }
 
@@ -1392,9 +1431,7 @@ impl PendingData {
         let position = dir.wire_offset;
         drop(dir);
         let count = self.fid.max_io();
-        let mut body = self.fid.number.to_le_bytes().to_vec();
-        body.extend_from_slice(&position.to_le_bytes());
-        body.extend_from_slice(&(count as u32).to_le_bytes());
+        let body = io_request(self.fid.number, position, count as u32);
         self.submit(TREAD, &body, count)?;
         Ok(false)
     }
@@ -1426,17 +1463,24 @@ impl Drop for PendingData {
 
 fn remote_stat(chan: &Chan) -> Result<Vec<u8>, Error> {
     let reply = fid(chan)?.call(TSTAT, &[])?;
-    parse_remote_stat(&reply)
+    take_remote_stat(reply)
 }
 
-fn parse_remote_stat(reply: &[u8]) -> Result<Vec<u8>, Error> {
+fn parse_remote_stat(reply: &[u8]) -> Result<&[u8], Error> {
     let mut reply = Decoder::new(reply);
     let bytes = reply.string()?;
     let size = bytes.get(..2).ok_or(Error::Eio)?;
     if !reply.done() || u16::from_le_bytes(size.try_into().unwrap()) as usize + 2 != bytes.len() {
         return Err(Error::Eio);
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
+}
+
+fn take_remote_stat(mut reply: Vec<u8>) -> Result<Vec<u8>, Error> {
+    let length = parse_remote_stat(&reply)?.len();
+    reply.copy_within(2.., 0);
+    reply.truncate(length);
+    Ok(reply)
 }
 
 fn stat_fields(body: &[u8]) -> Result<[&[u8]; 4], Error> {
@@ -1521,13 +1565,36 @@ pub(crate) fn stat_record(chan: &mut Chan, use_path_name: bool) -> Result<Vec<u8
 fn rename_stat(record: Vec<u8>, name: Option<&[u8]>) -> Result<Vec<u8>, Error> {
     if let Some(name) = name {
         let name_length = stat_fields(&record[2..])?[0].len();
-        let mut replacement = record[..41].to_vec();
+        let mut replacement = Vec::new();
+        replacement.try_reserve_exact(record.len() - name_length + name.len())
+            .map_err(|_| Error::Enomem)?;
+        replacement.extend_from_slice(&record[..41]);
         string(&mut replacement, name)?;
         replacement.extend_from_slice(&record[43 + name_length..]);
         set_stat_size(&mut replacement)?;
         return Ok(replacement);
     }
     Ok(record)
+}
+
+#[cfg(test)]
+#[test_case]
+fn mount_stat_reports_heap_failure_and_allows_retry() {
+    let mut record = [0; 50];
+    record[..2].copy_from_slice(&48u16.to_le_bytes());
+    record[41..43].copy_from_slice(&1u16.to_le_bytes());
+    record[43] = b'x';
+
+    let decode = || decode_wstat(&record, 0);
+    let result = crate::heap::fail_allocation_on(1, decode);
+    assert!(matches!(result, Err(Error::Enomem)));
+    assert_eq!(decode().unwrap().name, b"x");
+
+    let owned = record.to_vec();
+    let result = crate::heap::fail_allocation_on(1, || rename_stat(owned, Some(b"alias")));
+    assert!(matches!(result, Err(Error::Enomem)));
+    let renamed = rename_stat(record.to_vec(), Some(b"alias")).unwrap();
+    assert_eq!(decode_wstat(&renamed, 0).unwrap().name, b"alias");
 }
 
 fn mount_stat_record(mut record: Vec<u8>, device: usize) -> Result<Vec<u8>, Error> {
@@ -1982,10 +2049,10 @@ impl Dev for MntDev {
     }
 
     fn truncate(&mut self, chan: &mut Chan) -> Result<(), Error> {
-        let mut stat = vec![0xff; 41];
+        let mut stat = [0xff; 49];
         stat[..2].copy_from_slice(&47u16.to_le_bytes());
         stat[33..41].copy_from_slice(&0u64.to_le_bytes());
-        stat.extend_from_slice(&[0; 8]);
+        stat[41..].fill(0);
         wstat(chan, &stat)
     }
 

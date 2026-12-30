@@ -1421,7 +1421,7 @@ impl P9Decoder {
     }
 
     fn decode_tread(buf: &[u8], tag: u16) -> Result<P9Msg, P9Error> {
-        if buf.len() < 20 {
+        if buf.len() < 16 {
             return Err(P9Error::new(35));
         }
         let fid = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
@@ -1442,12 +1442,15 @@ impl P9Decoder {
             return Err(P9Error::new(35));
         }
         let count = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-        let data = buf[4..4 + count].to_vec();
-        Ok(P9Msg::RRead { tag, data })
+        let data = buf[4..].get(..count).ok_or_else(|| P9Error::new(35))?;
+        Ok(P9Msg::RRead {
+            tag,
+            data: data.to_vec(),
+        })
     }
 
     fn decode_twrite(buf: &[u8], tag: u16) -> Result<P9Msg, P9Error> {
-        if buf.len() < 20 {
+        if buf.len() < 16 {
             return Err(P9Error::new(35));
         }
         let fid = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
@@ -1455,12 +1458,12 @@ impl P9Decoder {
             buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
         ]);
         let count = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]) as usize;
-        let data = buf[16..16 + count].to_vec();
+        let data = buf[16..].get(..count).ok_or_else(|| P9Error::new(35))?;
         Ok(P9Msg::TWrite {
             tag,
             fid,
             offset,
-            data,
+            data: data.to_vec(),
         })
     }
 
@@ -1728,7 +1731,7 @@ impl P9Decoder {
     // 9P2000.e - Locking Extensions
     // =========================================================================
     fn decode_tlock(buf: &[u8], tag: u16) -> Result<P9Msg, P9Error> {
-        if buf.len() < 25 {
+        if buf.len() < 29 {
             return Err(P9Error::new(35));
         }
         let fid = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
@@ -1742,10 +1745,7 @@ impl P9Decoder {
         ]);
         let proc_id_len = u32::from_le_bytes([buf[25], buf[26], buf[27], buf[28]]) as usize;
 
-        if buf.len() < 29 + proc_id_len {
-            return Err(P9Error::new(35));
-        }
-        let proc_id = buf[29..29 + proc_id_len].to_vec();
+        let proc_id = buf[29..].get(..proc_id_len).ok_or_else(|| P9Error::new(35))?;
 
         Ok(P9Msg::TLock {
             tag,
@@ -1754,7 +1754,7 @@ impl P9Decoder {
             flags,
             start,
             length,
-            proc_id,
+            proc_id: proc_id.to_vec(),
         })
     }
 
@@ -1767,7 +1767,7 @@ impl P9Decoder {
     }
 
     fn decode_tgetlock(buf: &[u8], tag: u16) -> Result<P9Msg, P9Error> {
-        if buf.len() < 33 {
+        if buf.len() < 25 {
             return Err(P9Error::new(35));
         }
         let fid = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
@@ -1780,10 +1780,7 @@ impl P9Decoder {
         ]);
         let proc_id_len = u32::from_le_bytes([buf[21], buf[22], buf[23], buf[24]]) as usize;
 
-        if buf.len() < 25 + proc_id_len {
-            return Err(P9Error::new(35));
-        }
-        let proc_id = buf[25..25 + proc_id_len].to_vec();
+        let proc_id = buf[25..].get(..proc_id_len).ok_or_else(|| P9Error::new(35))?;
 
         Ok(P9Msg::TGetLock {
             tag,
@@ -1791,12 +1788,12 @@ impl P9Decoder {
             lock_type,
             start,
             length,
-            proc_id,
+            proc_id: proc_id.to_vec(),
         })
     }
 
     fn decode_rgetlock(buf: &[u8], tag: u16) -> Result<P9Msg, P9Error> {
-        if buf.len() < 26 {
+        if buf.len() < 22 {
             return Err(P9Error::new(35));
         }
         let status = buf[0];
@@ -1809,10 +1806,7 @@ impl P9Decoder {
         ]);
         let proc_id_len = u32::from_le_bytes([buf[18], buf[19], buf[20], buf[21]]) as usize;
 
-        if buf.len() < 22 + proc_id_len {
-            return Err(P9Error::new(35));
-        }
-        let proc_id = buf[22..22 + proc_id_len].to_vec();
+        let proc_id = buf[22..].get(..proc_id_len).ok_or_else(|| P9Error::new(35))?;
 
         Ok(P9Msg::RGetLock {
             tag,
@@ -1820,7 +1814,32 @@ impl P9Decoder {
             lock_type,
             start,
             length,
-            proc_id,
+            proc_id: proc_id.to_vec(),
         })
+    }
+}
+
+#[cfg(test)]
+mod decoder_tests {
+    use super::*;
+
+    #[test]
+    fn variable_length_fields_must_fit_inside_the_frame() {
+        for (kind, prefix) in [
+            (msg_type::RREAD, 0),
+            (msg_type::TWRITE, 12),
+            (msg_type::TLOCK, 25),
+            (msg_type::TGETLOCK, 21),
+            (msg_type::RGETLOCK, 18),
+        ] {
+            let frame_len = 7 + prefix + 4;
+            let mut frame = alloc::vec![0; frame_len];
+            frame[..4].copy_from_slice(&(frame_len as u32).to_le_bytes());
+            frame[4] = kind;
+            assert!(P9Decoder::decode(&frame).is_ok(), "type {kind}");
+
+            frame[7 + prefix..].copy_from_slice(&1_u32.to_le_bytes());
+            assert!(P9Decoder::decode(&frame).is_err(), "type {kind}");
+        }
     }
 }
