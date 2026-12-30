@@ -1363,7 +1363,7 @@ pub(crate) unsafe fn map_elf_segments(pml4: PhysAddr, data: &[u8], image: &crate
 
             // Build PTE flags from program-header flags.
             let mut flags = PTE_PRESENT | PTE_USER | PTE_AF;
-            if segment.writable {
+            if segment.writable && !image.relro().is_some_and(|range| range.contains(&cur_vaddr)) {
                 flags |= PTE_WRITABLE;
             } else {
                 flags |= PTE_RDONLY;

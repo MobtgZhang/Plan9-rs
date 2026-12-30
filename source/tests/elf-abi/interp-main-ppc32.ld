@@ -6,6 +6,7 @@ PHDRS {
     data PT_LOAD FLAGS(6);
     interp PT_INTERP FLAGS(4);
     dynamic PT_DYNAMIC FLAGS(6);
+    relro PT_GNU_RELRO FLAGS(4);
 }
 
 SECTIONS {
@@ -24,9 +25,10 @@ SECTIONS {
 
     /* The kernel bases the PIE at 0x40000000. Place writable pages in the G4's next segment. */
     . = 0x10000000;
-    .dynamic : { *(.dynamic) } :data :dynamic
-    .got2 : { *(.got2) } :data
-    .got : { *(.got .got.*) } :data
+    .dynamic : { *(.dynamic) } :data :dynamic :relro
+    .got2 : { *(.got2) } :data :relro
+    .got : { *(.got .got.*) } :data :relro
+    .data.rel.ro : { *(.data.rel.ro .data.rel.ro.*) . = ALIGN(8192); } :data :relro
     .data : { *(.data .data.*) } :data
     .bss : { *(.bss .bss.*) } :data
 

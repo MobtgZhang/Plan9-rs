@@ -10,6 +10,7 @@ const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
 const PT_TLS: u32 = 7;
+const PT_GNU_RELRO: u32 = 0x6474_e552;
 
 pub struct LoadSegment {
     pub file: Range<usize>,
@@ -25,6 +26,7 @@ pub struct Image {
     pub interpreter: Option<Range<usize>>,
     pub program_headers: Option<ProgramHeaders>,
     pub(crate) dynamic: Option<Range<usize>>,
+    relro: Option<Range<u64>>,
     linked_range: Range<u64>,
     pointer_sections: Vec<Range<usize>>,
     bias: u64,
@@ -55,11 +57,17 @@ impl Image {
             interpreter: None,
             program_headers: None,
             dynamic: None,
+            relro: None,
             linked_range: 0..0,
             pointer_sections: Vec::new(),
             bias: 0,
             format: Format::new(false, true, 0, 1, 0),
         }
+    }
+
+    /// Pages sealed by the in-kernel eager linker.
+    pub fn relro(&self) -> Option<&Range<u64>> {
+        self.relro.as_ref()
     }
 
     /// Apply the bias to pointer slots in the original image buffer.
@@ -148,6 +156,7 @@ impl Format {
         let mut interpreter = None;
         let mut dynamic = None;
         let mut tls = false;
+        let mut relro = None;
         for program in programs.chunks_exact(program_stride) {
             match self.integer(program, 0) {
                 PT_DYNAMIC => {
@@ -176,6 +185,14 @@ impl Format {
                 }
                 PT_INTERP => return None,
                 PT_TLS => tls = true,
+                PT_GNU_RELRO => {
+                    if relro.is_some() {
+                        return None;
+                    }
+                    let address = self.word(program, if self.elf32 { 8 } else { 16 });
+                    let size = self.word(program, if self.elf32 { 20 } else { 40 });
+                    relro = Some((address, size));
+                }
                 _ => {}
             }
         }
@@ -241,6 +258,24 @@ impl Format {
         if load != Load::Library && !segments.iter().any(|segment| segment.executable && segment.memory.contains(&entry)) {
             return None;
         }
+        let relro = if let Some((address, size)) = relro.filter(|_| eager) {
+            let start = address.checked_add(bias)?;
+            let end = start.checked_add(size)?;
+            let page_size = self.page_size as u64;
+            if size == 0 || !segments.iter().any(|segment| {
+                segment.writable && segment.memory.contains(&start)
+                    && segment.memory.end.checked_next_multiple_of(page_size).is_some_and(|limit| end <= limit)
+            }) {
+                return None;
+            }
+
+            // A trailing partial page can contain ordinary writable data.
+            let start = start & !(page_size - 1);
+            let end = end & !(page_size - 1);
+            (start < end).then_some(start..end)
+        } else {
+            None
+        };
         let lo = segments.iter().map(|segment| segment.memory.start - bias).min()?;
         let hi = segments.iter().map(|segment| segment.memory.end - bias).max()?;
         let program_headers = if interpreter.is_some() {
@@ -260,7 +295,7 @@ impl Format {
         } else {
             Vec::new()
         };
-        Some(Image { entry, segments, interpreter, program_headers, dynamic, linked_range: lo..hi,
+        Some(Image { entry, segments, interpreter, program_headers, dynamic, relro, linked_range: lo..hi,
             pointer_sections, bias, format: self })
     }
 
@@ -328,4 +363,46 @@ impl Format {
 
 fn file_range(offset: u64, length: u64) -> Option<Range<usize>> {
     Some(usize::try_from(offset).ok()?..usize::try_from(offset.checked_add(length)?).ok()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relro_seals_only_complete_pages_owned_by_a_writable_load() {
+        let mut elf = [0u8; 256];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&3u16.to_le_bytes());
+
+        let format = Format::new(false, true, 62, 8192, 4);
+        let put = |program: &mut [u8], kind: u32, flags: u32, offset: u64, address: u64,
+                   file_size: u64, memory_size: u64| {
+            program[..4].copy_from_slice(&kind.to_le_bytes());
+            program[4..8].copy_from_slice(&flags.to_le_bytes());
+            for (field, value) in [(8, offset), (16, address), (32, file_size), (40, memory_size)] {
+                program[field..field + 8].copy_from_slice(&value.to_le_bytes());
+            }
+        };
+        put(&mut elf[64..120], PT_LOAD, 6, 0, 0x1f00, 256, 0x200);
+        put(&mut elf[120..176], PT_DYNAMIC, 0, 232, 0x1fe8, 16, 16);
+        put(&mut elf[176..232], PT_GNU_RELRO, 4, 128, 0x1f80, 0x90, 0x90);
+        let parse = |bytes: &[u8]| format.parse_library(bytes, 0x4000..0x10000);
+
+        assert_eq!(parse(&elf).unwrap().relro(), Some(&(0x4000..0x6000)));
+        put(&mut elf[176..232], PT_GNU_RELRO, 4, 128, 0x1f80, 0x7f, 0x7f);
+        assert_eq!(parse(&elf).unwrap().relro(), None);
+        put(&mut elf[176..232], PT_GNU_RELRO, 4, 128, 0x1e00, 0x200, 0x200);
+        assert!(parse(&elf).is_none());
+        put(&mut elf[176..232], PT_GNU_RELRO, 4, 128, 0x1f80, 0x3000, 0x3000);
+        assert!(parse(&elf).is_none());
+        put(&mut elf[176..232], PT_GNU_RELRO, 4, 128, 0x1f80, 0x80, 0x80);
+        elf[68] = 4;
+        assert!(parse(&elf).is_none());
+    }
 }

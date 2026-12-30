@@ -159,12 +159,24 @@ fn link_pie(
         if arch == "powerpc" {
             command.args(["-T", "interp-main-ppc32.ld"]);
             println!("cargo:rerun-if-changed=interp-main-ppc32.ld");
+        } else if arch == "mips64" && shared.is_some() {
+            let script = "dynamic-main-mips64el.ld";
+            command.args(["-T", script]);
+            println!("cargo:rerun-if-changed={script}");
         }
         command
     };
+    let hash_style = if shared.is_some() && arch != "mips64" {
+        // GNU ld can omit undefined symbols from its GNU hash chains.
+        // Export an actual definition alongside the versioned imports.
+        pie_linker.arg("--export-dynamic-symbol=dynamic_main");
+        "--hash-style=gnu"
+    } else {
+        "--hash-style=sysv"
+    };
     let status = pie_linker
-        .args(["-pie", "-e", entry, "-z", "max-page-size=8192", "-z", "now",
-            "--hash-style=sysv", "--dynamic-linker", interpreter, "-o"])
+        .args(["-pie", "-e", entry, "-z", "max-page-size=8192", "-z", "common-page-size=8192",
+            "-z", "now", hash_style, "--dynamic-linker", interpreter, "-o"])
         .arg(main.with_extension("elf"))
         .arg(main).args(shared)
         .status().expect("link the C program with PT_INTERP");

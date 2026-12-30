@@ -1,6 +1,6 @@
 //! Bounded eager relocations for the Plan9-rs ELF SDK.
 
-use super::{file_range, Image};
+use super::Image;
 
 pub const INTERPRETER: &[u8] = b"/lib/ld-plan9.so.1";
 pub const MAX_LIBRARIES: usize = 4;
@@ -24,6 +24,7 @@ const RELSZ: u64 = 18;
 const RELENT: u64 = 19;
 const PLTREL: u64 = 20;
 const JMPREL: u64 = 23;
+const GNU_HASH: u64 = 0x6fff_fef5;
 const VERSYM: u64 = 0x6fff_fff0;
 const VERDEF: u64 = 0x6fff_fffc;
 const VERDEFNUM: u64 = 0x6fff_fffd;
@@ -42,8 +43,13 @@ pub struct Dynamic<'a> {
     entries: &'a [u8],
     strings: &'a [u8],
     symbols: &'a [u8],
-    hash: &'a [u8],
+    hash: Hash<'a>,
     versions: Option<&'a [u8]>,
+}
+
+enum Hash<'a> {
+    Sysv { buckets: &'a [u8], chains: &'a [u8] },
+    Gnu { buckets: &'a [u8], chains: &'a [u8], first: usize },
 }
 
 struct Symbol<'a> {
@@ -70,7 +76,8 @@ impl<'a> Dynamic<'a> {
         }
         let end = entries.chunks_exact(2 * word).position(|entry| image.format.word(entry, 0) == NULL)?;
         let mut object = Self { image, file, entries: &entries[..end * 2 * word],
-            strings: &[], symbols: &[], hash: &[], versions: None };
+            strings: &[], symbols: &[], hash: Hash::Sysv { buckets: &[], chains: &[] },
+            versions: None };
         for (tag, value) in object.tags() {
             match tag {
                 // Constructors, search path overrides, text relocations, RELR,
@@ -83,14 +90,12 @@ impl<'a> Dynamic<'a> {
             }
         }
         object.strings = object.bytes(object.tag(STRTAB)?, object.tag(STRSZ)?)?;
-        let hash = object.tag(HASH)?;
-        let header = object.bytes(hash, 8)?;
-        let buckets = image.format.integer(header, 0) as usize;
-        let count = image.format.integer(header, 4) as usize;
-        if count == 0 || count > MAX_SYMBOLS || buckets == 0 || buckets > MAX_SYMBOLS {
-            return None;
-        }
-        object.hash = object.bytes(hash, (8 + (buckets + count) * 4) as u64)?;
+        let (hash, count) = if let Some(address) = object.tag(GNU_HASH) {
+            object.gnu_hash(address)?
+        } else {
+            object.sysv_hash(object.tag(HASH)?)?
+        };
+        object.hash = hash;
         let stride = if word == 4 { 16 } else { 24 };
         if object.tag(SYMENT)? != stride as u64 {
             return None;
@@ -134,15 +139,85 @@ impl<'a> Dynamic<'a> {
     }
 
     fn bytes(&self, address: u64, size: u64) -> Option<&'a [u8]> {
+        let size = usize::try_from(size).ok()?;
+        self.file_tail(address, size)?.get(..size)
+    }
+
+    fn file_tail(&self, address: u64, minimum: usize) -> Option<&'a [u8]> {
         let address = address.checked_add(self.image.bias)?;
-        let end = address.checked_add(size)?;
         self.image.segments.iter().find_map(|segment| {
-            let offset = address.checked_sub(segment.memory.start)?;
-            if end > segment.memory.start + segment.file.len() as u64 {
-                return None;
-            }
-            self.file.get(file_range(segment.file.start as u64 + offset, size)?)
+            let offset = usize::try_from(address.checked_sub(segment.memory.start)?).ok()?;
+            let bytes = self.file.get(segment.file.clone())?.get(offset..)?;
+            (bytes.len() >= minimum).then_some(bytes)
         })
+    }
+
+    fn sysv_hash(&self, address: u64) -> Option<(Hash<'a>, usize)> {
+        let format = self.image.format;
+        let header = self.bytes(address, 8)?;
+        let buckets = format.integer(header, 0) as usize;
+        let count = format.integer(header, 4) as usize;
+        if !(1..=MAX_SYMBOLS).contains(&buckets) || !(1..=MAX_SYMBOLS).contains(&count) {
+            return None;
+        }
+        let table = self.bytes(address, (8 + (buckets + count) * 4) as u64)?;
+        let (buckets, chains) = table[8..].split_at(buckets * 4);
+        Some((Hash::Sysv { buckets, chains }, count))
+    }
+
+    fn gnu_hash(&self, address: u64) -> Option<(Hash<'a>, usize)> {
+        let format = self.image.format;
+        let table = self.file_tail(address, 16)?;
+        let header = &table[..16];
+        let bucket_count = format.integer(header, 0) as usize;
+        let first = format.integer(header, 4) as usize;
+        let bloom_words = format.integer(header, 8) as usize;
+        if !(1..=MAX_SYMBOLS).contains(&bucket_count) || !(1..=MAX_SYMBOLS).contains(&first)
+            || !bloom_words.is_power_of_two() || bloom_words > MAX_SYMBOLS
+            || format.integer(header, 12) >= 32
+        {
+            return None;
+        }
+
+        // The filter is optional for lookup. The bucket and chain metadata
+        // still bounds every symbol index without consulting section headers.
+        let bucket_start = 16 + bloom_words * format.word_size();
+        let chain_start = bucket_start + bucket_count * 4;
+        let buckets = table.get(bucket_start..chain_start)?;
+        let chains = table.get(chain_start..)?;
+        let mut last = None;
+        for bucket in buckets.chunks_exact(4) {
+            let index = format.integer(bucket, 0) as usize;
+            if index != 0 {
+                if !(first..MAX_SYMBOLS).contains(&index) {
+                    return None;
+                }
+                last = Some(last.map_or(index, |old: usize| old.max(index)));
+            }
+        }
+        let count = if let Some(last) = last {
+            let start = (last - first) * 4;
+            let mut entries = chains.get(start..)?.chunks_exact(4).take(MAX_SYMBOLS - last);
+            last + entries.position(|entry| format.integer(entry, 0) & 1 != 0)? + 1
+        } else {
+            first
+        };
+        let chains = chains.get(..(count - first) * 4)?;
+        Some((Hash::Gnu { buckets, chains, first }, count))
+    }
+
+    fn exported_address(&self, index: usize, name: &[u8], version: Option<(&[u8], &[u8])>) -> Option<u64> {
+        let symbol = self.symbol(index)?;
+        if symbol.name != name || !matches!(symbol.binding, 1 | 2)
+            || !matches!(symbol.kind, 0..=2) || !matches!(symbol.visibility, 0 | 3)
+        {
+            return None;
+        }
+        let version_matches = match version {
+            Some((_, required)) => self.defined_version(symbol.version & 0x7fff) == Some(required),
+            None => symbol.version & 0x8000 == 0,
+        };
+        version_matches.then_some(symbol.address).flatten()
     }
 
     fn symbol(&self, index: usize) -> Option<Symbol<'a>> {
@@ -217,28 +292,39 @@ impl<'a> Dynamic<'a> {
             return None;
         }
         let format = self.image.format;
-        let buckets = format.integer(self.hash, 0) as usize;
-        let count = format.integer(self.hash, 4) as usize;
-        let offset = 8 + buckets * 4;
-        let mut index = format.integer(self.hash, 8 + (hash_name(name) as usize % buckets) * 4) as usize;
-        for _ in 0..count {
-            if index == 0 || index >= count {
-                return None;
-            }
-            if let Some(symbol) = self.symbol(index).filter(|symbol| symbol.name == name) {
-                let version_matches = match version {
-                    Some((_, required)) => self.defined_version(symbol.version & 0x7fff) == Some(required),
-                    None => symbol.version & 0x8000 == 0,
-                };
-                if matches!(symbol.binding, 1 | 2) && matches!(symbol.kind, 0..=2)
-                    && matches!(symbol.visibility, 0 | 3) && version_matches
-                {
-                    if let Some(address) = symbol.address {
+        match self.hash {
+            Hash::Sysv { buckets, chains } => {
+                let count = chains.len() / 4;
+                let bucket = hash_name(name) as usize % (buckets.len() / 4);
+                let mut index = format.integer(buckets, bucket * 4) as usize;
+                for _ in 0..count {
+                    if index == 0 || index >= count {
+                        break;
+                    }
+                    if let Some(address) = self.exported_address(index, name, version) {
                         return Some(address);
+                    }
+                    index = format.integer(chains, index * 4) as usize;
+                }
+            }
+            Hash::Gnu { buckets, chains, first } => {
+                let hash = name.iter().fold(5381u32, |hash, &byte|
+                    hash.wrapping_mul(33).wrapping_add(u32::from(byte)));
+                let bucket = hash as usize % (buckets.len() / 4);
+                let index = format.integer(buckets, bucket * 4) as usize;
+                let start = index.checked_sub(first)? * 4;
+                for (offset, entry) in chains.get(start..)?.chunks_exact(4).enumerate() {
+                    let value = format.integer(entry, 0);
+                    if (value | 1) == (hash | 1) {
+                        if let Some(address) = self.exported_address(index + offset, name, version) {
+                            return Some(address);
+                        }
+                    }
+                    if value & 1 != 0 {
+                        break;
                     }
                 }
             }
-            index = format.integer(self.hash, offset + index * 4) as usize;
         }
         None
     }
@@ -412,4 +498,62 @@ fn hash_name(name: &[u8]) -> u32 {
         hash &= !high;
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::{Format, LoadSegment};
+
+    #[test]
+    fn gnu_only_lookup_checks_bounds_and_endianness() {
+        for little_endian in [false, true] {
+            let mut bytes = [0u8; 160];
+            let put = |target: &mut [u8], value: u32| {
+                let encoded = if little_endian { value.to_le_bytes() } else { value.to_be_bytes() };
+                target.copy_from_slice(&encoded);
+            };
+            let tags = [(STRTAB, 64), (STRSZ, 5), (SYMTAB, 72), (SYMENT, 16), (GNU_HASH, 128)];
+            for (pair, (tag, value)) in bytes.chunks_exact_mut(8).zip(tags) {
+                put(&mut pair[..4], tag as u32);
+                put(&mut pair[4..], value);
+            }
+            bytes[64..69].copy_from_slice(b"\0yes\0");
+            let symbol = &mut bytes[88..104];
+            put(&mut symbol[..4], 1);
+            put(&mut symbol[4..8], 112);
+            symbol[12] = 0x12; // STB_GLOBAL | STT_FUNC
+            symbol[if little_endian { 14 } else { 15 }] = 1;
+            let hash = 5381u32.wrapping_mul(33).wrapping_add(u32::from(b'y'))
+                .wrapping_mul(33).wrapping_add(u32::from(b'e'))
+                .wrapping_mul(33).wrapping_add(u32::from(b's'));
+            let table = [1, 1, 1, 5, 0, 1, hash | 1];
+            for (word, value) in bytes[128..156].chunks_exact_mut(4).zip(table) {
+                put(word, value);
+            }
+
+            let mut image = Image::fixed(0, alloc::vec![LoadSegment {
+                file: 0..156,
+                memory: 0..156,
+                writable: false,
+                executable: true,
+            }]);
+            image.format = Format::new(true, little_endian, 3, 4096, 1);
+            image.dynamic = Some(0..48);
+
+            let object = Dynamic::parse(&image, &bytes).unwrap();
+            assert_eq!(object.lookup(b"yes", None), Some(112));
+            assert_eq!(object.lookup(b"no", None), None);
+            assert_eq!(object.lookup(b"yes", Some((b"lib", b"missing"))), None);
+
+            image.segments[0].file.end = 155;
+            assert!(Dynamic::parse(&image, &bytes).is_none());
+            image.segments[0].file.end = 156;
+            put(&mut bytes[152..156], hash & !1);
+            assert!(Dynamic::parse(&image, &bytes).is_none());
+            put(&mut bytes[148..152], MAX_SYMBOLS as u32);
+            put(&mut bytes[152..156], hash | 1);
+            assert!(Dynamic::parse(&image, &bytes).is_none());
+        }
+    }
 }

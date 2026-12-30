@@ -1806,8 +1806,9 @@ fn install_exec(image: ExecImage, proc: &mut Proc) -> Result<()> {
     let entry = interpreter.as_ref().map_or(image.entry, |interp| interp.image.entry);
     image.relocate_pointers(&mut data);
     let stack = exec_stack_range(native_plan9);
-    let segments = image.segments.iter().chain(interpreter.iter().flat_map(|interp| &interp.image.segments))
-        .chain(libraries.iter().flat_map(|(image, _)| &image.segments));
+    let images = core::iter::once(&image).chain(interpreter.iter().map(|interp| &interp.image))
+        .chain(libraries.iter().map(|(image, _)| image));
+    let segments = images.clone().flat_map(|image| &image.segments);
     let page_range = |segment: &crate::userelf::LoadSegment| {
         (segment.memory.start / PAGE_SIZE)..=((segment.memory.end - 1) / PAGE_SIZE)
     };
@@ -1825,23 +1826,36 @@ fn install_exec(image: ExecImage, proc: &mut Proc) -> Result<()> {
     let mut layout = Vec::new();
     layout.try_reserve_exact(segments.clone().count() + 1 + usize::from(native_plan9))
         .map_err(|_| Error::Enomem)?;
-    for segment in segments.clone() {
-        let top = match &native_bss {
-            Some(bss) if segment.writable => bss.start,
-            Some(_) => segment.memory.end.next_multiple_of(PAGE_SIZE),
-            None => segment.memory.end,
-        };
-        if top > segment.memory.start {
-            let mut metadata = ProcSegment::try_new(
-                crate::userelf::segment_type(segment), segment.memory.start, (top - segment.memory.start) as usize,
-            )?;
-            if native_plan9 {
-                metadata.fstart = segment.file.start as u64;
-                metadata.flen = segment.file.len() as u64;
+    for object in images {
+        for segment in &object.segments {
+            let base = segment.memory.start;
+            let top = match &native_bss {
+                Some(bss) if segment.writable => bss.start,
+                Some(_) => segment.memory.end.next_multiple_of(PAGE_SIZE),
+                None => segment.memory.end,
+            };
+            let kind = crate::userelf::segment_type(segment);
+            let protected = object.relro().filter(|range| segment.writable && base < range.end && range.start < top);
+            if let Some(range) = protected {
+                let (start, end) = (base.max(range.start), top.min(range.end));
+                layout.try_reserve(3).map_err(|_| Error::Enomem)?;
+                for (kind, start, end) in [(kind, base, start), (SegType::Rodata, start, end), (kind, end, top)] {
+                    if start < end {
+                        layout.push(ProcSegment::try_new(kind, start, (end - start) as usize)?);
+                    }
+                }
+            } else if base < top {
+                layout.try_reserve(1).map_err(|_| Error::Enomem)?;
+                let mut metadata = ProcSegment::try_new(kind, base, (top - base) as usize)?;
+                if native_plan9 {
+                    metadata.fstart = segment.file.start as u64;
+                    metadata.flen = segment.file.len() as u64;
+                }
+                layout.push(metadata);
             }
-            layout.push(metadata);
         }
     }
+    layout.try_reserve(1 + usize::from(native_plan9)).map_err(|_| Error::Enomem)?;
     if let Some(bss) = native_bss {
         layout.push(ProcSegment::try_new(SegType::Bss, bss.start, (bss.end - bss.start) as usize)?);
     }
@@ -1994,8 +2008,9 @@ fn link_exec(root: plan9_common::types::PhysAddr, image: &crate::userelf::Image,
         objects.push(Dynamic::parse(image, data).ok_or(Error::Ebadexec)?);
     }
     relocate(&objects, |address, bytes| {
-        // The loader bounds each aligned relocation to one writable PT_LOAD.
-        let phys = unsafe { translate_user_page(root.as_u64(), address, true) };
+        // The eager linker bounds each relocation to an originally writable
+        // PT_LOAD. Write through the kernel mapping even if RELRO sealed the page.
+        let phys = unsafe { translate_user_paddr(root.as_u64(), address) };
         if phys == 0 {
             return None;
         }
