@@ -125,6 +125,15 @@ jobs:
             *) image=iso ;;
           esac
           make -o "$image" ARCH="$PLAN9_ARCH" MEM=512 FRAME_PRESSURE=1 memory-smoke
+      - name: Check swap, fork COW, ELF brk, mapped files and threads
+        env:
+          PLAN9_ARCH: ${{ matrix.arch }}
+        run: |
+          case "$PLAN9_ARCH" in
+            sparc64|power64) image=ofboot ;;
+            *) image=iso ;;
+          esac
+          make -o "$image" ARCH="$PLAN9_ARCH" MEM=512 swap-smoke
       - name: Check AMD64 through IA32 UEFI
         if: matrix.arch == 'x86_64'
         run: |
@@ -168,7 +177,7 @@ jobs:
             *) make -o iso ARCH="$PLAN9_ARCH" tls-smoke ;;
           esac
       - name: Sustained SMP and TLB test
-        if: matrix.arch == 'x86_64' || matrix.arch == 'aarch64' || matrix.arch == 'mips64el'
+        if: contains(fromJSON('["x86", "x86_64", "aarch64", "mips64el", "riscv64", "loongarch64", "power64"]'), matrix.arch)
         env:
           PLAN9_ARCH: ${{ matrix.arch }}
           STRESS_SECONDS: ${{ github.event_name == 'schedule' && '3600' || '30' }}
@@ -241,6 +250,8 @@ jobs:
           done
       - name: Check fork, exec, 9P and exit under frame pressure
         run: make -o ofboot ARCH=ppc32 MEM=256 FRAME_PRESSURE=1 memory-smoke
+      - name: Check swap, fork COW, ELF brk, mapped files and threads
+        run: make -o ofboot ARCH=ppc32 MEM=256 swap-smoke
       - name: Check ELF32 execution, local 9P, and PID 1 recovery
         run: |
           make -o ofboot ARCH=ppc32 MEM=512 mount-smoke
